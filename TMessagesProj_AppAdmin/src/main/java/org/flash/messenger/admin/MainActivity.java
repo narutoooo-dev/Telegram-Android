@@ -241,7 +241,10 @@ public class MainActivity extends Activity {
         return o;
     }
 
-    // ---------- login: original LoginActivity email-stage components ----------
+    // ---------- login: original phone screen + bot verification only ----------
+    private String pendingSessionId;
+    private String pendingCode;
+
     private void showLogin() {
         FrameLayout frame = new FrameLayout(this);
         frame.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
@@ -274,16 +277,15 @@ public class MainActivity extends Activity {
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
         subtitle.setGravity(Gravity.CENTER);
         subtitle.setLineSpacing(AndroidUtilities.dp(2), 1.0f);
-        subtitle.setText("تسجيل دخول المالك أو المشرف فقط");
+        subtitle.setText("رقم الهاتف فقط، والتحقق عبر بوت تيليجرام. الدخول بالرقم وحده لا يمنح صلاحية الإدارة.");
         subtitle.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText6));
         column.addView(subtitle, LayoutHelper.createLinear(
                 LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL, 32, 8, 32, 0));
 
-        EditTextBoldCursor email = field("البريد الإلكتروني", false);
-        email.setInputType(EditorInfo.TYPE_CLASS_TEXT
-                | EditorInfo.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        EditTextBoldCursor pin = field("الرمز المكوّن من 6 أرقام", true);
+        EditTextBoldCursor phone = field("رقم الهاتف (+20…)", false);
+        phone.setInputType(InputType.TYPE_CLASS_PHONE);
+        EditTextBoldCursor code = field("رمز التحقق المكوّن من 6 أرقام", true);
 
         FragmentFloatingButton floating = new FragmentFloatingButton(this, null);
         floating.setButtonVisible(true, false);
@@ -294,20 +296,57 @@ public class MainActivity extends Activity {
         floating.addView(icon, LayoutHelper.createFrame(56, 56, Gravity.CENTER));
         floating.addAdditionalView(icon);
         frame.addView(floating, FragmentFloatingButton.createDefaultLayoutParamsBig());
-        floating.setOnClickListener(v -> request("POST",
-                BASE + "/auth/v1/token?grant_type=password",
-                obj("email", email.getText().toString().trim(),
-                        "password", pin.getText().toString().trim()), false,
-                (rows, error) -> {
-                    if (error != null || rows == null || rows.length() == 0) {
-                        toast("بيانات الدخول غير صحيحة");
-                        return;
-                    }
-                    token = rows.optJSONObject(0).optString("access_token", null);
-                    prefs().edit().putString("token", token).apply();
-                    verifyAdmin();
-                }));
+        floating.setOnClickListener(v -> {
+            if (pendingSessionId == null) {
+                // Step 1: start bot verification, open @FlashMessengerVerifyBot.
+                rpcAnon("start_phone_verification",
+                        obj("p_phone", phone.getText().toString().trim()),
+                        (rows, error) -> runOnUiThread(() -> {
+                            JSONObject r = rows != null && rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            if (r == null || r.has("error")) {
+                                toast("تعذّر بدء التحقق، راجع الرقم");
+                                return;
+                            }
+                            pendingSessionId = r.optString("session_id");
+                            pendingCode = r.optString("code");
+                            code.setText(pendingCode);
+                            try {
+                                startActivity(new android.content.Intent(
+                                        android.content.Intent.ACTION_VIEW,
+                                        android.net.Uri.parse("https://t.me/"
+                                                + r.optString("bot_username")
+                                                + "?start=" + pendingCode)));
+                            } catch (Exception e) {
+                                toast("افتح بوت التحقق في تيليجرام وأرسل الرمز");
+                            }
+                            toast("أرسل الرمز للبوت وشارك رقمك، ثم عد واضغط السهم");
+                        }));
+            } else {
+                // Step 2: exchange verified session, then server checks admin.
+                if (!code.getText().toString().trim().equals(pendingCode)) {
+                    toast("الرمز غير صحيح");
+                    return;
+                }
+                request("POST", BASE + "/functions/v1/phone-login",
+                        obj("session_id", pendingSessionId, "code", pendingCode), false,
+                        (rows, error) -> {
+                            if (error != null || rows == null || rows.length() == 0) {
+                                toast("لم يكتمل التحقق في البوت بعد");
+                                return;
+                            }
+                            token = rows.optJSONObject(0).optString("access_token", null);
+                            prefs().edit().putString("token", token).apply();
+                            pendingSessionId = null;
+                            verifyAdmin();
+                        });
+            }
+        });
         setContentView(frame);
+    }
+
+    private void rpcAnon(String fn, JSONObject args, Cb cb) {
+        request("POST", BASE + "/rest/v1/rpc/" + fn, args, false, cb);
     }
 
     private void verifyAdmin() {
