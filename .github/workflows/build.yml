@@ -30,7 +30,7 @@ jobs:
     steps:
       - id: pick
         run: |
-          ALL='[{"variant":"debug","task":":TMessagesProj_App:assembleAfatDebug","apk_glob":"TMessagesProj_App/build/outputs/**/*.apk"},{"variant":"beta-ha-public","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_public","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/**/*.apk"},{"variant":"beta-ha-private","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_private","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/**/*.apk"},{"variant":"beta-ha-hardcore","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_hardcore","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/**/*.apk"},{"variant":"standalone","task":":TMessagesProj_AppStandalone:assembleAfatStandalone","apk_glob":"TMessagesProj_AppStandalone/build/outputs/**/*.apk"},{"variant":"release","task":":TMessagesProj_App:assembleAfatRelease","apk_glob":"TMessagesProj_App/build/outputs/**/*.apk"},{"variant":"huawei-release","task":":TMessagesProj_AppHuawei:assembleAfatRelease","apk_glob":"TMessagesProj_AppHuawei/build/outputs/**/*.apk"},{"variant":"admin","task":":TMessagesProj_AppAdmin:assembleRelease","apk_glob":"TMessagesProj_AppAdmin/build/outputs/**/*.apk"}]'
+          ALL='[{"variant":"debug","task":":TMessagesProj_App:assembleAfatDebug","apk_glob":"TMessagesProj_App/build/outputs/**/*.apk"},{"variant":"beta-ha-public","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_public","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/**/*.apk"},{"variant":"beta-ha-private","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_private","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/**/*.apk"},{"variant":"beta-ha-hardcore","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_hardcore","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/**/*.apk"},{"variant":"standalone","task":":TMessagesProj_AppStandalone:assembleAfatStandalone","apk_glob":"TMessagesProj_AppStandalone/build/outputs/**/*.apk"},{"variant":"release","task":":TMessagesProj_App:assembleAfatRelease","apk_glob":"TMessagesProj_App/build/outputs/**/*.apk"},{"variant":"huawei-release","task":":TMessagesProj_AppHuawei:assembleAfatRelease","apk_glob":"TMessagesProj_AppHuawei/build/outputs/**/*.apk"},{"variant":"admin","task":":TMessagesProj_AppAdmin:assembleAfatRelease","apk_glob":"TMessagesProj_AppAdmin/build/outputs/**/*.apk"}]'
           if [ "${{ github.event_name }}" = "push" ]; then
             M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "release" or .variant == "admin")]')
             echo "matrix={\"include\":$M}" >> "$GITHUB_OUTPUT"
@@ -124,7 +124,10 @@ jobs:
           if "$BT/aapt" dump xmltree "$APK" AndroidManifest.xml | grep -q 'testOnly.*true'; then
             echo "::error::APK is testOnly and will not install"; exit 1
           fi
-          echo "APK installable: signed, not testOnly"
+          if ! unzip -l "$APK" | grep -q 'assets/lottie_meta.bin'; then
+            echo "::error::APK missing assets/lottie_meta.bin (admin crash on launch)"; exit 1
+          fi
+          echo "APK installable: signed, not testOnly, lottie_meta.bin present"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
