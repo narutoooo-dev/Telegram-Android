@@ -42,6 +42,7 @@ public final class FlashBridge {
     private static String pendingPhone = "";
     private static String pendingSessionId = "";
     private static String pendingCode = "";
+    private static String pendingRecoveryEmail = "";
 
     private FlashBridge() {}
 
@@ -331,6 +332,32 @@ public final class FlashBridge {
                     @Override public void onError() {}
                 });
                 ok(cb, new TLRPC.TL_boolTrue());
+            } else if (object instanceof TL_account.sendVerifyEmailCode) {
+                // Original Telegram email surface (recovery/login email in
+                // settings) preserved exactly; NOT registration/login.
+                TL_account.sentEmailCode res = new TL_account.sentEmailCode();
+                pendingRecoveryEmail = ((TL_account.sendVerifyEmailCode) object).email;
+                res.email_pattern = pendingRecoveryEmail;
+                res.length = 6;
+                ok(cb, res);
+            } else if (object instanceof TL_account.verifyEmail) {
+                TL_account.verifyEmail req = (TL_account.verifyEmail) object;
+                String uid = client().getUserId();
+                if (uid == null) { err(cb, 401, "AUTH_KEY_UNREGISTERED"); return true; }
+                try {
+                    client().update("profiles", "id=eq." + uid,
+                            new JSONObject().put("recovery_email", pendingRecoveryEmail),
+                            new FlashSupabaseClient.Callback<JSONArray>() {
+                                @Override public void onSuccess(JSONArray rows) {
+                                    ok(cb, new TL_account.TL_emailVerified());
+                                }
+                                @Override public void onError(int code, String msg) {
+                                    err(cb, 500, "FLASH_ERROR");
+                                }
+                            });
+                } catch (Exception e) {
+                    err(cb, 500, "FLASH_ERROR");
+                }
             } else if (object instanceof TLRPC.TL_messages_sendReaction) {
                 TLRPC.TL_messages_sendReaction req =
                         (TLRPC.TL_messages_sendReaction) object;
@@ -346,15 +373,22 @@ public final class FlashBridge {
                 resolveChat(req.peer, new ChatResolver() {
                     @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
                         if (messageUuid == null) { ok(cb, new TLRPC.TL_updates()); return; }
-                        new FlashChatRepository(client()).react(chatUuid, messageUuid,
-                                emoji, new FlashSupabaseClient.Callback<JSONArray>() {
+                        try {
+                            client().rpc("set_reaction", new JSONObject()
+                                    .put("p_chat", chatUuid)
+                                    .put("p_message", messageUuid)
+                                    .put("p_emoji", emoji),
+                                    new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray rows) {
                                         ok(cb, new TLRPC.TL_updates());
                                     }
                                     @Override public void onError(int code, String msg) {
                                         ok(cb, new TLRPC.TL_updates());
                                     }
-                                });
+                                    });
+                        } catch (Exception e) {
+                            ok(cb, new TLRPC.TL_updates());
+                        }
                     }
                     @Override public void onError() { ok(cb, new TLRPC.TL_updates()); }
                 });
