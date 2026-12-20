@@ -369,6 +369,7 @@ public final class FlashBridge {
                     }
                 }
                 String messageUuid = uuidForInt(req.msg_id);
+                final String reactionEmoji = emoji;
                 resolveChat(req.peer, new ChatResolver() {
                     @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
                         if (messageUuid == null) { ok(cb, new TLRPC.TL_updates()); return; }
@@ -376,7 +377,7 @@ public final class FlashBridge {
                             client().rpc("set_reaction", new JSONObject()
                                     .put("p_chat", chatUuid)
                                     .put("p_message", messageUuid)
-                                    .put("p_emoji", emoji),
+                                    .put("p_emoji", reactionEmoji),
                                     new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray rows) {
                                         ok(cb, new TLRPC.TL_updates());
@@ -1087,4 +1088,5 @@ public final class FlashBridge {
         }
     }
 }
+
 
