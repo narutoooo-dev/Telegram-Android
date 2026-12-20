@@ -37,7 +37,7 @@ public final class FlashRealtimeTransport {
             "stories", "story_views", "chat_members", "chats", "profiles",
             "user_presence", "announcements", "feature_flags", "gifts_catalog",
             "gift_ownership", "stars_balances", "premium_usernames", "reports",
-            "bots", "sticker_packs"
+            "bots", "sticker_packs", "app_limits", "call_signals"
     };
 
     private static FlashRealtimeTransport instance;
