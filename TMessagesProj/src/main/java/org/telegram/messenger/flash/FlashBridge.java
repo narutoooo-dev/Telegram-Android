@@ -35,12 +35,11 @@ import java.util.UUID;
  * number once, server matches, original code screen completes) ->
  * original register (name) screen for new accounts -> chat list.
  * Bot username server-configured (app_config, no rebuild); token only in
- * Edge Function secrets. Until the bot is configured, email fallback:
- * original add-email -> email code screen (6-digit PIN password).
+ * Edge Function secrets. Phone + bot verification ONLY (Naruto
+ * 2026-12-20): no email registration/login anywhere.
  */
 public final class FlashBridge {
     private static String pendingPhone = "";
-    private static String pendingEmail = "";
     private static String pendingSessionId = "";
     private static String pendingCode = "";
 
@@ -288,26 +287,8 @@ public final class FlashBridge {
                 startPhoneVerification(cb);
             } else if (object instanceof TLRPC.TL_auth_signIn) {
                 TLRPC.TL_auth_signIn req = (TLRPC.TL_auth_signIn) object;
-                if (req.email_verification instanceof TLRPC.TL_emailVerificationCode) {
-                    signInOrUp(pendingEmail,
-                            ((TLRPC.TL_emailVerificationCode) req.email_verification).code, cb);
-                } else {
-                    claimPhoneVerification(req.phone_code, cb, 0);
-                }
-            } else if (object instanceof TL_account.sendVerifyEmailCode) {
-                pendingEmail = ((TL_account.sendVerifyEmailCode) object).email;
-                TL_account.sentEmailCode res = new TL_account.sentEmailCode();
-                res.email_pattern = pendingEmail;
-                res.length = 6;
-                ok(cb, res);
-            } else if (object instanceof TL_account.verifyEmail) {
-                TL_account.verifyEmail req = (TL_account.verifyEmail) object;
-                String pin = "";
-                if (req.verification instanceof TLRPC.TL_emailVerificationCode) {
-                    pin = ((TLRPC.TL_emailVerificationCode) req.verification).code;
-                }
-                signInOrUp(pendingEmail, pin, cb);
-            } else if (object instanceof TLRPC.TL_auth_signUp) {
+                claimPhoneVerification(req.phone_code, cb, 0);
+} else if (object instanceof TLRPC.TL_auth_signUp) {
                 TLRPC.TL_auth_signUp req = (TLRPC.TL_auth_signUp) object;
                 String name = ((req.first_name == null ? "" : req.first_name) + " "
                         + (req.last_name == null ? "" : req.last_name)).trim();
@@ -412,16 +393,7 @@ public final class FlashBridge {
                         @Override public void onSuccess(JSONArray rows) {
                             JSONObject r = rows.length() > 0 ? rows.optJSONObject(0) : null;
                             if (r == null || r.has("error")) {
-                                // Bot not configured yet: email fallback screens.
-                                TLRPC.TL_auth_sentCode res = new TLRPC.TL_auth_sentCode();
-                                res.phone_code_hash = "flash";
-                                TLRPC.TL_auth_sentCodeTypeSetUpEmailRequired type =
-                                        new TLRPC.TL_auth_sentCodeTypeSetUpEmailRequired();
-                                type.google_signin_allowed = false;
-                                type.apple_signin_allowed = false;
-                                res.type = type;
-                                res.timeout = 60;
-                                ok(cb, res);
+                                err(cb, 500, "BOT_NOT_CONFIGURED");
                                 return;
                             }
                             pendingSessionId = r.optString("session_id", "");
@@ -513,33 +485,6 @@ public final class FlashBridge {
         } catch (Exception e) {
             err(cb, 500, "FLASH_ERROR");
         }
-    }
-
-    private static void signInOrUp(String email, String pin, RequestDelegate cb) {
-        if (email == null || email.isEmpty() || pin == null || pin.length() < 6) {
-            err(cb, 400, "PHONE_CODE_INVALID");
-            return;
-        }
-        FlashAuth auth = new FlashAuth(client());
-        auth.signInEmail(email, pin, new FlashSupabaseClient.Callback<JSONObject>() {
-            @Override public void onSuccess(JSONObject json) {
-                afterSession(cb);
-            }
-            @Override public void onError(int code, String msg) {
-                auth.signUpEmail(email, pin, "", new FlashSupabaseClient.Callback<JSONObject>() {
-                    @Override public void onSuccess(JSONObject json) {
-                        if (json.has("access_token")) {
-                            afterSession(cb);
-                        } else {
-                            err(cb, 400, "PHONE_CODE_INVALID");
-                        }
-                    }
-                    @Override public void onError(int c, String m) {
-                        err(cb, 400, "PHONE_CODE_INVALID");
-                    }
-                });
-            }
-        });
     }
 
     private static void afterSession(RequestDelegate cb) {
