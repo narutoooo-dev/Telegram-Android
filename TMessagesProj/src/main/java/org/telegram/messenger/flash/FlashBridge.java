@@ -7,6 +7,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.MessagesController;
+import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -41,6 +43,189 @@ public final class FlashBridge {
     private static String pendingCode = "";
 
     private FlashBridge() {}
+
+    // Realtime caches: chat uuid -> peer/type/other, populated from dialogs.
+    private static final Map<String, TLRPC.Peer> peerCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, String> chatTypeCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Set<String> seenMessageIds =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+
+    private static void cachePeer(String chatUuid, String type, TLRPC.Peer peer) {
+        if (chatUuid == null || peer == null) return;
+        peerCache.put(chatUuid, peer);
+        if (type != null) chatTypeCache.put(chatUuid, type);
+        FlashRealtimeTransport.joinChat(chatUuid);
+    }
+
+    private static void startRealtime() {
+        FlashRealtimeTransport.start(client(), new FlashRealtimeTransport.Listener() {
+            @Override public void onPostgresChange(String table, String event,
+                    JSONObject record, JSONObject oldRecord) {
+                handleRealtimeChange(table, event, record, oldRecord);
+            }
+            @Override public void onTyping(String chatId, String userId, boolean typing) {
+                handleTyping(chatId, userId, typing);
+            }
+            @Override public void onReconnectResync() {
+                // Reload dialogs from server; dedup set prevents duplicates.
+                loadDialogs(null);
+            }
+        });
+    }
+
+    private static void pushUpdates(TLRPC.TL_updates updates) {
+        AndroidUtilitiesRun(() -> {
+            try {
+                MessagesController.getInstance(UserConfig.selectedAccount)
+                        .processUpdates(updates, false);
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+        });
+    }
+
+    private static void AndroidUtilitiesRun(Runnable r) {
+        org.telegram.messenger.AndroidUtilities.runOnUIThread(r);
+    }
+
+    private static void handleTyping(String chatId, String userId, boolean typing) {
+        if (chatId == null || userId == null || userId.equals(client().getUserId())) return;
+        TLRPC.Peer peer = peerCache.get(chatId);
+        if (peer == null) return;
+        TLRPC.TL_updates updates = new TLRPC.TL_updates();
+        TLRPC.SendMessageAction action = typing
+                ? new TLRPC.TL_sendMessageTypingAction()
+                : new TLRPC.TL_sendMessageCancelAction();
+        if (peer instanceof TLRPC.TL_peerUser) {
+            TLRPC.TL_updateUserTyping update = new TLRPC.TL_updateUserTyping();
+            update.user_id = longId(userId);
+            update.action = action;
+            updates.updates.add(update);
+        } else if (peer instanceof TLRPC.TL_peerChat) {
+            TLRPC.TL_updateChatUserTyping update = new TLRPC.TL_updateChatUserTyping();
+            update.chat_id = peer.chat_id;
+            TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
+            from.user_id = longId(userId);
+            update.from_id = from;
+            update.action = action;
+            updates.updates.add(update);
+        } else {
+            TLRPC.TL_updateChannelUserTyping update = new TLRPC.TL_updateChannelUserTyping();
+            update.channel_id = peer.channel_id;
+            TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
+            from.user_id = longId(userId);
+            update.from_id = from;
+            update.action = action;
+            updates.updates.add(update);
+        }
+        pushUpdates(updates);
+    }
+
+    private static void handleRealtimeChange(String table, String event,
+            JSONObject record, JSONObject oldRecord) {
+        try {
+            if ("messages".equals(table)) {
+                JSONObject msg = record != null ? record : oldRecord;
+                if (msg == null) return;
+                String chatUuid = msg.optString("chat_id", null);
+                String sender = msg.optString("sender_id", null);
+                if ("INSERT".equals(event) && sender != null
+                        && sender.equals(client().getUserId())) return;
+                if ("INSERT".equals(event)
+                        && !seenMessageIds.add(msg.optString("id"))) return;
+                TLRPC.Peer peer = peerCache.get(chatUuid);
+                if (peer == null) {
+                    // Unknown chat (new group/channel/direct): resync dialogs,
+                    // which caches the peer and surfaces unread/last message.
+                    loadDialogs(null);
+                    return;
+                }
+                TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                String type = chatTypeCache.get(chatUuid);
+                if ("DELETE".equals(event)) {
+                    if ("channel".equals(type)) {
+                        TLRPC.TL_updateDeleteChannelMessages update =
+                                new TLRPC.TL_updateDeleteChannelMessages();
+                        update.channel_id = peer.channel_id;
+                        update.messages.add(intId(msg.optString("id")));
+                        updates.updates.add(update);
+                    } else {
+                        TLRPC.TL_updateDeleteMessages update =
+                                new TLRPC.TL_updateDeleteMessages();
+                        update.messages.add(intId(msg.optString("id")));
+                        updates.updates.add(update);
+                    }
+                } else if ("UPDATE".equals(event)) {
+                    TLRPC.TL_message message = toMessage(msg, peer);
+                    if ("channel".equals(type)) {
+                        TLRPC.TL_updateEditChannelMessage update =
+                                new TLRPC.TL_updateEditChannelMessage();
+                        update.message = message;
+                        updates.updates.add(update);
+                    } else {
+                        TLRPC.TL_updateEditMessage update =
+                                new TLRPC.TL_updateEditMessage();
+                        update.message = message;
+                        updates.updates.add(update);
+                    }
+                } else {
+                    TLRPC.TL_message message = toMessage(msg, peer);
+                    message.unread = true;
+                    if ("channel".equals(type)) {
+                        TLRPC.TL_updateNewChannelMessage update =
+                                new TLRPC.TL_updateNewChannelMessage();
+                        update.message = message;
+                        updates.updates.add(update);
+                    } else {
+                        TLRPC.TL_updateNewMessage update =
+                                new TLRPC.TL_updateNewMessage();
+                        update.message = message;
+                        updates.updates.add(update);
+                    }
+                }
+                pushUpdates(updates);
+            } else if ("profiles".equals(table) && record != null) {
+                TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                TLRPC.TL_user user = toUser(record,
+                        record.optString("id").equals(client().getUserId()));
+                updates.users.add(user);
+                TLRPC.TL_updateUserName update = new TLRPC.TL_updateUserName();
+                update.user_id = user.id;
+                update.first_name = user.first_name;
+                update.last_name = "";
+                updates.updates.add(update);
+                pushUpdates(updates);
+            } else if ("user_presence".equals(table) && record != null) {
+                TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                TLRPC.TL_updateUserStatus update = new TLRPC.TL_updateUserStatus();
+                update.user_id = longId(record.optString("user_id"));
+                if (record.optBoolean("is_online", false)) {
+                    TLRPC.TL_userStatusOnline status = new TLRPC.TL_userStatusOnline();
+                    status.expires = (int) (System.currentTimeMillis() / 1000) + 300;
+                    update.status = status;
+                } else {
+                    TLRPC.TL_userStatusOffline status = new TLRPC.TL_userStatusOffline();
+                    status.was_online = (int) epochSeconds(
+                            record.optString("last_seen_at", null));
+                    update.status = status;
+                }
+                updates.updates.add(update);
+                pushUpdates(updates);
+            } else if ("chat_members".equals(table) || "chats".equals(table)
+                    || "message_receipts".equals(table)) {
+                // Membership/title/pin/mute/read state: resync dialogs so
+                // unread counts, ordering and titles update instantly.
+                loadDialogs(null);
+            }
+            // reactions/polls/stories/gifts/stars/usernames/announcements/flags:
+            // subscribed on the socket; their original-screen UI wiring is the
+            // remaining gap (see WIRING ledger) — events arrive, no polling.
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
 
     private static FlashSupabaseClient client() {
         return FlashSupabaseClient.get(ApplicationLoader.applicationContext);
@@ -126,6 +311,7 @@ public final class FlashBridge {
                         + (req.last_name == null ? "" : req.last_name)).trim();
                 updateProfileName(name, cb);
             } else if (object instanceof TLRPC.TL_auth_logOut) {
+                FlashRealtimeTransport.stop();
                 new FlashAuth(client()).signOut();
                 ok(cb, new TLRPC.TL_auth_loggedOut());
             } else if (object instanceof TLRPC.TL_messages_getDialogs) {
@@ -152,6 +338,16 @@ public final class FlashBridge {
             } else if (object instanceof TLRPC.TL_channels_createChannel) {
                 TLRPC.TL_channels_createChannel req = (TLRPC.TL_channels_createChannel) object;
                 createChannel(req.title, req.broadcast, cb);
+            } else if (object instanceof TLRPC.TL_messages_setTyping) {
+                TLRPC.TL_messages_setTyping req = (TLRPC.TL_messages_setTyping) object;
+                resolveChat(req.peer, new ChatResolver() {
+                    @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
+                        FlashRealtimeTransport.sendTyping(chatUuid,
+                                !(req.action instanceof TLRPC.TL_sendMessageCancelAction));
+                    }
+                    @Override public void onError() {}
+                });
+                ok(cb, new TLRPC.TL_boolTrue());
             } else {
                 FileLog.d("FlashBridge unsupported TL request: "
                         + object.getClass().getSimpleName());
@@ -310,6 +506,7 @@ public final class FlashBridge {
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         FlashPush.registerCurrent();
+                        startRealtime();
                         JSONObject profile = rows.length() > 0 ? rows.optJSONObject(0) : null;
                         String name = profile == null ? "" : profile.optString("display_name", "");
                         if (name == null || name.trim().isEmpty()) {
@@ -491,6 +688,7 @@ public final class FlashBridge {
                                     }
                                 }
                                 TLRPC.Peer peer = peerFor(type, chat.optString("id"), other);
+                                cachePeer(chat.optString("id"), type, peer);
                                 TLRPC.TL_dialog dialog = new TLRPC.TL_dialog();
                                 dialog.peer = peer;
                                 dialog.pinned = entry.optBoolean("is_pinned", false);
@@ -865,3 +1063,4 @@ public final class FlashBridge {
         }
     }
 }
+

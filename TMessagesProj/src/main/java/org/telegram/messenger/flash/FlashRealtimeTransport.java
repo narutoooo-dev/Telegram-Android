@@ -1,0 +1,234 @@
+package org.telegram.messenger.flash;
+
+import com.neovisionaries.ws.client.WebSocket;
+import com.neovisionaries.ws.client.WebSocketAdapter;
+import com.neovisionaries.ws.client.WebSocketFactory;
+import com.neovisionaries.ws.client.WebSocketFrame;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.telegram.messenger.FileLog;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Supabase Realtime WebSocket transport (Phoenix protocol) using the
+ * nv-websocket-client already bundled in the fork. One socket per account:
+ * an RLS-filtered inbox subscription covering every server table that backs
+ * a visible surface, plus per-chat topics for typing broadcast/presence.
+ * Heartbeat, exponential-backoff reconnect and resync callback on reconnect
+ * (caller reloads dialogs/history; message-id dedup prevents duplicates).
+ */
+public final class FlashRealtimeTransport {
+    public interface Listener {
+        void onPostgresChange(String table, String event, JSONObject record, JSONObject oldRecord);
+        void onTyping(String chatId, String userId, boolean typing);
+        void onReconnectResync();
+    }
+
+    private static final String[] TABLES = {
+            "messages", "message_reactions", "message_receipts", "polls", "poll_votes",
+            "stories", "story_views", "chat_members", "chats", "profiles",
+            "user_presence", "announcements", "feature_flags", "gifts_catalog",
+            "gift_ownership", "stars_balances", "premium_usernames", "reports",
+            "bots", "sticker_packs"
+    };
+
+    private static FlashRealtimeTransport instance;
+
+    private final FlashSupabaseClient client;
+    private final Listener listener;
+    private final Set<String> joinedChats = ConcurrentHashMap.newKeySet();
+    private final ScheduledExecutorService scheduler =
+            Executors.newSingleThreadScheduledExecutor();
+    private volatile WebSocket socket;
+    private volatile boolean running;
+    private volatile boolean everConnected;
+    private int ref;
+    private int backoffSeconds = 2;
+
+    private FlashRealtimeTransport(FlashSupabaseClient client, Listener listener) {
+        this.client = client;
+        this.listener = listener;
+    }
+
+    public static synchronized void start(FlashSupabaseClient client, Listener listener) {
+        if (instance != null && instance.running) return;
+        instance = new FlashRealtimeTransport(client, listener);
+        instance.running = true;
+        instance.connect();
+        instance.scheduler.scheduleWithFixedDelay(instance::heartbeat,
+                25, 25, TimeUnit.SECONDS);
+    }
+
+    public static synchronized void stop() {
+        if (instance == null) return;
+        instance.running = false;
+        try {
+            if (instance.socket != null) instance.socket.disconnect();
+        } catch (Exception ignored) {}
+        instance.scheduler.shutdownNow();
+        instance = null;
+    }
+
+    public static void joinChat(String chatId) {
+        FlashRealtimeTransport t = instance;
+        if (t == null || chatId == null) return;
+        if (t.joinedChats.add(chatId)) t.sendJoinChat(chatId);
+    }
+
+    public static void sendTyping(String chatId, boolean typing) {
+        FlashRealtimeTransport t = instance;
+        if (t == null || chatId == null) return;
+        joinChat(chatId);
+        try {
+            JSONObject payload = new JSONObject()
+                    .put("user_id", t.client.getUserId())
+                    .put("chat_id", chatId)
+                    .put("typing", typing)
+                    .put("at", System.currentTimeMillis());
+            t.send(t.frame("realtime:chat:" + chatId, "broadcast",
+                    new JSONObject().put("type", "broadcast")
+                            .put("event", "typing").put("payload", payload)));
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    private void connect() {
+        if (!running) return;
+        new Thread(() -> {
+            try {
+                String url = FlashServerConfig.SUPABASE_URL
+                        .replace("https://", "wss://")
+                        + "/realtime/v1/websocket?apikey="
+                        + FlashServerConfig.SUPABASE_ANON_KEY + "&vsn=1.0.0";
+                WebSocket ws = new WebSocketFactory()
+                        .setConnectionTimeout(15000)
+                        .createSocket(url);
+                ws.addHeader("apikey", FlashServerConfig.SUPABASE_ANON_KEY);
+                ws.addListener(new WebSocketAdapter() {
+                    @Override public void onConnected(WebSocket websocket,
+                            Map<String, List<String>> headers) {
+                        backoffSeconds = 2;
+                        sendJoinInbox();
+                        for (String chatId : joinedChats) sendJoinChat(chatId);
+                        if (everConnected) listener.onReconnectResync();
+                        everConnected = true;
+                    }
+
+                    @Override public void onTextMessage(WebSocket websocket, String text) {
+                        handleFrame(text);
+                    }
+
+                    @Override public void onDisconnected(WebSocket websocket,
+                            WebSocketFrame serverCloseFrame,
+                            WebSocketFrame clientCloseFrame, boolean closedByServer) {
+                        scheduleReconnect();
+                    }
+
+                    @Override public void onError(WebSocket websocket,
+                            com.neovisionaries.ws.client.WebSocketException cause) {
+                        FileLog.e(cause);
+                    }
+                });
+                socket = ws;
+                ws.connect();
+            } catch (Exception e) {
+                FileLog.e(e);
+                scheduleReconnect();
+            }
+        }, "flash-realtime").start();
+    }
+
+    private void scheduleReconnect() {
+        if (!running) return;
+        int delay = backoffSeconds;
+        backoffSeconds = Math.min(backoffSeconds * 2, 60);
+        try {
+            scheduler.schedule(this::connect, delay, TimeUnit.SECONDS);
+        } catch (Exception ignored) {}
+    }
+
+    private void heartbeat() {
+        try {
+            send(frame("phoenix", "heartbeat", new JSONObject()));
+        } catch (Exception ignored) {}
+    }
+
+    private void sendJoinInbox() {
+        try {
+            JSONArray changes = new JSONArray();
+            for (String table : TABLES) {
+                changes.put(new JSONObject().put("event", "*")
+                        .put("schema", "public").put("table", table));
+            }
+            JSONObject config = new JSONObject().put("postgres_changes", changes);
+            send(frame("realtime:inbox:" + client.getUserId(), "phx_join",
+                    new JSONObject().put("config", config)
+                            .put("access_token", client.getAccessToken())));
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    private void sendJoinChat(String chatId) {
+        try {
+            JSONObject config = new JSONObject()
+                    .put("broadcast", new JSONObject().put("self", false))
+                    .put("presence", new JSONObject().put("key", client.getUserId()));
+            send(frame("realtime:chat:" + chatId, "phx_join",
+                    new JSONObject().put("config", config)
+                            .put("access_token", client.getAccessToken())));
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    private String frame(String topic, String event, JSONObject payload) throws Exception {
+        return new JSONObject().put("topic", topic).put("event", event)
+                .put("payload", payload).put("ref", String.valueOf(++ref)).toString();
+    }
+
+    private void send(String text) {
+        WebSocket ws = socket;
+        if (ws != null && ws.isOpen()) ws.sendText(text);
+    }
+
+    private void handleFrame(String text) {
+        try {
+            JSONObject json = new JSONObject(text);
+            String topic = json.optString("topic");
+            String event = json.optString("event");
+            JSONObject payload = json.optJSONObject("payload");
+            if (payload == null) return;
+            if ("postgres_changes".equals(event)) {
+                JSONObject data = payload.optJSONObject("data");
+                if (data == null) return;
+                listener.onPostgresChange(data.optString("table"),
+                        data.optString("type"),
+                        data.optJSONObject("record"),
+                        data.optJSONObject("old_record"));
+            } else if ("broadcast".equals(event)
+                    && "typing".equals(payload.optString("event"))) {
+                JSONObject p = payload.optJSONObject("payload");
+                if (p != null) {
+                    String chatId = p.optString("chat_id", null);
+                    if (chatId == null && topic.startsWith("realtime:chat:")) {
+                        chatId = topic.substring("realtime:chat:".length());
+                    }
+                    listener.onTyping(chatId, p.optString("user_id"),
+                            p.optBoolean("typing", true));
+                }
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+}
