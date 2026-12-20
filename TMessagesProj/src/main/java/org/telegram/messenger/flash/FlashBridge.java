@@ -928,7 +928,11 @@ public final class FlashBridge {
             active.editable = self;
             user.usernames.add(active);
         }
-        user.verified = profile.optBoolean("is_verified", false);
+        // Original verified badge (artwork/position from original UI
+        // everywhere) driven by server is_verified; official accounts
+        // always carry it too.
+        user.verified = profile.optBoolean("is_verified", false)
+                || profile.optBoolean("is_official", false);
         boolean premium = profile.optBoolean("is_premium", false);
         String premiumUntil = profile.optString("premium_until", "");
         if (premium && premiumUntil != null && !premiumUntil.isEmpty()
@@ -1073,7 +1077,8 @@ public final class FlashBridge {
         result.id = longId(chatId);
         result.title = chat.optString("title", "");
         result.participants_count = participants;
-        result.verified = chat.optBoolean("is_verified", false);
+        result.verified = chat.optBoolean("is_verified", false)
+                || chat.optBoolean("is_official", false);
         result.scam = chat.optBoolean("is_scam", false);
         result.fake = chat.optBoolean("is_fake", false);
         result.access_hash = result.id;
