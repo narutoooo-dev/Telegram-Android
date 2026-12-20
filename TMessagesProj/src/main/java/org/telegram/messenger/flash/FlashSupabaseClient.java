@@ -7,6 +7,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -194,6 +195,84 @@ public final class FlashSupabaseClient {
     /** PostgREST delete; RLS decides what may actually be removed. */
     public void delete(String table, String query, Callback<JSONArray> callback) {
         requestArray("DELETE", FlashServerConfig.REST_URL + "/" + table + "?" + query, null, callback);
+    }
+
+    /** Blocking binary request for Storage upload/download. Range may be null. */
+    byte[] rawBytes(String method, String url, byte[] body, String contentType,
+                    boolean auth, String range) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(20000);
+        conn.setReadTimeout(120000);
+        conn.setRequestProperty("apikey", FlashServerConfig.SUPABASE_PUBLISHABLE_KEY);
+        conn.setRequestProperty("Authorization", "Bearer "
+                + (auth && accessToken != null ? accessToken
+                   : FlashServerConfig.SUPABASE_PUBLISHABLE_KEY));
+        if (range != null) conn.setRequestProperty("Range", range);
+        if (body != null) {
+            conn.setDoOutput(true);
+            if (contentType != null) conn.setRequestProperty("Content-Type", contentType);
+            conn.setRequestProperty("x-upsert", "true");
+            try (OutputStream out = conn.getOutputStream()) { out.write(body); }
+        }
+        int code = conn.getResponseCode();
+        InputStream in = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        if (in != null) {
+            byte[] buf = new byte[32768];
+            int read;
+            while ((read = in.read(buf)) > 0) out.write(buf, 0, read);
+        }
+        if (code < 200 || code >= 300) {
+            throw new HttpError(code, new String(out.toByteArray(), StandardCharsets.UTF_8));
+        }
+        return out.toByteArray();
+    }
+
+    /** PostgREST upsert insert (Prefer merge-duplicates). */
+    public void upsert(String table, String onConflict, JSONObject row,
+                       Callback<JSONArray> callback) {
+        pool.execute(() -> {
+            try {
+                String url = FlashServerConfig.REST_URL + "/" + table
+                        + (onConflict == null ? "" : "?on_conflict=" + onConflict);
+                HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                conn.setRequestProperty("apikey", FlashServerConfig.SUPABASE_PUBLISHABLE_KEY);
+                conn.setRequestProperty("Authorization", "Bearer "
+                        + (accessToken != null ? accessToken
+                           : FlashServerConfig.SUPABASE_PUBLISHABLE_KEY));
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("Prefer",
+                        "resolution=merge-duplicates,return=representation");
+                conn.setDoOutput(true);
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(row.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                int code = conn.getResponseCode();
+                InputStream in = code >= 200 && code < 300
+                        ? conn.getInputStream() : conn.getErrorStream();
+                StringBuilder sb = new StringBuilder();
+                if (in != null) {
+                    try (BufferedReader r = new BufferedReader(
+                            new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = r.readLine()) != null) sb.append(line);
+                    }
+                }
+                if (code < 200 || code >= 300) throw new HttpError(code, sb.toString());
+                String text = sb.toString().trim();
+                callback.onSuccess(text.startsWith("[") ? new JSONArray(text)
+                        : new JSONArray().put(text.isEmpty() ? new JSONObject()
+                                : new JSONObject(text)));
+            } catch (HttpError e) {
+                callback.onError(e.code, e.getMessage());
+            } catch (Exception e) {
+                callback.onError(-1, String.valueOf(e.getMessage()));
+            }
+        });
     }
 
     /** PostgREST RPC: POST /rest/v1/rpc/<fn> */

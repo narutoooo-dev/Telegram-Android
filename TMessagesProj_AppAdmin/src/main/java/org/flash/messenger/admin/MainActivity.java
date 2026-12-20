@@ -342,7 +342,10 @@ public class MainActivity extends Activity {
                                 return;
                             }
                             token = rows.optJSONObject(0).optString("access_token", null);
-                            prefs().edit().putString("token", token).apply();
+                            String refresh = rows.optJSONObject(0)
+                                    .optString("refresh_token", null);
+                            prefs().edit().putString("token", token)
+                                    .putString("refresh", refresh).apply();
                             pendingSessionId = null;
                             verifyAdmin();
                         });
@@ -375,41 +378,62 @@ public class MainActivity extends Activity {
         screen("إدارة Flash", false);
         header(me.optString("display_name", "") + " (" + me.optString("role", "") + ")");
         TextSettingsCell stats = row("الإحصائيات", "…", false, null);
+        shadow();
+        header("الإدارة");
+        row("المستخدمون", null, true, v -> showUsers());
+        row("البلاغات", null, true, v -> showReports());
+        row("المجموعات والقنوات", null, true, v -> showChats());
+        row("البوتات", null, true, v -> showBots());
+        row("تعديل BotFather (المالك فقط)", null, true, v -> editBotFather());
+        row("الهدايا وإنشاء هدية", null, true, v -> showGifts());
+        row("اليوزرات المميزة", null, true, v -> showUsernames());
+        row("الملصقات", null, true, v -> showStickers());
+        row("إعلان رسمي", null, true, v -> showAnnounce());
+        row("مفاتيح الميزات والتوزيع", null, true, v -> showFlags());
+        row("حدود التطبيق (عادي / بريميوم)", null, true, v -> showLimits());
+        row("الحد الأدنى للإصدار", null, true, v -> showMinVersion());
+        row("سجل التدقيق", null, false, v -> showAudit());
+        shadow();
+        TextSettingsCell logout = row("تسجيل الخروج", null, false, v -> {
+            token = null;
+            prefs().edit().remove("token").remove("refresh").apply();
+            showLogin();
+        });
+        logout.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         rpc("admin_stats", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
             if (rows != null && rows.length() > 0) {
-                JSONObject s = rows.optJSONObject(0);
+                JSONObject st = rows.optJSONObject(0);
                 stats.setTextAndValue("المستخدمون / بريميوم / موثّقون",
-                        s.optLong("users") + " / " + s.optLong("premium_users")
-                                + " / " + s.optLong("verified_users"), true);
-                row("المجموعات / القنوات / الرسائل",
-                        s.optLong("groups") + " / " + s.optLong("channels")
-                                + " / " + s.optLong("messages"), true, null);
-                row("بلاغات مفتوحة / بوتات / هدايا / نجوم",
-                        s.optLong("open_reports") + " / " + s.optLong("bots")
-                                + " / " + s.optLong("gifts") + " / "
-                                + s.optLong("stars_total"), false, null);
-                shadow();
-                header("الإدارة");
-                row("المستخدمون", null, true, v -> showUsers());
-                row("البلاغات", null, true, v -> showReports());
-                row("المجموعات والقنوات", null, true, v -> showChats());
-                row("البوتات", null, true, v -> showBots());
-                row("تعديل BotFather (المالك فقط)", null, true, v -> editBotFather());
-                row("الهدايا وإنشاء هدية", null, true, v -> showGifts());
-                row("اليوزرات المميزة", null, true, v -> showUsernames());
-                row("إعلان رسمي", null, true, v -> showAnnounce());
-                row("مفاتيح الميزات والتوزيع", null, true, v -> showFlags());
-                row("حدود التطبيق (عادي / بريميوم)", null, true, v -> showLimits());
-                row("سجل التدقيق", null, false, v -> showAudit());
-                shadow();
-                TextSettingsCell logout = row("تسجيل الخروج", null, false, v -> {
-                    token = null;
-                    prefs().edit().remove("token").apply();
-                    showLogin();
-                });
-                logout.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
+                        st.optLong("users") + " / " + st.optLong("premium_users")
+                                + " / " + st.optLong("verified_users")
+                                + " | مجموعات " + st.optLong("groups")
+                                + " قنوات " + st.optLong("channels")
+                                + " بلاغات " + st.optLong("open_reports"), true);
+            } else {
+                stats.setTextAndValue("الإحصائيات", "غير متاحة الآن", true);
             }
         }));
+    }
+
+    private void showStickers() {
+        listScreen("الملصقات", "sticker_packs", "select=*&order=created_at.desc&limit=100",
+                r -> r.optString("title", "") + " @" + r.optString("short_name", ""),
+                r -> toast(r.optString("title", "")));
+    }
+
+    private void showMinVersion() {
+        screen("الحد الأدنى للإصدار", true);
+        info("أقل إصدار مسموح به. من دونه يظهر تحديث إجباري في الشاشة الأصلية.");
+        EditTextBoldCursor field = field("رقم الإصدار", false);
+        row("حفظ", null, false, v -> {
+            try {
+                int version = Integer.parseInt(field.getText().toString().trim());
+                rpcDone("admin_set_min_version", obj("p_version", version));
+            } catch (Exception e) {
+                toast("أدخل رقمًا صحيحًا");
+            }
+        });
+        shadow();
     }
 
     private void listScreen(String title, String table, String query,
@@ -435,9 +459,16 @@ public class MainActivity extends Activity {
         EditTextBoldCursor search = field("ابحث بالاسم أو اليوزرنيم", false);
         row("بحث", null, false, v -> {
             String q = search.getText().toString().trim();
-            String query = "select=*&order=created_at.desc&limit=50"
-                    + (q.isEmpty() ? "" : "&or=(display_name.ilike.*" + q
-                    + "*,username.ilike.*" + q + "*)");
+            String encoded = q;
+            try {
+                encoded = java.net.URLEncoder.encode(q, "UTF-8");
+            } catch (Exception ignored) {}
+            String query = "select=id,username,display_name,first_name,last_name,"
+                    + "avatar_url,is_verified,is_official,is_premium,premium_until,"
+                    + "role,is_banned,is_scam,is_fake,created_at"
+                    + "&order=created_at.desc&limit=100"
+                    + (q.isEmpty() ? "" : "&or=(display_name.ilike.*" + encoded
+                    + "*,username.ilike.*" + encoded + "*)");
             listScreen("المستخدمون", "profiles", query,
                     u -> u.optString("display_name", "") + " @" + u.optString("username", "-")
                             + (u.optBoolean("is_verified") ? " ✔" : "")
@@ -778,3 +809,4 @@ public class MainActivity extends Activity {
                         .setPositiveButton("حسنًا", null).show());
     }
 }
+

@@ -37,7 +37,13 @@ public final class FlashRealtimeTransport {
             "stories", "story_views", "chat_members", "chats", "profiles",
             "user_presence", "announcements", "feature_flags", "gifts_catalog",
             "gift_ownership", "stars_balances", "premium_usernames", "reports",
-            "bots", "sticker_packs", "app_limits", "call_signals"
+            "bots", "sticker_packs", "app_limits", "call_signals",
+            "story_reactions", "story_hidden_peers", "story_read_state",
+            "chat_folders", "sticker_items", "installed_sticker_packs",
+            "gift_transfers", "username_auctions", "username_bids",
+            "app_config", "blocks", "contacts", "pinned_messages",
+            "user_settings", "feed_hidden_channels", "feed_post_reactions",
+            "stars_ledger"
     };
 
     private static FlashRealtimeTransport instance;

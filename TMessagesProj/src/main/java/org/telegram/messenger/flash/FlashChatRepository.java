@@ -166,13 +166,15 @@ public final class FlashChatRepository {
     }
 
     public void searchUsers(String query, FlashSupabaseClient.Callback<JSONArray> cb) {
-        client.select("profiles", "username=ilike.*" + enc(query)
-                + "*&select=id,username,display_name,avatar_url,is_verified,is_premium&limit=30", cb);
+        client.select("profiles", "or=(username.ilike.*" + enc(query)
+                + "*,display_name.ilike.*" + enc(query)
+                + "*,first_name.ilike.*" + enc(query)
+                + "*)" + "&select=" + FlashBridge.PROFILE_SELECT + "&limit=30", cb);
     }
 
     public void searchPublicChats(String query, FlashSupabaseClient.Callback<JSONArray> cb) {
-        client.select("chats", "is_public=eq.true&username=ilike.*" + enc(query)
-                + "*&select=id,type,title,username,avatar_url,is_verified&limit=30", cb);
+        client.select("chats", "is_public=eq.true&or=(username.ilike.*" + enc(query)
+                + "*,title.ilike.*" + enc(query) + "*)&select=*&limit=30", cb);
     }
 
     private static String enc(String s) {
