@@ -321,7 +321,8 @@ public final class FlashBridge {
     }
 
     static void ok(RequestDelegate cb, TLObject res) {
-        if (cb != null) cb.run(res, null);
+        if (cb == null) return;
+        try { cb.run(res, null); } catch (Throwable e) { FileLog.e(e); }
     }
 
     static void err(RequestDelegate cb, int code, String text) {
@@ -329,7 +330,7 @@ public final class FlashBridge {
         TLRPC.TL_error e = new TLRPC.TL_error();
         e.code = code;
         e.text = text;
-        cb.run(null, e);
+        try { cb.run(null, e); } catch (Throwable t) { FileLog.e(t); }
     }
 
     /** Returns true always: every TL request is handled here or fails closed. */
@@ -551,7 +552,9 @@ public final class FlashBridge {
                         + object.getClass().getSimpleName());
                 err(cb, 501, "FLASH_UNSUPPORTED");
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            // Error (NoClassDefFound/VerifyError/...) must fail the request,
+            // not kill the process on the stage/pool thread at launch.
             FileLog.e(e);
             err(cb, 500, "FLASH_ERROR");
         }
@@ -1476,7 +1479,8 @@ public final class FlashBridge {
                                     other = botId;
                                     if (!botIds.contains(botId)) botIds.add(botId);
                                 }
-                                TLRPC.Peer peer = peerFor(type, chat.optString("id"), other);
+                                TLRPC.Peer peer = peerFor(type, chat.optString("id"),
+                                        other == null && "direct".equals(type) ? me : other);
                                 cachePeer(chat.optString("id"), type, peer);
                                 TLRPC.TL_dialog dialog = new TLRPC.TL_dialog();
                                 dialog.peer = peer;
@@ -2156,11 +2160,22 @@ public final class FlashBridge {
                     new JSONObject().put("p_users", array),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
+                            // Server is authoritative: a number whose
+                            // privacy was tightened must disappear from
+                            // this session too, not linger in cache.
+                            java.util.Set<String> visible = new HashSet<>();
                             for (int i = 0; i < rows.length(); i++) {
                                 JSONObject row = rows.optJSONObject(i);
                                 if (row != null) {
+                                    visible.add(row.optString("user_id"));
                                     phoneByUser.put(row.optString("user_id"),
                                             row.optString("phone", ""));
+                                }
+                            }
+                            for (String id : ids) {
+                                if (!visible.contains(id)
+                                        && !id.equals(client().getUserId())) {
+                                    phoneByUser.remove(id);
                                 }
                             }
                             done.run();

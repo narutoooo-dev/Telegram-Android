@@ -616,14 +616,14 @@ final class FlashExtra {
             res.call_packet_timeout_ms = 10000;
             res.me_url_prefix = FlashBridge.profileLinkBase();
             res.autoupdate_url_prefix = FlashBridge.profileLinkBase();
-            res.gif_search_username = "";
-            res.venue_search_username = "";
-            res.img_search_username = "";
-            res.static_maps_provider = "";
+            res.gif_search_username = null;
+            res.venue_search_username = null;
+            res.img_search_username = null;
+            res.static_maps_provider = "telegram";
             res.caption_length_max = 1024;
             res.message_length_max = 4096;
             res.webfile_dc_id = 1;
-            res.suggested_lang_code = "";
+            res.suggested_lang_code = null;
             res.lang_pack_version = 0;
             res.base_lang_pack_version = 0;
             res.reactions_default = new TLRPC.TL_reactionEmoji();
@@ -731,9 +731,7 @@ final class FlashExtra {
         }
         if (request instanceof TLRPC.TL_help_getPeerColors
                 || request instanceof TLRPC.TL_help_getPeerProfileColors) {
-            TLRPC.TL_help_peerColors res = new TLRPC.TL_help_peerColors();
-            res.hash = 1;
-            FlashBridge.ok(cb, res);
+            FlashBridge.ok(cb, new TLRPC.TL_help_peerColorsNotModified());
             return true;
         }
         if (request instanceof TLRPC.TL_help_getInviteText) {
@@ -756,18 +754,7 @@ final class FlashExtra {
                 || request instanceof TLRPC.TL_langpack_getDifference
                 || request instanceof TLRPC.TL_langpack_getLanguages) {
             // Built-in language packs only; no server pack to download.
-            if (request instanceof TLRPC.TL_langpack_getLanguages) {
-                org.telegram.tgnet.Vector<TLRPC.TL_langPackLanguage> empty =
-                        new org.telegram.tgnet.Vector<>(
-                                TLRPC.TL_langPackLanguage::TLdeserialize);
-                FlashBridge.ok(cb, empty);
-            } else {
-                TLRPC.TL_langPackDifference res = new TLRPC.TL_langPackDifference();
-                res.lang_code = "";
-                res.from_version = 0;
-                res.version = 0;
-                FlashBridge.ok(cb, res);
-            }
+            FlashBridge.err(cb, 501, "FLASH_UNSUPPORTED");
             return true;
         }
         return false;

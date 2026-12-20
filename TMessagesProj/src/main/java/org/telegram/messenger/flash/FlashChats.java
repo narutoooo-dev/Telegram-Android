@@ -1210,8 +1210,16 @@ final class FlashChats {
                             if (row == null) continue;
                             TLRPC.TL_dialogFilter filter = new TLRPC.TL_dialogFilter();
                             filter.id = FlashBridge.intId(row.optString("id"));
-                            filter.title.text = row.optString("title", "");
-                            filter.emoticon = row.optString("emoticon", "");
+                            if (filter.title == null) {
+                                filter.title = new TLRPC.TL_textWithEntities();
+                            }
+                            String filterTitle = row.optString("title", "");
+                            filter.title.text = filterTitle == null
+                                    || "null".equals(filterTitle) ? "" : filterTitle;
+                            String filterEmoticon = row.optString("emoticon", "");
+                            filter.emoticon = filterEmoticon == null
+                                    || "null".equals(filterEmoticon)
+                                    ? "" : filterEmoticon;
                             JSONObject rules = row.optJSONObject("rules");
                             if (rules != null) {
                                 filter.contacts = rules.optBoolean("contacts", false);

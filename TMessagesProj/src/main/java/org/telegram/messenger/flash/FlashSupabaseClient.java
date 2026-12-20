@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 import org.json.JSONArray;
+import org.telegram.messenger.FileLog;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -32,6 +33,17 @@ public final class FlashSupabaseClient {
     public interface Callback<T> {
         void onSuccess(T result);
         void onError(int httpCode, String message);
+    }
+
+    // A throwing callback must never kill a pool thread (Android kills the
+    // whole process on an uncaught thread exception) and must never be
+    // re-reported as a network error (double callback into original code).
+    private static <T> void safeSuccess(Callback<T> cb, T result) {
+        try { cb.onSuccess(result); } catch (Throwable e) { FileLog.e(e); }
+    }
+
+    private static void safeError(Callback<?> cb, int code, String msg) {
+        try { cb.onError(code, msg); } catch (Throwable e) { FileLog.e(e); }
     }
 
     private static FlashSupabaseClient instance;
@@ -77,16 +89,16 @@ public final class FlashSupabaseClient {
                 String text = rawRequest(method, url,
                         body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
                         "application/json", auth);
-                callback.onSuccess(text == null || text.isEmpty()
+                safeSuccess(callback, text == null || text.isEmpty()
                         ? new JSONObject() : new JSONObject(text));
             } catch (HttpError e) {
                 if (e.code == 401 && auth && refreshToken != null && refreshOnce()) {
                     request(method, url, body, auth, callback); // retry once
                 } else {
-                    callback.onError(e.code, e.getMessage());
+                    safeError(callback, e.code, e.getMessage());
                 }
             } catch (Exception e) {
-                callback.onError(-1, String.valueOf(e.getMessage()));
+                safeError(callback, -1, String.valueOf(e.getMessage()));
             }
         });
     }
@@ -105,22 +117,22 @@ public final class FlashSupabaseClient {
                         body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
                         "application/json", auth);
                 if (text == null || text.isEmpty()) {
-                    callback.onSuccess(new JSONArray());
+                    safeSuccess(callback, new JSONArray());
                 } else {
                     String t = text.trim();
                     // PostgREST: table/RPC-table = array, composite RPC = object,
                     // scalar RPC (uuid/void) = JSON string/number. Wrap non-arrays.
-                    callback.onSuccess(t.startsWith("[") ? new JSONArray(t)
+                    safeSuccess(callback, t.startsWith("[") ? new JSONArray(t)
                             : new JSONArray().put(t.startsWith("{") ? new JSONObject(t) : t));
                 }
             } catch (HttpError e) {
                 if (auth && e.code == 401 && refreshToken != null && refreshOnce()) {
                     requestArray(method, url, body, true, callback);
                 } else {
-                    callback.onError(e.code, e.getMessage());
+                    safeError(callback, e.code, e.getMessage());
                 }
             } catch (Exception e) {
-                callback.onError(-1, String.valueOf(e.getMessage()));
+                safeError(callback, -1, String.valueOf(e.getMessage()));
             }
         });
     }
@@ -290,13 +302,13 @@ public final class FlashSupabaseClient {
                 }
                 if (code < 200 || code >= 300) throw new HttpError(code, sb.toString());
                 String text = sb.toString().trim();
-                callback.onSuccess(text.startsWith("[") ? new JSONArray(text)
+                safeSuccess(callback, text.startsWith("[") ? new JSONArray(text)
                         : new JSONArray().put(text.isEmpty() ? new JSONObject()
                                 : new JSONObject(text)));
             } catch (HttpError e) {
-                callback.onError(e.code, e.getMessage());
+                safeError(callback, e.code, e.getMessage());
             } catch (Exception e) {
-                callback.onError(-1, String.valueOf(e.getMessage()));
+                safeError(callback, -1, String.valueOf(e.getMessage()));
             }
         });
     }

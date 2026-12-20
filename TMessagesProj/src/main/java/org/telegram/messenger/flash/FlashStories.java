@@ -93,7 +93,7 @@ public final class FlashStories {
                 return false;
             }
             return true;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             FileLog.e(e);
             FlashBridge.err(cb, 500, "FLASH_ERROR");
             return true;
@@ -244,6 +244,9 @@ public final class FlashStories {
                 try { media.put("kind", kind); } catch (Exception ignored) {}
             }
             item.media = FlashFiles.messageMedia(media, kind);
+        }
+        if (item.media == null) {
+            item.media = new TLRPC.TL_messageMediaEmpty();
         }
         item.privacy.add(privacyRule(privacy));
         item.views = viewsObject(row.optString("id"));
