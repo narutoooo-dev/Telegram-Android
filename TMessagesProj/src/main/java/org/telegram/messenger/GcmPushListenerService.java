@@ -33,11 +33,10 @@ public class GcmPushListenerService extends FirebaseMessagingService {
     @Override
     public void onNewToken(@NonNull String token) {
         AndroidUtilities.runOnUIThread(() -> {
-            if (BuildVars.LOGS_ENABLED) {
-                FileLog.d("Refreshed FCM token: " + token);
-            }
+            // Token value is never logged.
             ApplicationLoader.postInitApplication();
             PushListenerController.sendRegistrationToServer(PushListenerController.PUSH_TYPE_FIREBASE, token);
+            org.telegram.messenger.flash.FlashPush.onNewToken(token);
         });
     }
 }

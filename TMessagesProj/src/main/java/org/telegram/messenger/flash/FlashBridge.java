@@ -194,6 +194,7 @@ public final class FlashBridge {
         client().select("profiles", "id=eq." + uid + "&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
+                        FlashPush.registerCurrent();
                         JSONObject profile = rows.length() > 0 ? rows.optJSONObject(0) : null;
                         String name = profile == null ? "" : profile.optString("display_name", "");
                         if (name == null || name.trim().isEmpty()) {
