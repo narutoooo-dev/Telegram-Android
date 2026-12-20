@@ -11,7 +11,7 @@ on:
         description: 'Which variants to build'
         type: choice
         default: release
-        options: [release, beta, all]
+        options: [release, beta, admin, all]
   push:
     branches: [flash-server]
     paths:
@@ -32,10 +32,11 @@ jobs:
     steps:
       - id: pick
         run: |
-          ALL='[{"variant":"debug","task":":TMessagesProj_App:assembleAfatDebug","apk_glob":"TMessagesProj_App/build/outputs/apk/**/*.apk"},{"variant":"beta-ha-public","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_public","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk"},{"variant":"beta-ha-private","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_private","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk"},{"variant":"beta-ha-hardcore","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_hardcore","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk"},{"variant":"standalone","task":":TMessagesProj_AppStandalone:assembleAfatStandalone","apk_glob":"TMessagesProj_AppStandalone/build/outputs/apk/**/*.apk"},{"variant":"release","task":":TMessagesProj_App:assembleAfatRelease","apk_glob":"TMessagesProj_App/build/outputs/apk/**/*.apk"},{"variant":"huawei-release","task":":TMessagesProj_AppHuawei:assembleAfatRelease","apk_glob":"TMessagesProj_AppHuawei/build/outputs/apk/**/*.apk"}]'
+          ALL='[{"variant":"debug","task":":TMessagesProj_App:assembleAfatDebug","apk_glob":"TMessagesProj_App/build/outputs/apk/**/*.apk"},{"variant":"beta-ha-public","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_public","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk"},{"variant":"beta-ha-private","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_private","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk"},{"variant":"beta-ha-hardcore","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_hardcore","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk"},{"variant":"standalone","task":":TMessagesProj_AppStandalone:assembleAfatStandalone","apk_glob":"TMessagesProj_AppStandalone/build/outputs/apk/**/*.apk"},{"variant":"release","task":":TMessagesProj_App:assembleAfatRelease","apk_glob":"TMessagesProj_App/build/outputs/apk/**/*.apk"},{"variant":"huawei-release","task":":TMessagesProj_AppHuawei:assembleAfatRelease","apk_glob":"TMessagesProj_AppHuawei/build/outputs/apk/**/*.apk"},{"variant":"admin","task":":TMessagesProj_AppAdmin:assembleRelease","apk_glob":"TMessagesProj_AppAdmin/build/outputs/apk/**/*.apk"}]'
           case "${{ inputs.variants }}" in
             all) M="$ALL" ;;
             beta) M=$(echo "$ALL" | jq -c '[.[] | select(.variant | startswith("beta"))]') ;;
+            admin) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "admin")]') ;;
             *) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "release")]') ;;
           esac
           echo "matrix={\"include\":$M}" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,67 @@
+{
+  "project_info": {
+    "project_number": "972405913425",
+    "project_id": "telegram-2a7cf",
+    "storage_bucket": "telegram-2a7cf.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:972405913425:android:1ba3d2ddffc9da55608570",
+        "android_client_info": {
+          "package_name": "org.flash.messenger"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBzOiEk-sIiykxnxwX6qKMAFVCEFQdnzYY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:972405913425:android:425d0d003c57b281608570",
+        "android_client_info": {
+          "package_name": "org.flash.messenger.admin"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBzOiEk-sIiykxnxwX6qKMAFVCEFQdnzYY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:972405913425:android:34c9babe4f1104b3608570",
+        "android_client_info": {
+          "package_name": "org.flash.messenger.beta"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBzOiEk-sIiykxnxwX6qKMAFVCEFQdnzYY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
