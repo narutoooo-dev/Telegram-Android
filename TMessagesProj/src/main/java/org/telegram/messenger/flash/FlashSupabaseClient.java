@@ -93,11 +93,16 @@ public final class FlashSupabaseClient {
     /** Same as request() but the response is a JSON array (PostgREST lists). */
     public void requestArray(String method, String url, JSONObject body,
                              Callback<JSONArray> callback) {
+        requestArray(method, url, body, true, callback);
+    }
+
+    public void requestArray(String method, String url, JSONObject body, boolean auth,
+                             Callback<JSONArray> callback) {
         pool.execute(() -> {
             try {
                 String text = rawRequest(method, url,
                         body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
-                        "application/json", true);
+                        "application/json", auth);
                 if (text == null || text.isEmpty()) {
                     callback.onSuccess(new JSONArray());
                 } else {
@@ -108,8 +113,8 @@ public final class FlashSupabaseClient {
                             : new JSONArray().put(t.startsWith("{") ? new JSONObject(t) : t));
                 }
             } catch (HttpError e) {
-                if (e.code == 401 && refreshToken != null && refreshOnce()) {
-                    requestArray(method, url, body, callback);
+                if (auth && e.code == 401 && refreshToken != null && refreshOnce()) {
+                    requestArray(method, url, body, true, callback);
                 } else {
                     callback.onError(e.code, e.getMessage());
                 }
@@ -194,6 +199,17 @@ public final class FlashSupabaseClient {
     /** PostgREST RPC: POST /rest/v1/rpc/<fn> */
     public void rpc(String fn, JSONObject args, Callback<JSONArray> callback) {
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, callback);
+    }
+
+    /**
+     * RPC with the publishable (anon) key only, never a saved session token.
+     * Login-start RPCs must use this: a stale/revoked access token left in
+     * prefs from a previous sign-in makes PostgREST reject the request with
+     * 401 before the function runs, so no verification session is created
+     * and the original phone screen silently goes nowhere (2026-12-20).
+     */
+    public void rpcAnon(String fn, JSONObject args, Callback<JSONArray> callback) {
+        requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, false, callback);
     }
 }
 

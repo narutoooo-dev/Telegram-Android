@@ -545,14 +545,29 @@ public final class FlashBridge {
     // ---------- auth ----------
 
     private static void startPhoneVerification(RequestDelegate cb) {
+        startPhoneVerification(cb, 0);
+    }
+
+    // Anon RPC (never a stale saved session token: PostgREST 401s before
+    // the function runs and no session is created) + retries, because a
+    // lost/truncated response is safe to retry: a new start cancels the
+    // previous pending session for the same number server-side.
+    private static void startPhoneVerification(RequestDelegate cb, int attempt) {
         try {
-            client().rpc("start_phone_verification",
+            client().rpcAnon("start_phone_verification",
                     new JSONObject().put("p_phone", pendingPhone),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             JSONObject r = rows.length() > 0 ? rows.optJSONObject(0) : null;
                             if (r == null || r.has("error")) {
-                                err(cb, 500, "BOT_NOT_CONFIGURED");
+                                String e = r == null ? "" : r.optString("error", "");
+                                if ("flood_wait".equals(e)) {
+                                    err(cb, 420, "FLOOD_WAIT_3600");
+                                } else if ("phone_invalid".equals(e)) {
+                                    err(cb, 400, "PHONE_NUMBER_INVALID");
+                                } else {
+                                    err(cb, 500, "BOT_NOT_CONFIGURED");
+                                }
                                 return;
                             }
                             pendingSessionId = r.optString("session_id", "");
@@ -582,12 +597,22 @@ public final class FlashBridge {
                             pollBotVerification(pendingSessionId, pendingCode, 0);
                         }
                         @Override public void onError(int code, String msg) {
-                            err(cb, 500, "FLASH_ERROR");
+                            retryStartPhoneVerification(cb, attempt);
                         }
                     });
         } catch (Exception e) {
-            err(cb, 500, "FLASH_ERROR");
+            retryStartPhoneVerification(cb, attempt);
         }
+    }
+
+    private static void retryStartPhoneVerification(RequestDelegate cb, int attempt) {
+        if (attempt >= 4) {
+            err(cb, 500, "FLASH_ERROR");
+            return;
+        }
+        new android.os.Handler(android.os.Looper.getMainLooper())
+                .postDelayed(() -> startPhoneVerification(cb, attempt + 1),
+                        1500L * (attempt + 1));
     }
 
     /** Poll until the bot verification lands, then exchange for a session. */
@@ -598,7 +623,7 @@ public final class FlashBridge {
             return;
         }
         try {
-            client().rpc("check_phone_verification",
+            client().rpcAnon("check_phone_verification",
                     new JSONObject().put("p_session", pendingSessionId),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
@@ -1391,7 +1416,7 @@ public final class FlashBridge {
         }
         if (!sessionId.equals(pollingSessionId) || attempt > 150) return;
         try {
-            client().rpc("check_phone_verification",
+            client().rpcAnon("check_phone_verification",
                     new JSONObject().put("p_session", sessionId),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
