@@ -1,15 +1,14 @@
 package org.flash.messenger.admin;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.SharedPreferences;
-import android.graphics.Color;
 import android.os.Bundle;
 import android.text.InputType;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
-import android.widget.EditText;
+import android.view.inputmethod.EditorInfo;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -17,6 +16,23 @@ import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.R;
+import org.telegram.ui.ActionBar.ActionBar;
+import org.telegram.ui.ActionBar.AlertDialog;
+import org.telegram.ui.ActionBar.BottomSheet;
+import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.Cells.HeaderCell;
+import org.telegram.ui.Cells.ShadowSectionCell;
+import org.telegram.ui.Cells.TextInfoPrivacyCell;
+import org.telegram.ui.Cells.TextSettingsCell;
+import org.telegram.ui.Components.EditTextBoldCursor;
+import org.telegram.ui.Components.FragmentFloatingButton;
+import org.telegram.ui.Components.LayoutHelper;
+import org.telegram.ui.Components.OutlineTextContainerView;
+import org.telegram.ui.Components.RLottieImageView;
+import org.telegram.ui.Components.TransformableLoginButtonView;
 
 import java.io.BufferedReader;
 import java.io.InputStream;
@@ -28,10 +44,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 
 /**
- * Flash Admin — separate owner/admin app (org.flash.messenger.admin).
- * Design follows the main app: Telegram-style rows, blue accent, dark
- * surface, RTL Fusha. Every action is a server RPC that re-checks
- * owner/admin and writes an audit row; nothing is cosmetic.
+ * Flash Admin (org.flash.messenger.admin).
+ * UI is built ONLY from the fork's original Telegram components:
+ * LoginActivity email-stage components (RLottieImageView, OutlineTextContainerView,
+ * EditTextBoldCursor, FragmentFloatingButton + TransformableLoginButtonView),
+ * ActionBar, HeaderCell / TextSettingsCell / ShadowSectionCell / TextInfoPrivacyCell,
+ * BottomSheet, Theme colors and AndroidUtilities fonts. No invented layouts.
+ * Every action is a server RPC that re-checks owner/admin and audits.
  */
 public class MainActivity extends Activity {
     private static final String BASE = "https://iupoiaczrjmuuiqawziy.supabase.co";
@@ -46,7 +65,6 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        getWindow().getDecorView().setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         token = prefs().getString("token", null);
         if (token == null) showLogin(); else verifyAdmin();
     }
@@ -55,61 +73,112 @@ public class MainActivity extends Activity {
         return getSharedPreferences("flash_admin", MODE_PRIVATE);
     }
 
-    private LinearLayout screen(String title) {
+    // ---------- original-component screen scaffolding ----------
+    private LinearLayout screen(String title, boolean back) {
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        frame.addView(column, LayoutHelper.createFrame(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+
+        ActionBar actionBar = new ActionBar(this);
+        actionBar.setTitle(title);
+        if (back) {
+            actionBar.setBackButtonImage(R.drawable.ic_ab_back);
+            actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
+                @Override public void onItemClick(int id) {
+                    if (id == -1) verifyAdmin();
+                }
+            });
+        }
+        column.addView(actionBar, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.rgb(14, 22, 33));
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 64, 48, 64);
-        scroll.addView(root);
-        TextView t = new TextView(this);
-        t.setText(title);
-        t.setTextColor(Color.WHITE);
-        t.setTextSize(24);
-        t.setGravity(Gravity.RIGHT);
-        root.addView(t);
-        setContentView(scroll);
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT,
+                ScrollView.LayoutParams.WRAP_CONTENT));
+        column.addView(scroll, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, 0, 1f));
+        setContentView(frame);
         return root;
     }
 
-    private TextView label(String text) {
-        TextView t = new TextView(this);
-        t.setText(text);
-        t.setTextColor(Color.rgb(170, 185, 200));
-        t.setTextSize(15);
-        t.setPadding(0, 24, 0, 8);
-        root.addView(t);
-        return t;
+    private void header(String text) {
+        HeaderCell cell = new HeaderCell(this);
+        cell.setText(text);
+        cell.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+        root.addView(cell, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
     }
 
-    private EditText field(String hint, boolean password) {
-        EditText e = new EditText(this);
-        e.setHint(hint);
-        e.setHintTextColor(Color.rgb(120, 135, 150));
-        e.setTextColor(Color.WHITE);
-        e.setGravity(Gravity.RIGHT);
-        if (password) e.setInputType(InputType.TYPE_CLASS_NUMBER
+    private void info(String text) {
+        TextInfoPrivacyCell cell = new TextInfoPrivacyCell(this);
+        cell.setText(text);
+        root.addView(cell, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+    }
+
+    private void shadow() {
+        root.addView(new ShadowSectionCell(this), LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+    }
+
+    private TextSettingsCell row(String text, String value, boolean divider,
+                                 View.OnClickListener click) {
+        TextSettingsCell cell = new TextSettingsCell(this);
+        cell.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+        if (value == null) cell.setText(text, divider);
+        else cell.setTextAndValue(text, value, divider);
+        if (click != null) {
+            cell.setOnClickListener(click);
+            cell.setBackground(Theme.getSelectorDrawable(false));
+        }
+        root.addView(cell, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        return cell;
+    }
+
+    private EditTextBoldCursor field(String hint, boolean password) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+        OutlineTextContainerView outline = new OutlineTextContainerView(this);
+        outline.setText(hint);
+        EditTextBoldCursor edit = new EditTextBoldCursor(this);
+        edit.setCursorSize(AndroidUtilities.dp(20));
+        edit.setCursorWidth(1.5f);
+        edit.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        edit.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17);
+        edit.setMaxLines(1);
+        edit.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+        if (password) edit.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        root.addView(e);
-        return e;
-    }
-
-    private Button button(String text, View.OnClickListener click) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setTextColor(Color.WHITE);
-        b.setBackgroundColor(Color.rgb(42, 171, 238));
-        b.setOnClickListener(click);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, 16, 0, 0);
-        root.addView(b, lp);
-        return b;
+        edit.setOnFocusChangeListener((v, hasFocus) ->
+                outline.animateSelection(hasFocus ? 1f : 0f));
+        edit.setBackground(null);
+        edit.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(16),
+                AndroidUtilities.dp(16), AndroidUtilities.dp(16));
+        outline.attachEditText(edit);
+        outline.addView(edit, LayoutHelper.createFrame(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
+        wrap.addView(outline, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, 58, 16, 12, 16, 12));
+        root.addView(wrap, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        return edit;
     }
 
     private void toast(String text) {
         runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
+    }
+
+    private void sheet(String title, String[] items,
+                       android.content.DialogInterface.OnClickListener click) {
+        new BottomSheet.Builder(this).setTitle(title).setItems(items, click).show();
     }
 
     // ---------- network ----------
@@ -143,17 +212,12 @@ public class MainActivity extends Activity {
                     }
                 }
                 String text = sb.toString().trim();
-                if (code < 200 || code >= 300) {
-                    cb.run(null, text);
-                } else if (text.isEmpty()) {
-                    cb.run(new JSONArray(), null);
-                } else if (text.startsWith("[")) {
-                    cb.run(new JSONArray(text), null);
-                } else if (text.startsWith("{")) {
+                if (code < 200 || code >= 300) cb.run(null, text);
+                else if (text.isEmpty()) cb.run(new JSONArray(), null);
+                else if (text.startsWith("[")) cb.run(new JSONArray(text), null);
+                else if (text.startsWith("{"))
                     cb.run(new JSONArray().put(new JSONObject(text)), null);
-                } else {
-                    cb.run(new JSONArray().put(text), null);
-                }
+                else cb.run(new JSONArray().put(text), null);
             } catch (Exception e) {
                 cb.run(null, String.valueOf(e.getMessage()));
             }
@@ -171,31 +235,79 @@ public class MainActivity extends Activity {
     private JSONObject obj(Object... kv) {
         JSONObject o = new JSONObject();
         try {
-            for (int i = 0; i + 1 < kv.length; i += 2) o.put(String.valueOf(kv[i]), kv[i + 1]);
+            for (int i = 0; i + 1 < kv.length; i += 2)
+                o.put(String.valueOf(kv[i]), kv[i + 1]);
         } catch (Exception ignored) {}
         return o;
     }
 
-    // ---------- login ----------
+    // ---------- login: original LoginActivity email-stage components ----------
     private void showLogin() {
-        screen("إدارة Flash");
-        label("تسجيل دخول المالك أو المشرف فقط");
-        EditText email = field("البريد الإلكتروني", false);
-        EditText pin = field("الرمز المكوّن من 6 أرقام", true);
-        button("تسجيل الدخول", v -> {
-            request("POST", BASE + "/auth/v1/token?grant_type=password",
-                    obj("email", email.getText().toString().trim(),
-                            "password", pin.getText().toString().trim()), false,
-                    (rows, error) -> {
-                        if (error != null || rows == null || rows.length() == 0) {
-                            toast("بيانات الدخول غير صحيحة");
-                            return;
-                        }
-                        token = rows.optJSONObject(0).optString("access_token", null);
-                        prefs().edit().putString("token", token).apply();
-                        verifyAdmin();
-                    });
-        });
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        frame.addView(column, LayoutHelper.createFrame(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+        root = column;
+
+        FrameLayout imageFrame = new FrameLayout(this);
+        RLottieImageView image = new RLottieImageView(this);
+        image.setAnimation(R.raw.tsv_setup_mail, 120, 120);
+        image.setAutoRepeat(false);
+        imageFrame.addView(image, LayoutHelper.createFrame(120, 120, Gravity.CENTER_HORIZONTAL));
+        column.addView(imageFrame, LayoutHelper.createFrame(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+
+        TextView title = new TextView(this);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18);
+        title.setTypeface(AndroidUtilities.bold());
+        title.setText("إدارة Flash");
+        title.setGravity(Gravity.CENTER);
+        title.setLineSpacing(AndroidUtilities.dp(2), 1.0f);
+        title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+        column.addView(title, LayoutHelper.createFrame(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL, 32, 16, 32, 0));
+
+        TextView subtitle = new TextView(this);
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        subtitle.setGravity(Gravity.CENTER);
+        subtitle.setLineSpacing(AndroidUtilities.dp(2), 1.0f);
+        subtitle.setText("تسجيل دخول المالك أو المشرف فقط");
+        subtitle.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText6));
+        column.addView(subtitle, LayoutHelper.createLinear(
+                LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL, 32, 8, 32, 0));
+
+        EditTextBoldCursor email = field("البريد الإلكتروني", false);
+        email.setInputType(EditorInfo.TYPE_CLASS_TEXT
+                | EditorInfo.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        EditTextBoldCursor pin = field("الرمز المكوّن من 6 أرقام", true);
+
+        FragmentFloatingButton floating = new FragmentFloatingButton(this, null);
+        floating.setButtonVisible(true, false);
+        TransformableLoginButtonView icon = new TransformableLoginButtonView(this);
+        icon.setTransformType(TransformableLoginButtonView.TRANSFORM_OPEN_ARROW);
+        icon.setProgress(1f);
+        icon.setDrawBackground(false);
+        floating.addView(icon, LayoutHelper.createFrame(56, 56, Gravity.CENTER));
+        floating.addAdditionalView(icon);
+        frame.addView(floating, FragmentFloatingButton.createDefaultLayoutParamsBig());
+        floating.setOnClickListener(v -> request("POST",
+                BASE + "/auth/v1/token?grant_type=password",
+                obj("email", email.getText().toString().trim(),
+                        "password", pin.getText().toString().trim()), false,
+                (rows, error) -> {
+                    if (error != null || rows == null || rows.length() == 0) {
+                        toast("بيانات الدخول غير صحيحة");
+                        return;
+                    }
+                    token = rows.optJSONObject(0).optString("access_token", null);
+                    prefs().edit().putString("token", token).apply();
+                    verifyAdmin();
+                }));
+        setContentView(frame);
     }
 
     private void verifyAdmin() {
@@ -213,68 +325,68 @@ public class MainActivity extends Activity {
         }));
     }
 
-    // ---------- home ----------
+    // ---------- home: original settings cells ----------
     private void showHome(JSONObject me) {
-        screen("إدارة Flash");
-        label("مرحبًا " + me.optString("display_name", "") + " (" + me.optString("role", "") + ")");
-        TextView stats = label("جارٍ تحميل الإحصائيات…");
+        screen("إدارة Flash", false);
+        header(me.optString("display_name", "") + " (" + me.optString("role", "") + ")");
+        TextSettingsCell stats = row("الإحصائيات", "…", false, null);
         rpc("admin_stats", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
             if (rows != null && rows.length() > 0) {
                 JSONObject s = rows.optJSONObject(0);
-                stats.setText("المستخدمون: " + s.optLong("users")
-                        + " | بريميوم: " + s.optLong("premium_users")
-                        + " | موثّقون: " + s.optLong("verified_users")
-                        + " | محظورون: " + s.optLong("banned_users")
-                        + "\nالمجموعات: " + s.optLong("groups")
-                        + " | القنوات: " + s.optLong("channels")
-                        + " | الرسائل: " + s.optLong("messages")
-                        + "\nبلاغات مفتوحة: " + s.optLong("open_reports")
-                        + " | بوتات: " + s.optLong("bots")
-                        + " | هدايا: " + s.optLong("gifts")
-                        + " | نجوم: " + s.optLong("stars_total"));
+                stats.setTextAndValue("المستخدمون / بريميوم / موثّقون",
+                        s.optLong("users") + " / " + s.optLong("premium_users")
+                                + " / " + s.optLong("verified_users"), true);
+                row("المجموعات / القنوات / الرسائل",
+                        s.optLong("groups") + " / " + s.optLong("channels")
+                                + " / " + s.optLong("messages"), true, null);
+                row("بلاغات مفتوحة / بوتات / هدايا / نجوم",
+                        s.optLong("open_reports") + " / " + s.optLong("bots")
+                                + " / " + s.optLong("gifts") + " / "
+                                + s.optLong("stars_total"), false, null);
+                shadow();
+                header("الإدارة");
+                row("المستخدمون", null, true, v -> showUsers());
+                row("البلاغات", null, true, v -> showReports());
+                row("المجموعات والقنوات", null, true, v -> showChats());
+                row("البوتات", null, true, v -> showBots());
+                row("الهدايا وإنشاء هدية", null, true, v -> showGifts());
+                row("اليوزرات المميزة", null, true, v -> showUsernames());
+                row("إعلان رسمي", null, true, v -> showAnnounce());
+                row("مفاتيح الميزات والتوزيع", null, true, v -> showFlags());
+                row("سجل التدقيق", null, false, v -> showAudit());
+                shadow();
+                TextSettingsCell logout = row("تسجيل الخروج", null, false, v -> {
+                    token = null;
+                    prefs().edit().remove("token").apply();
+                    showLogin();
+                });
+                logout.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
             }
         }));
-        button("المستخدمون", v -> showUsers());
-        button("البلاغات", v -> showReports());
-        button("المجموعات والقنوات", v -> showChats());
-        button("البوتات", v -> showBots());
-        button("الهدايا وإنشاء هدية", v -> showGifts());
-        button("اليوزرات المميزة", v -> showUsernames());
-        button("إعلان رسمي", v -> showAnnounce());
-        button("مفاتيح الميزات والتوزيع", v -> showFlags());
-        button("سجل التدقيق", v -> showAudit());
-        button("تسجيل الخروج", v -> {
-            token = null;
-            prefs().edit().remove("token").apply();
-            showLogin();
-        });
-    }
-
-    private void back(JSONObject me) {
-        button("عودة", v -> verifyAdmin());
     }
 
     private void listScreen(String title, String table, String query,
                             java.util.function.Function<JSONObject, String> line,
                             java.util.function.Consumer<JSONObject> onTap) {
-        screen(title);
-        label("جارٍ التحميل…");
+        screen(title, true);
+        info("جارٍ التحميل…");
         select(table, query, (rows, error) -> runOnUiThread(() -> {
-            screen(title);
-            if (rows == null || rows.length() == 0) label("لا توجد عناصر");
+            screen(title, true);
+            if (rows == null || rows.length() == 0) info("لا توجد عناصر");
             else for (int i = 0; i < rows.length(); i++) {
-                JSONObject row = rows.optJSONObject(i);
-                if (row != null) button(line.apply(row), v -> onTap.accept(row));
+                JSONObject r = rows.optJSONObject(i);
+                if (r != null) row(line.apply(r), null, i < rows.length() - 1,
+                        v -> onTap.accept(r));
             }
-            back(null);
+            shadow();
         }));
     }
 
     // ---------- users ----------
     private void showUsers() {
-        screen("المستخدمون");
-        EditText search = field("ابحث بالاسم أو اليوزرنيم (اتركه فارغًا للكل)", false);
-        button("بحث", v -> {
+        screen("المستخدمون", true);
+        EditTextBoldCursor search = field("ابحث بالاسم أو اليوزرنيم", false);
+        row("بحث", null, false, v -> {
             String q = search.getText().toString().trim();
             String query = "select=*&order=created_at.desc&limit=50"
                     + (q.isEmpty() ? "" : "&or=(display_name.ilike.*" + q
@@ -286,7 +398,8 @@ public class MainActivity extends Activity {
                             + (u.optBoolean("is_banned") ? " ⛔" : ""),
                     this::userActions);
         });
-        back(null);
+        shadow();
+        info("اترك البحث فارغًا لعرض أحدث المستخدمين.");
     }
 
     private void userActions(JSONObject u) {
@@ -301,9 +414,8 @@ public class MainActivity extends Activity {
                 u.optBoolean("is_fake") ? "إزالة FAKE" : "وضع FAKE",
                 u.optBoolean("is_banned") ? "فك الحظر" : "حظر الحساب ⛔",
         };
-        new AlertDialog.Builder(this)
-                .setTitle(u.optString("display_name", "") + " @" + u.optString("username", "-"))
-                .setItems(actions, (dialog, which) -> {
+        sheet(u.optString("display_name", "") + " @" + u.optString("username", "-"),
+                actions, (dialog, which) -> {
                     switch (which) {
                         case 0: flag("admin_set_user_flag", id, "is_verified", !u.optBoolean("is_verified")); break;
                         case 1: flag("admin_set_user_flag", id, "is_official", !u.optBoolean("is_official")); break;
@@ -314,7 +426,7 @@ public class MainActivity extends Activity {
                         case 6: flag("admin_set_user_flag", id, "is_fake", !u.optBoolean("is_fake")); break;
                         case 7: flag("admin_set_user_flag", id, "is_banned", !u.optBoolean("is_banned")); break;
                     }
-                }).show();
+                });
     }
 
     private void flag(String fn, String id, String field, boolean value) {
@@ -323,7 +435,8 @@ public class MainActivity extends Activity {
     }
 
     private void rpcDone(String fn, JSONObject args) {
-        rpc(fn, args, (rows, error) -> toast(error == null ? "تم التنفيذ على السيرفر ✔" : "رفض السيرفر: " + error));
+        rpc(fn, args, (rows, error) -> toast(error == null
+                ? "تم التنفيذ على السيرفر ✔" : "رفض السيرفر: " + error));
     }
 
     // ---------- reports / chats / bots ----------
@@ -331,12 +444,11 @@ public class MainActivity extends Activity {
         listScreen("البلاغات", "reports", "select=*&order=created_at.desc&limit=50",
                 r -> r.optString("target_type") + " | " + r.optString("category")
                         + " | " + r.optString("status") + " | " + r.optString("details"),
-                r -> new AlertDialog.Builder(this).setTitle("إجراء على البلاغ")
-                        .setItems(new String[]{"قيد المراجعة", "تم الإجراء", "رفض البلاغ"},
-                                (d, w) -> rpcDone("admin_set_report_status",
-                                        obj("p_report", r.optString("id"), "p_status",
-                                                new String[]{"reviewing", "actioned", "dismissed"}[w])))
-                        .show());
+                r -> sheet("إجراء على البلاغ",
+                        new String[]{"قيد المراجعة", "تم الإجراء", "رفض البلاغ"},
+                        (d, w) -> rpcDone("admin_set_report_status",
+                                obj("p_report", r.optString("id"), "p_status",
+                                        new String[]{"reviewing", "actioned", "dismissed"}[w]))));
     }
 
     private void showChats() {
@@ -346,70 +458,76 @@ public class MainActivity extends Activity {
                         + " @" + c.optString("username", "-")
                         + (c.optBoolean("is_verified") ? " ✔" : "")
                         + (c.optBoolean("is_closed") ? " ⛔" : ""),
-                c -> new AlertDialog.Builder(this).setTitle(c.optString("title"))
-                        .setItems(new String[]{
-                                        c.optBoolean("is_verified") ? "إلغاء التوثيق" : "توثيق ✔",
-                                        c.optBoolean("is_scam") ? "إزالة SCAM" : "وضع SCAM",
-                                        c.optBoolean("is_fake") ? "إزالة FAKE" : "وضع FAKE",
-                                        c.optBoolean("is_closed") ? "فتح" : "إغلاق ⛔"},
-                                (d, w) -> flag("admin_set_chat_flag", c.optString("id"),
-                                        new String[]{"is_verified", "is_scam", "is_fake", "is_closed"}[w],
-                                        !c.optBoolean(new String[]{"is_verified", "is_scam", "is_fake", "is_closed"}[w])))
-                        .show());
+                c -> {
+                    String[] fields = {"is_verified", "is_scam", "is_fake", "is_closed"};
+                    sheet(c.optString("title"), new String[]{
+                                    c.optBoolean("is_verified") ? "إلغاء التوثيق" : "توثيق ✔",
+                                    c.optBoolean("is_scam") ? "إزالة SCAM" : "وضع SCAM",
+                                    c.optBoolean("is_fake") ? "إزالة FAKE" : "وضع FAKE",
+                                    c.optBoolean("is_closed") ? "فتح" : "إغلاق ⛔"},
+                            (d, w) -> flag("admin_set_chat_flag", c.optString("id"),
+                                    fields[w], !c.optBoolean(fields[w])));
+                });
     }
 
     private void showBots() {
         listScreen("البوتات", "bots", "select=*&order=created_at.desc&limit=50",
                 b -> b.optString("display_name") + " @" + b.optString("username")
                         + (b.optBoolean("is_active") ? "" : " ⛔"),
-                b -> new AlertDialog.Builder(this).setTitle("@" + b.optString("username"))
-                        .setItems(new String[]{
-                                        b.optBoolean("is_verified") ? "إلغاء التوثيق" : "توثيق ✔",
-                                        b.optBoolean("is_scam") ? "إزالة SCAM" : "وضع SCAM",
-                                        b.optBoolean("is_fake") ? "إزالة FAKE" : "وضع FAKE",
-                                        b.optBoolean("is_active") ? "تعليق البوت" : "تفعيل البوت"},
-                                (d, w) -> flag("admin_set_bot_flag", b.optString("id"),
-                                        new String[]{"is_verified", "is_scam", "is_fake", "is_active"}[w],
-                                        !b.optBoolean(new String[]{"is_verified", "is_scam", "is_fake", "is_active"}[w])))
-                        .show());
+                b -> {
+                    String[] fields = {"is_verified", "is_scam", "is_fake", "is_active"};
+                    sheet("@" + b.optString("username"), new String[]{
+                                    b.optBoolean("is_verified") ? "إلغاء التوثيق" : "توثيق ✔",
+                                    b.optBoolean("is_scam") ? "إزالة SCAM" : "وضع SCAM",
+                                    b.optBoolean("is_fake") ? "إزالة FAKE" : "وضع FAKE",
+                                    b.optBoolean("is_active") ? "تعليق البوت" : "تفعيل البوت"},
+                            (d, w) -> flag("admin_set_bot_flag", b.optString("id"),
+                                    fields[w], !b.optBoolean(fields[w])));
+                });
     }
 
     // ---------- gifts ----------
     private void showGifts() {
-        screen("الهدايا");
-        button("➕ إنشاء هدية جديدة", v -> createGift());
-        label("الكتالوج الحالي:");
+        screen("الهدايا", true);
+        row("إنشاء هدية جديدة", null, false, v -> createGift());
+        shadow();
+        header("الكتالوج الحالي");
         select("gifts_catalog", "select=*&order=created_at.desc&limit=50",
                 (rows, error) -> runOnUiThread(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject g = rows.optJSONObject(i);
-                        if (g != null) button("🎁 " + g.optString("name") + " — "
-                                        + g.optLong("stars_price") + " نجمة"
+                        if (g != null) row("🎁 " + g.optString("name"),
+                                g.optLong("stars_price") + " نجمة"
                                         + (g.optBoolean("is_active") ? "" : " (متوقفة)"),
-                                v -> grantGift(g));
+                                i < rows.length() - 1, v -> grantGift(g));
                     }
-                    back(null);
+                    shadow();
                 }));
     }
 
     private void createGift() {
-        screen("إنشاء هدية");
-        label("المعاينة: 🎁 ستظهر بهذا الاسم والسعر في كتالوج الهدايا. جرّبها أولًا بمنحها لنفسك قبل تفعيل البيع.");
-        EditText slug = field("المعرّف الإنجليزي (مثال: golden_star)", false);
-        EditText name = field("اسم الهدية", false);
-        EditText desc = field("الوصف", false);
-        EditText price = field("السعر بالنجوم", false);
+        screen("إنشاء هدية", true);
+        info("المعاينة: 🎁 ستظهر بهذا الاسم والسعر في كتالوج الهدايا. جرّبها أولًا بمنحها لنفسك قبل تفعيل البيع.");
+        EditTextBoldCursor slug = field("المعرّف الإنجليزي (مثال: golden_star)", false);
+        EditTextBoldCursor name = field("اسم الهدية", false);
+        EditTextBoldCursor desc = field("الوصف", false);
+        EditTextBoldCursor price = field("السعر بالنجوم", false);
         price.setInputType(InputType.TYPE_CLASS_NUMBER);
-        EditText supply = field("الكمية المحدودة (اتركه فارغًا لغير محدود)", false);
+        EditTextBoldCursor supply = field("الكمية المحدودة (فارغ = غير محدود)", false);
         supply.setInputType(InputType.TYPE_CLASS_NUMBER);
-        EditText rarity = field("الندرة: common / rare / epic / legendary", false);
-        button("حفظ كمسودة (غير مفعّلة)", v -> saveGift(slug, name, desc, price, supply, rarity, false));
-        button("حفظ وتفعيل البيع", v -> saveGift(slug, name, desc, price, supply, rarity, true));
-        back(null);
+        EditTextBoldCursor rarity = field("الندرة: common / rare / epic / legendary", false);
+        shadow();
+        row("حفظ كمسودة (غير مفعّلة)", null, true,
+                v -> saveGift(slug, name, desc, price, supply, rarity, false));
+        row("حفظ وتفعيل البيع", null, false,
+                v -> saveGift(slug, name, desc, price, supply, rarity, true));
+        shadow();
     }
 
-    private void saveGift(EditText slug, EditText name, EditText desc, EditText price,
-                          EditText supply, EditText rarity, boolean active) {
+    private void saveGift(EditTextBoldCursor slug, EditTextBoldCursor name,
+                          EditTextBoldCursor desc, EditTextBoldCursor price,
+                          EditTextBoldCursor supply, EditTextBoldCursor rarity,
+                          boolean active) {
         try {
             JSONObject args = obj(
                     "p_slug", slug.getText().toString().trim(),
@@ -432,29 +550,30 @@ public class MainActivity extends Activity {
     }
 
     private void grantGift(JSONObject gift) {
-        screen("منح هدية: " + gift.optString("name"));
-        label("اختر المستخدم:");
+        screen("منح هدية: " + gift.optString("name"), true);
+        header("اختر المستخدم");
         select("profiles", "select=*&order=created_at.desc&limit=50",
                 (rows, error) -> runOnUiThread(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject u = rows.optJSONObject(i);
-                        if (u != null) button(u.optString("display_name") + " @"
-                                        + u.optString("username", "-"),
+                        if (u != null) row(u.optString("display_name"),
+                                "@" + u.optString("username", "-"),
+                                i < rows.length() - 1,
                                 v -> rpcDone("admin_grant_gift",
                                         obj("p_gift", gift.optString("id"),
                                                 "p_user", u.optString("id"))));
                     }
-                    back(null);
+                    shadow();
                 }));
     }
 
     // ---------- usernames / announce / flags / audit ----------
     private void showUsernames() {
-        screen("اليوزرات المميزة");
-        EditText username = field("اليوزرنيم (بدون @)", false);
-        EditText price = field("السعر بالنجوم", false);
+        screen("اليوزرات المميزة", true);
+        EditTextBoldCursor username = field("اليوزرنيم (بدون @)", false);
+        EditTextBoldCursor price = field("السعر بالنجوم", false);
         price.setInputType(InputType.TYPE_CLASS_NUMBER);
-        button("حجز / تسعير", v -> {
+        row("حجز / تسعير", null, false, v -> {
             try {
                 rpcDone("admin_reserve_username", obj(
                         "p_username", username.getText().toString().trim().toLowerCase(),
@@ -462,49 +581,55 @@ public class MainActivity extends Activity {
                         "p_price", Long.parseLong(price.getText().toString().trim())));
             } catch (Exception e) { toast("راجع السعر"); }
         });
-        label("المحجوزة حاليًا:");
+        shadow();
+        header("المحجوزة حاليًا");
         select("premium_usernames", "select=*&order=created_at.desc&limit=50",
                 (rows, error) -> runOnUiThread(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject u = rows.optJSONObject(i);
-                        if (u != null) label("@" + u.optString("username") + " — "
-                                + u.optString("status") + " — " + u.optLong("price_stars") + " نجمة");
+                        if (u != null) row("@" + u.optString("username"),
+                                u.optString("status") + " — "
+                                        + u.optLong("price_stars") + " نجمة",
+                                i < rows.length() - 1, null);
                     }
-                    back(null);
+                    shadow();
                 }));
     }
 
     private void showAnnounce() {
-        screen("إعلان رسمي");
-        EditText title = field("العنوان", false);
-        EditText body = field("نص الإعلان", false);
-        button("نشر الإعلان", v -> rpcDone("admin_announce",
+        screen("إعلان رسمي", true);
+        EditTextBoldCursor title = field("العنوان", false);
+        EditTextBoldCursor body = field("نص الإعلان", false);
+        row("نشر الإعلان", null, false, v -> rpcDone("admin_announce",
                 obj("p_title", title.getText().toString().trim(),
                         "p_body", body.getText().toString().trim())));
-        back(null);
+        shadow();
     }
 
     private void showFlags() {
-        screen("مفاتيح الميزات");
-        EditText key = field("مفتاح الميزة (مثال: channels_beta)", false);
-        EditText rollout = field("نسبة التوزيع 0-100", false);
+        screen("مفاتيح الميزات", true);
+        EditTextBoldCursor key = field("مفتاح الميزة (مثال: channels_beta)", false);
+        EditTextBoldCursor rollout = field("نسبة التوزيع 0-100", false);
         rollout.setInputType(InputType.TYPE_CLASS_NUMBER);
-        button("تفعيل", v -> setFlag(key, rollout, true));
-        button("إيقاف", v -> setFlag(key, rollout, false));
-        label("الحالية:");
+        row("تفعيل", null, true, v -> setFlag(key, rollout, true));
+        row("إيقاف", null, false, v -> setFlag(key, rollout, false));
+        shadow();
+        header("الحالية");
         select("feature_flags", "select=*&order=key",
                 (rows, error) -> runOnUiThread(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject f = rows.optJSONObject(i);
-                        if (f != null) label(f.optString("key") + " — "
-                                + (f.optBoolean("is_enabled") ? "مفعّلة" : "متوقفة")
-                                + " — " + f.optInt("rollout_percent") + "%");
+                        if (f != null) row(f.optString("key"),
+                                (f.optBoolean("is_enabled") ? "مفعّلة" : "متوقفة")
+                                        + " — " + f.optInt("rollout_percent") + "%",
+                                i < rows.length() - 1, null);
                     }
-                    back(null);
+                    shadow();
                 }));
     }
 
-    private void setFlag(EditText key, EditText rollout, boolean enabled) {
+    private void setFlag(EditTextBoldCursor key, EditTextBoldCursor rollout,
+                         boolean enabled) {
         try {
             rpcDone("admin_set_flag", obj(
                     "p_key", key.getText().toString().trim(),
@@ -519,6 +644,9 @@ public class MainActivity extends Activity {
                 "select=*&order=created_at.desc&limit=50",
                 a -> a.optString("action") + " | " + a.optString("target_type")
                         + " | " + a.optString("created_at"),
-                a -> toast(a.optString("details")));
+                a -> new AlertDialog.Builder(this)
+                        .setTitle(a.optString("action"))
+                        .setMessage(a.optString("details"))
+                        .setPositiveButton("حسنًا", null).show());
     }
 }

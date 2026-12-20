@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.ref }}-${{ inputs.variants }}
   cancel-in-progress: true
 
 jobs:
