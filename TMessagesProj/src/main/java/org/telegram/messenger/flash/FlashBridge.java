@@ -26,15 +26,19 @@ import java.util.UUID;
  * instead of Telegram MTProto. Anything not wired yet fails closed with
  * FLASH_UNSUPPORTED (never dials Telegram; native DC list is empty too).
  *
- * Login (interim, until Meta reverse-WhatsApp is configured):
- * original phone screen -> original add-email screen -> original email
- * code screen, where the 6-digit code is the account PIN/password
- * (email + PIN on Supabase Auth, autoconfirm on for testing) ->
+ * Login: original phone screen -> reverse Telegram-bot verification
+ * (app opens bot with digits-only code, user sends code + shares phone
+ * number once, server matches, original code screen completes) ->
  * original register (name) screen for new accounts -> chat list.
+ * Bot username server-configured (app_config, no rebuild); token only in
+ * Edge Function secrets. Until the bot is configured, email fallback:
+ * original add-email -> email code screen (6-digit PIN password).
  */
 public final class FlashBridge {
     private static String pendingPhone = "";
     private static String pendingEmail = "";
+    private static String pendingSessionId = "";
+    private static String pendingCode = "";
 
     private FlashBridge() {}
 
@@ -94,15 +98,15 @@ public final class FlashBridge {
         try {
             if (object instanceof TLRPC.TL_auth_sendCode) {
                 pendingPhone = ((TLRPC.TL_auth_sendCode) object).phone_number;
-                TLRPC.TL_auth_sentCode res = new TLRPC.TL_auth_sentCode();
-                res.phone_code_hash = "flash";
-                TLRPC.TL_auth_sentCodeTypeSetUpEmailRequired type =
-                        new TLRPC.TL_auth_sentCodeTypeSetUpEmailRequired();
-                type.google_signin_allowed = false;
-                type.apple_signin_allowed = false;
-                res.type = type;
-                res.timeout = 60;
-                ok(cb, res);
+                startPhoneVerification(cb);
+            } else if (object instanceof TLRPC.TL_auth_signIn) {
+                TLRPC.TL_auth_signIn req = (TLRPC.TL_auth_signIn) object;
+                if (req.email_verification instanceof TLRPC.TL_emailVerificationCode) {
+                    signInOrUp(pendingEmail,
+                            ((TLRPC.TL_emailVerificationCode) req.email_verification).code, cb);
+                } else {
+                    claimPhoneVerification(req.phone_code, cb, 0);
+                }
             } else if (object instanceof TL_account.sendVerifyEmailCode) {
                 pendingEmail = ((TL_account.sendVerifyEmailCode) object).email;
                 TL_account.sentEmailCode res = new TL_account.sentEmailCode();
@@ -161,6 +165,117 @@ public final class FlashBridge {
     }
 
     // ---------- auth ----------
+
+    private static void startPhoneVerification(RequestDelegate cb) {
+        try {
+            client().rpc("start_phone_verification",
+                    new JSONObject().put("p_phone", pendingPhone),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject r = rows.length() > 0 ? rows.optJSONObject(0) : null;
+                            if (r == null || r.has("error")) {
+                                // Bot not configured yet: email fallback screens.
+                                TLRPC.TL_auth_sentCode res = new TLRPC.TL_auth_sentCode();
+                                res.phone_code_hash = "flash";
+                                TLRPC.TL_auth_sentCodeTypeSetUpEmailRequired type =
+                                        new TLRPC.TL_auth_sentCodeTypeSetUpEmailRequired();
+                                type.google_signin_allowed = false;
+                                type.apple_signin_allowed = false;
+                                res.type = type;
+                                res.timeout = 60;
+                                ok(cb, res);
+                                return;
+                            }
+                            pendingSessionId = r.optString("session_id", "");
+                            pendingCode = r.optString("code", "");
+                            String bot = r.optString("bot_username", "");
+                            try {
+                                android.content.Intent intent = new android.content.Intent(
+                                        android.content.Intent.ACTION_VIEW,
+                                        android.net.Uri.parse("https://t.me/" + bot
+                                                + "?start=" + pendingCode));
+                                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                ApplicationLoader.applicationContext.startActivity(intent);
+                            } catch (Exception e) {
+                                FileLog.e(e);
+                            }
+                            TLRPC.TL_auth_sentCode res = new TLRPC.TL_auth_sentCode();
+                            res.phone_code_hash = pendingSessionId;
+                            TLRPC.TL_auth_sentCodeTypeSms type =
+                                    new TLRPC.TL_auth_sentCodeTypeSms();
+                            type.length = 6;
+                            res.type = type;
+                            res.timeout = 60;
+                            ok(cb, res);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) {
+            err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    /** Poll until the bot verification lands, then exchange for a session. */
+    private static void claimPhoneVerification(String typedCode, RequestDelegate cb, int attempt) {
+        if (pendingSessionId.isEmpty() || typedCode == null
+                || !typedCode.equals(pendingCode)) {
+            err(cb, 400, "PHONE_CODE_INVALID");
+            return;
+        }
+        try {
+            client().rpc("check_phone_verification",
+                    new JSONObject().put("p_session", pendingSessionId),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject r = rows.length() > 0 ? rows.optJSONObject(0) : null;
+                            String status = r == null ? "" : r.optString("status", "");
+                            if ("verified".equals(status)) {
+                                exchangePhoneSession(cb);
+                            } else if ("pending".equals(status) && attempt < 60) {
+                                new android.os.Handler(android.os.Looper.getMainLooper())
+                                        .postDelayed(() -> claimPhoneVerification(
+                                                typedCode, cb, attempt + 1), 3000);
+                            } else {
+                                err(cb, 400, "PHONE_CODE_EXPIRED");
+                            }
+                        }
+                        @Override public void onError(int code, String msg) {
+                            err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) {
+            err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static void exchangePhoneSession(RequestDelegate cb) {
+        try {
+            JSONObject body = new JSONObject()
+                    .put("session_id", pendingSessionId)
+                    .put("code", pendingCode);
+            client().request("POST", FlashServerConfig.FUNCTIONS_URL + "/phone-login",
+                    body, false, new FlashSupabaseClient.Callback<JSONObject>() {
+                        @Override public void onSuccess(JSONObject json) {
+                            new FlashAuth(client()).acceptSession(json,
+                                    new FlashSupabaseClient.Callback<JSONObject>() {
+                                        @Override public void onSuccess(JSONObject s) {
+                                            afterSession(cb);
+                                        }
+                                        @Override public void onError(int c, String m) {
+                                            err(cb, 500, "FLASH_ERROR");
+                                        }
+                                    });
+                        }
+                        @Override public void onError(int code, String msg) {
+                            err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) {
+            err(cb, 500, "FLASH_ERROR");
+        }
+    }
 
     private static void signInOrUp(String email, String pin, RequestDelegate cb) {
         if (email == null || email.isEmpty() || pin == null || pin.length() < 6) {

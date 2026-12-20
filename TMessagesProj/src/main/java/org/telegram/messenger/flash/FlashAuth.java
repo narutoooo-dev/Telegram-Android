@@ -5,15 +5,13 @@ import org.json.JSONObject;
 
 /**
  * Auth behind the ORIGINAL registration screens (no invented screens):
- *  - Phone + password with reverse-WhatsApp verification is the primary
- *    flow Naruto chose; it activates when WHATSAPP_VERIFY_NUMBER + the
- *    Meta Cloud API webhook are configured server-side. The client shows
- *    the original code-entry screen, the user sends the shown code FROM
- *    their WhatsApp TO our number, the server webhook marks the
- *    phone_verification_sessions row verified (hashes only), then the
- *    client exchanges the verified session + password for a Supabase JWT
- *    via the server function (to be deployed as an Edge Function; the
- *    schema side is already live in v2).
+ *  - Phone with reverse Telegram-bot verification is the primary flow
+ *    Naruto chose (2026-12-20, replacing WhatsApp for this app): original
+ *    phone screen -> app opens the bot with a digits-only code -> user
+ *    sends the code and shares their phone number once -> server matches
+ *    shared number + code + open session -> original code screen
+ *    completes. Bot username is server-configured (app_config); bot token
+ *    lives only in Edge Function secrets. See FlashBridge.
  *  - Email + password fallback below is fully wired to Supabase Auth NOW.
  *    Note: mailer_autoconfirm was enabled 2026-12-20 for device testing, so
  *    email signup returns a session immediately. Revisit before public
@@ -110,6 +108,12 @@ public final class FlashAuth {
                         callback.onError(code, msg);
                     }
                 });
+    }
+
+    /** Accept a session minted by the phone-login Edge Function. */
+    public void acceptSession(JSONObject json,
+                              FlashSupabaseClient.Callback<JSONObject> callback) {
+        onSession(json, null, callback);
     }
 
     public void signOut() {

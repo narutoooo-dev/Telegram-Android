@@ -17,11 +17,10 @@ public final class FlashServerConfig {
             "wss://iupoiaczrjmuuiqawziy.supabase.co/realtime/v1/websocket"
                     + "?apikey=" + SUPABASE_PUBLISHABLE_KEY + "&vsn=1.0.0";
 
-    /** Reverse-WhatsApp verification number: filled once Meta Cloud API is set
-     *  up (Naruto's dedicated WhatsApp Business number). Empty = phone login
-     *  not yet active; email fallback stays available behind the original
-     *  registration screens. Never hardcode a personal number here. */
-    public static final String WHATSAPP_VERIFY_NUMBER = "";
+    /** Reverse verification is via Telegram bot (username server-configured
+     *  in app_config, token only in Edge Function secrets). Email fallback
+     *  stays when no bot is configured. */
+    public static final String FUNCTIONS_URL = SUPABASE_URL + "/functions/v1";
 
     private FlashServerConfig() {}
 }
