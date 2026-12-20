@@ -624,6 +624,14 @@ public final class FlashBridge {
     }
 
     private static void exchangePhoneSession(RequestDelegate cb) {
+        exchangePhoneSession(cb, 0);
+    }
+
+    // The server exchange is idempotent until the verification session
+    // expires, so a lost/truncated response (server consumed the session
+    // and signed in, app never received it: 2026-12-20 device FLASH_ERROR)
+    // is retried instead of failing the original code screen.
+    private static void exchangePhoneSession(RequestDelegate cb, int attempt) {
         try {
             JSONObject body = new JSONObject()
                     .put("session_id", pendingSessionId)
@@ -634,31 +642,45 @@ public final class FlashBridge {
                             new FlashAuth(client()).acceptSession(json,
                                     new FlashSupabaseClient.Callback<JSONObject>() {
                                         @Override public void onSuccess(JSONObject s) {
-                                            afterSession(cb);
+                                            afterSession(cb, 0);
                                         }
                                         @Override public void onError(int c, String m) {
-                                            err(cb, 500, "FLASH_ERROR");
+                                            retryExchange(cb, attempt);
                                         }
                                     });
                         }
                         @Override public void onError(int code, String msg) {
-                            err(cb, 500, "FLASH_ERROR");
+                            retryExchange(cb, attempt);
                         }
                     });
         } catch (Exception e) {
-            err(cb, 500, "FLASH_ERROR");
+            retryExchange(cb, attempt);
         }
     }
 
+    private static void retryExchange(RequestDelegate cb, int attempt) {
+        if (attempt >= 4) {
+            err(cb, 500, "FLASH_ERROR");
+            return;
+        }
+        new android.os.Handler(android.os.Looper.getMainLooper())
+                .postDelayed(() -> exchangePhoneSession(cb, attempt + 1),
+                        1500L * (attempt + 1));
+    }
+
     private static void afterSession(RequestDelegate cb) {
+        afterSession(cb, 0);
+    }
+
+    private static void afterSession(RequestDelegate cb, int attempt) {
         String uid = client().getUserId();
         client().select("profiles", "id=eq." + uid + "&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject profile = rows.length() > 0 ? rows.optJSONObject(0) : null;
                         viewerIsOwner = profile != null && "owner".equals(profile.optString("role"));
-                        FlashPush.registerCurrent();
-                        startRealtime();
+                        try { FlashPush.registerCurrent(); } catch (Exception e) { FileLog.e(e); }
+                        try { startRealtime(); } catch (Exception e) { FileLog.e(e); }
                         String name = profile == null ? "" : profile.optString("display_name", "");
                         if (name == null || name.trim().isEmpty()) {
                             ok(cb, new TLRPC.TL_auth_authorizationSignUpRequired());
@@ -669,7 +691,13 @@ public final class FlashBridge {
                         }
                     }
                     @Override public void onError(int code, String msg) {
-                        err(cb, 500, "FLASH_ERROR");
+                        if (attempt >= 4) {
+                            err(cb, 500, "FLASH_ERROR");
+                        } else {
+                            new android.os.Handler(android.os.Looper.getMainLooper())
+                                    .postDelayed(() -> afterSession(cb, attempt + 1),
+                                            1500L * (attempt + 1));
+                        }
                     }
                 });
     }
