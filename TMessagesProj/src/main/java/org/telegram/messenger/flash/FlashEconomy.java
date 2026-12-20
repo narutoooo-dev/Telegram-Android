@@ -22,6 +22,10 @@ final class FlashEconomy {
     private FlashEconomy() {}
 
     static boolean handle(int account, TLObject request, RequestDelegate cb) {
+        // Calls/live + transcription/translation live in FlashCalls/FlashAi
+        // (v23: fixed call_signals columns/kinds, TURN/SFU config, quotas).
+        if (FlashAi.handle(request, cb)) return true;
+        if (FlashCalls.handle(request, cb)) return true;
         if (request instanceof TL_stars.TL_payments_getStarsStatus) {
             starsStatus(cb);
             return true;
@@ -30,14 +34,69 @@ final class FlashEconomy {
             starsStatus(cb);
             return true;
         }
-        if (request instanceof TL_stars.TL_payments_getStarsTopupOptions
-                || request instanceof TL_stars.TL_payments_getStarsGiftOptions
-                || request instanceof TL_stars.TL_payments_getStarsGiveawayOptions) {
-            // Real-money purchase needs a merchant account (Naruto blocker).
-            org.telegram.tgnet.Vector<TL_stars.TL_starsTopupOption> empty =
+        if (request instanceof TL_stars.TL_payments_getStarsTopupOptions) {
+            // Real-money Stars plans from our server (v22). Until the owner
+            // enables a provider + plans in Admin, list_payment_plans
+            // returns configured=false and no plans, so the original
+            // screen honestly shows no purchasable options.
+            paymentPlans("stars", (configured, provider, plans) -> {
+                org.telegram.tgnet.Vector<TL_stars.TL_starsTopupOption> options =
+                        new org.telegram.tgnet.Vector<>(
+                                TL_stars.TL_starsTopupOption::TLdeserialize);
+                if (configured) {
+                    for (int i = 0; i < plans.length(); i++) {
+                        JSONObject plan = plans.optJSONObject(i);
+                        if (plan == null) continue;
+                        TL_stars.TL_starsTopupOption option =
+                                new TL_stars.TL_starsTopupOption();
+                        option.stars = plan.optLong("stars_amount", 0);
+                        option.currency = plan.optString("currency", "EGP");
+                        option.amount = plan.optLong("amount_minor", 0);
+                        options.add(option);
+                    }
+                }
+                FlashBridge.ok(cb, options);
+            });
+            return true;
+        }
+        if (request instanceof TL_stars.TL_payments_getStarsGiftOptions) {
+            paymentPlans("stars", (configured, provider, plans) -> {
+                org.telegram.tgnet.Vector<TL_stars.TL_starsGiftOption> options =
+                        new org.telegram.tgnet.Vector<>(
+                                TL_stars.TL_starsGiftOption::TLdeserialize);
+                if (configured) {
+                    for (int i = 0; i < plans.length(); i++) {
+                        JSONObject plan = plans.optJSONObject(i);
+                        if (plan == null) continue;
+                        TL_stars.TL_starsGiftOption option =
+                                new TL_stars.TL_starsGiftOption();
+                        option.stars = plan.optLong("stars_amount", 0);
+                        option.currency = plan.optString("currency", "EGP");
+                        option.amount = plan.optLong("amount_minor", 0);
+                        options.add(option);
+                    }
+                }
+                FlashBridge.ok(cb, options);
+            });
+            return true;
+        }
+        if (request instanceof TL_stars.TL_payments_getStarsGiveawayOptions) {
+            // Giveaways are not sold on our server; honest empty list.
+            org.telegram.tgnet.Vector<TL_stars.TL_starsGiveawayWinnersOption> empty =
                     new org.telegram.tgnet.Vector<>(
-                            TL_stars.TL_starsTopupOption::TLdeserialize);
+                            TL_stars.TL_starsGiveawayWinnersOption::TLdeserialize);
             FlashBridge.ok(cb, empty);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_payments_getPaymentForm) {
+            paymentForm((TLRPC.TL_payments_getPaymentForm) request, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_payments_sendPaymentForm
+                || request instanceof TL_stars.TL_payments_sendStarsForm) {
+            // Card data never goes through our server and a purchase is
+            // never faked: activation is webhook-only after hosted checkout.
+            FlashBridge.err(cb, 403, "PAYMENT_NOT_CONFIGURED");
             return true;
         }
         if (request instanceof TL_stars.getStarGifts) {
@@ -62,9 +121,7 @@ final class FlashEconomy {
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getInlineBotResults) {
-            TLRPC.TL_messages_botResults res = new TLRPC.TL_messages_botResults();
-            res.query_id = 0;
-            FlashBridge.ok(cb, res);
+            inlineBotResults((TLRPC.TL_messages_getInlineBotResults) request, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_messages_sendInlineBotResult) {
@@ -78,65 +135,26 @@ final class FlashEconomy {
             FlashBridge.ok(cb, res);
             return true;
         }
-        if (request instanceof TLRPC.TL_messages_transcribeAudio) {
-            transcribe((TLRPC.TL_messages_transcribeAudio) request, cb);
-            return true;
-        }
-        if (request instanceof TLRPC.TL_messages_translateText) {
-            translateText((TLRPC.TL_messages_translateText) request, cb);
-            return true;
-        }
-        if (request instanceof TLRPC.TL_messages_rateTranscribedAudio) {
-            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
-            return true;
-        }
-        if (request instanceof TL_phone.requestCall) {
-            requestCall((TL_phone.requestCall) request, cb);
-            return true;
-        }
-        if (request instanceof TL_phone.acceptCall) {
-            acceptCall((TL_phone.acceptCall) request, cb);
-            return true;
-        }
-        if (request instanceof TL_phone.confirmCall) {
-            confirmCall((TL_phone.confirmCall) request, cb);
-            return true;
-        }
-        if (request instanceof TL_phone.discardCall) {
-            discardCall((TL_phone.discardCall) request, cb);
-            return true;
-        }
-        if (request instanceof TL_phone.sendSignalingData) {
-            sendSignaling((TL_phone.sendSignalingData) request, cb);
-            return true;
-        }
-        if (request instanceof TL_phone.receivedCall
-                || request instanceof TL_phone.setCallRating
-                || request instanceof TL_phone.saveCallDebug) {
-            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
-            return true;
-        }
-        if (request instanceof TL_phone.getCallConfig) {
-            TLRPC.TL_dataJSON res = new TLRPC.TL_dataJSON();
-            res.data = "{}";
-            FlashBridge.ok(cb, res);
-            return true;
-        }
-        if (request instanceof TL_phone.createGroupCall
-                || request instanceof TL_phone.joinGroupCall
-                || request instanceof TL_phone.leaveGroupCall
-                || request instanceof TL_phone.discardGroupCall
-                || request instanceof TL_phone.getGroupCall
-                || request instanceof TL_phone.getGroupParticipants) {
-            // Group calls/live need an SFU account (postponed by Naruto).
-            FlashBridge.err(cb, 403, "GROUP_CALL_UNAVAILABLE");
-            return true;
-        }
         if (request instanceof TLRPC.TL_payments_getPremiumGiftCodeOptions) {
-            org.telegram.tgnet.Vector<TLRPC.TL_premiumGiftOption> empty =
-                    new org.telegram.tgnet.Vector<>(
-                            TLRPC.TL_premiumGiftOption::TLdeserialize);
-            FlashBridge.ok(cb, empty);
+            paymentPlans("premium", (configured, provider, plans) -> {
+                org.telegram.tgnet.Vector<TLRPC.TL_premiumGiftOption> options =
+                        new org.telegram.tgnet.Vector<>(
+                                TLRPC.TL_premiumGiftOption::TLdeserialize);
+                if (configured) {
+                    for (int i = 0; i < plans.length(); i++) {
+                        JSONObject plan = plans.optJSONObject(i);
+                        if (plan == null) continue;
+                        TLRPC.TL_premiumGiftOption option =
+                                new TLRPC.TL_premiumGiftOption();
+                        option.months = Math.max(1, Math.round(
+                                plan.optInt("premium_days", 30) / 30f));
+                        option.currency = plan.optString("currency", "EGP");
+                        option.amount = plan.optLong("amount_minor", 0);
+                        options.add(option);
+                    }
+                }
+                FlashBridge.ok(cb, options);
+            });
             return true;
         }
         return false;
@@ -168,10 +186,10 @@ final class FlashEconomy {
                                                     new TL_stars.TL_starsTransaction();
                                             tx.id = entry.optString("id", "");
                                             tx.amount = TL_stars.StarsAmount.ofStars(
-                                                    entry.optLong("amount", 0));
+                                                    entry.optLong("delta", 0));
                                             tx.date = (int) FlashBridge.epochSeconds(
                                                     entry.optString("created_at", null));
-                                            tx.title = entry.optString("reason", "");
+                                            tx.title = entry.optString("note", "");
                                             tx.description = "";
                                             tx.peer = new TL_stars
                                                     .TL_starsTransactionPeerUnsupported();
@@ -198,21 +216,20 @@ final class FlashEconomy {
         TL_stars.TL_starGift gift = new TL_stars.TL_starGift();
         gift.id = FlashBridge.longId(row.optString("id"));
         gift.gift_id = gift.id;
-        gift.stars = row.optLong("price_stars", 0);
-        gift.convert_stars = row.optLong("convert_stars", 0);
-        gift.upgrade_stars = row.optLong("upgrade_stars", 0);
-        gift.title = row.optString("title", "");
+        gift.stars = row.optLong("stars_price", 0);
+        gift.convert_stars = 0;
+        gift.upgrade_stars = 0;
+        gift.title = row.optString("name", "");
         gift.slug = row.optString("slug", "");
-        int stock = row.optInt("stock", -1);
-        if (stock >= 0) {
+        if (!row.isNull("supply_total")) {
+            int stock = row.optInt("supply_total", 0);
             gift.limited = true;
             gift.availability_total = stock;
             gift.availability_remains = Math.max(0,
-                    stock - row.optInt("sold_count", 0));
+                    stock - row.optInt("supply_minted", 0));
             gift.sold_out = gift.availability_remains == 0;
         }
-        JSONObject media = row.optJSONObject("media");
-        gift.sticker = media == null ? emptyDocument() : FlashFiles.document(media);
+        gift.sticker = emptyDocument();
         return gift;
     }
 
@@ -224,7 +241,7 @@ final class FlashEconomy {
 
     private static void starGifts(RequestDelegate cb) {
         FlashBridge.client().select("gifts_catalog",
-                "is_active=eq.true&select=*&order=price_stars.asc",
+                "is_active=eq.true&select=*&order=stars_price.asc",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         TL_stars.TL_starGifts res = new TL_stars.TL_starGifts();
@@ -265,7 +282,7 @@ final class FlashEconomy {
                                     ? new TL_stars.TL_starGift() : toStarGift(catalog);
                             saved.saved_id = FlashBridge.longId(row.optString("id"));
                             saved.convert_stars = catalog == null ? 0
-                                    : catalog.optLong("convert_stars", 0);
+                                    : 0;
                             res.gifts.add(saved);
                         }
                         FlashBridge.ok(cb, res);
@@ -277,9 +294,182 @@ final class FlashEconomy {
     }
 
     private static void giftAction(TLObject request, RequestDelegate cb) {
-        // Convert/transfer/save go through server RPCs; unsupported shapes fail
-        // honestly instead of pretending.
-        FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+        // Saved-gift ids in TL are lossy longs of our UUIDs, so the exact
+        // ownership row cannot be identified safely here yet. Fail
+        // honestly instead of pretending the action happened.
+        FlashBridge.err(cb, 403, "GIFT_ACTION_UNAVAILABLE");
+    }
+
+    // ---------- real-money payments (v22) ----------
+
+    interface PlansCallback {
+        void onPlans(boolean configured, String provider, JSONArray plans);
+    }
+
+    /** Server plans; configured=false (no merchant yet) means unavailable. */
+    static void paymentPlans(String kind, PlansCallback callback) {
+        try {
+            JSONObject args = new JSONObject();
+            if (kind != null) args.put("p_kind", kind);
+            FlashBridge.client().rpc("list_payment_plans", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject root = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            if (root == null) {
+                                callback.onPlans(false, null, new JSONArray());
+                                return;
+                            }
+                            JSONArray plans = root.optJSONArray("plans");
+                            callback.onPlans(root.optBoolean("configured", false),
+                                    root.optString("provider", null),
+                                    plans == null ? new JSONArray() : plans);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            callback.onPlans(false, null, new JSONArray());
+                        }
+                    });
+        } catch (Exception e) {
+            callback.onPlans(false, null, new JSONArray());
+        }
+    }
+
+    /**
+     * Original payment form backed by our hosted checkout: match the
+     * invoice purpose to an active server plan, create the order through
+     * the payment-webhook Edge Function (which creates the Kashier
+     * session server-side), and hand the original PaymentFormActivity
+     * the hosted checkout URL. Paid state is NEVER claimed here;
+     * activation happens only from the signed webhook.
+     */
+    private static void paymentForm(TLRPC.TL_payments_getPaymentForm req,
+                                    RequestDelegate cb) {
+        String kind = null;
+        long matchStars = -1;
+        long matchAmount = -1;
+        String recipient = null;
+        if (req.invoice instanceof TLRPC.TL_inputInvoiceStars) {
+            TLRPC.InputStorePaymentPurpose purpose =
+                    ((TLRPC.TL_inputInvoiceStars) req.invoice).purpose;
+            if (purpose instanceof TLRPC.TL_inputStorePaymentStarsTopup) {
+                TLRPC.TL_inputStorePaymentStarsTopup topup =
+                        (TLRPC.TL_inputStorePaymentStarsTopup) purpose;
+                kind = "stars";
+                matchStars = topup.stars;
+                matchAmount = topup.amount;
+            } else if (purpose instanceof TLRPC.TL_inputStorePaymentStarsGift) {
+                TLRPC.TL_inputStorePaymentStarsGift gift =
+                        (TLRPC.TL_inputStorePaymentStarsGift) purpose;
+                kind = "stars";
+                matchStars = gift.stars;
+                matchAmount = gift.amount;
+                if (gift.user_id != null) {
+                    recipient = FlashBridge.uuidForLong(gift.user_id.user_id);
+                }
+            }
+        } else if (req.invoice instanceof TLRPC.TL_inputInvoicePremiumGiftCode) {
+            TLRPC.InputStorePaymentPurpose purpose =
+                    ((TLRPC.TL_inputInvoicePremiumGiftCode) req.invoice).purpose;
+            if (purpose instanceof TLRPC.TL_inputStorePaymentPremiumGiftCode) {
+                TLRPC.TL_inputStorePaymentPremiumGiftCode gift =
+                        (TLRPC.TL_inputStorePaymentPremiumGiftCode) purpose;
+                kind = "premium";
+                matchAmount = gift.amount;
+                if (gift.users != null && !gift.users.isEmpty()
+                        && gift.users.get(0) != null) {
+                    recipient = FlashBridge.uuidForLong(
+                            gift.users.get(0).user_id);
+                }
+            }
+        }
+        if (kind == null) {
+            FlashBridge.err(cb, 403, "PAYMENT_NOT_CONFIGURED");
+            return;
+        }
+        final String planKind = kind;
+        final long wantStars = matchStars;
+        final long wantAmount = matchAmount;
+        final String wantRecipient = recipient;
+        paymentPlans(planKind, (configured, provider, plans) -> {
+            if (!configured || provider == null) {
+                FlashBridge.err(cb, 403, "PAYMENT_NOT_CONFIGURED");
+                return;
+            }
+            JSONObject plan = null;
+            for (int i = 0; i < plans.length(); i++) {
+                JSONObject candidate = plans.optJSONObject(i);
+                if (candidate == null) continue;
+                if (wantAmount >= 0
+                        && candidate.optLong("amount_minor", -1) != wantAmount) {
+                    continue;
+                }
+                if (wantStars >= 0
+                        && candidate.optLong("stars_amount", -1) != wantStars) {
+                    continue;
+                }
+                plan = candidate;
+                break;
+            }
+            if (plan == null) {
+                FlashBridge.err(cb, 400, "PAYMENT_PLAN_UNAVAILABLE");
+                return;
+            }
+            startCheckout(plan, provider, wantRecipient, cb);
+        });
+    }
+
+    private static void startCheckout(JSONObject plan, String provider,
+                                      String recipient, RequestDelegate cb) {
+        try {
+            JSONObject body = new JSONObject()
+                    .put("plan_id", plan.optString("id"))
+                    .put("provider", provider)
+                    .put("idempotency_key",
+                            "app-" + UUID.randomUUID().toString());
+            if (recipient != null) body.put("recipient_id", recipient);
+            FlashBridge.client().request("POST",
+                    FlashServerConfig.FUNCTIONS_URL
+                            + "/payment-webhook?action=checkout",
+                    body, true, new FlashSupabaseClient.Callback<JSONObject>() {
+                        @Override public void onSuccess(JSONObject result) {
+                            String url = result.optString("checkout_url", "");
+                            if (url.isEmpty()) {
+                                // Manual route: order exists, activation
+                                // waits for owner confirmation. Surface the
+                                // owner's instructions, never a fake paid.
+                                String instructions = result.optString(
+                                        "manual_instructions", "");
+                                FlashBridge.err(cb, 403, instructions.isEmpty()
+                                        ? "PAYMENT_MANUAL_PENDING"
+                                        : instructions);
+                                return;
+                            }
+                            TLRPC.TL_payments_paymentForm form =
+                                    new TLRPC.TL_payments_paymentForm();
+                            form.form_id = FlashBridge.longId(
+                                    result.optString("order_id", ""));
+                            form.title = plan.optString("title", "Flash");
+                            form.description = plan.optString("description", "");
+                            form.url = url;
+                            form.invoice = new TLRPC.TL_invoice();
+                            form.invoice.currency =
+                                    plan.optString("currency", "EGP");
+                            TLRPC.TL_labeledPrice price =
+                                    new TLRPC.TL_labeledPrice();
+                            price.label = form.title;
+                            price.amount = plan.optLong("amount_minor", 0);
+                            form.invoice.prices.add(price);
+                            FlashBridge.ok(cb, form);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, code == 503 ? 403 : 500,
+                                    code == 503 ? "PAYMENT_NOT_CONFIGURED"
+                                            : "PAYMENT_CHECKOUT_FAILED");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "PAYMENT_CHECKOUT_FAILED");
+        }
     }
 
     // ---------- BotFather / bots ----------
@@ -299,230 +489,234 @@ final class FlashEconomy {
         });
     }
 
-    /** BotFather command handling, called from send path when peer is BotFather. */
-    static void botFatherReply(String chatId, TLRPC.Peer peer, String text) {
-        if (text == null) return;
-        String command = text.trim().toLowerCase();
-        String reply;
-        if (command.startsWith("/start") || command.startsWith("/help")) {
-            reply = "I can help you create and manage bots.\n\n"
-                    + "/newbot - create a new bot\n"
-                    + "/mybots - manage your bots\n"
-                    + "/cancel - cancel the current operation";
-        } else if (command.startsWith("/newbot")) {
-            reply = "Alright, a new bot. How are we going to call it? "
-                    + "Please choose a name for your bot.";
-        } else if (command.startsWith("/mybots")) {
-            reply = "Choose a bot from the list below.";
-        } else {
+    // BotFather chat ids seen this session (positive + negative cache so the
+    // send path does not query the server for every message).
+    private static final java.util.Set<String> botFatherChats =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private static final java.util.Set<String> nonBotFatherChats =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
+    /**
+     * Called from the send path after a text message is stored. If the chat
+     * is the BotFather chat, the server state machine (botfather_handle,
+     * migration v24) processes the full command set (/newbot flow, /mybots,
+     * /setname, /setdescription, /setabouttext, /setuserpic, /setcommands,
+     * /setinline, /setjoingroups, /setprivacy, /token, /revoke, /deletebot)
+     * and inserts the reply as a BotFather message in the original chat.
+     * Bot tokens are returned once inside that reply; only hashes are stored.
+     */
+    static void maybeBotFather(String chatId, String text) {
+        if (chatId == null || text == null || nonBotFatherChats.contains(chatId)) return;
+        if (botFatherChats.contains(chatId)) {
+            botFatherReply(chatId, text);
             return;
         }
-        FlashBridge.sendToChat(chatId, peer, reply, "text", new JSONObject(),
-                null, null, false, 0, null, (response, error) -> {});
+        FlashBridge.client().select("chats",
+                "select=bot_id&id=eq." + chatId,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject chat = rows.length() > 0 ? rows.optJSONObject(0) : null;
+                        String botId = chat == null ? "" : chat.optString("bot_id", "");
+                        if (botId.isEmpty() || "null".equals(botId)) {
+                            nonBotFatherChats.add(chatId);
+                            return;
+                        }
+                        FlashBridge.client().select("bots",
+                                "select=username&id=eq." + botId,
+                                new FlashSupabaseClient.Callback<JSONArray>() {
+                                    @Override public void onSuccess(JSONArray bots) {
+                                        JSONObject bot = bots.length() > 0
+                                                ? bots.optJSONObject(0) : null;
+                                        if (bot != null && "botfather".equals(
+                                                bot.optString("username"))) {
+                                            botFatherChats.add(chatId);
+                                            botFatherReply(chatId, text);
+                                        } else {
+                                            nonBotFatherChats.add(chatId);
+                                        }
+                                    }
+                                    @Override public void onError(int code, String msg) {}
+                                });
+                    }
+                    @Override public void onError(int code, String msg) {}
+                });
     }
 
-    // ---------- transcription / translation ----------
-
-    private static void transcribe(TLRPC.TL_messages_transcribeAudio req,
-                                   RequestDelegate cb) {
-        // Provider key not configured yet: honest unavailable, no fake text.
-        FlashBridge.err(cb, 403, "TRANSCRIPTION_UNAVAILABLE");
-    }
-
-    private static void translateText(TLRPC.TL_messages_translateText req,
-                                      RequestDelegate cb) {
-        FlashBridge.err(cb, 403, "TRANSLATION_UNAVAILABLE");
-    }
-
-    static void translateFeed(TL_feed.TL_feed_translatePosts req, RequestDelegate cb) {
-        FlashBridge.err(cb, 403, "TRANSLATION_UNAVAILABLE");
-    }
-
-    // ---------- calls (signaling only; TURN/SFU are Naruto blockers) ----------
-
-    private static String callIdFor(long peerId) {
-        return FlashBridge.uuidForLong(peerId);
-    }
-
-    private static void insertSignal(String toUser, String kind, JSONObject payload,
-                                     Runnable done) {
+    static void botFatherReply(String chatId, String text) {
         try {
-            JSONObject row = new JSONObject()
-                    .put("from_user", FlashBridge.client().getUserId())
-                    .put("to_user", toUser)
-                    .put("kind", kind)
-                    .put("payload", payload);
-            FlashBridge.client().insert("call_signals", row,
+            FlashBridge.client().rpc("botfather_handle",
+                    new JSONObject().put("p_chat", chatId).put("p_text", text),
                     new FlashSupabaseClient.Callback<JSONArray>() {
-                        @Override public void onSuccess(JSONArray rows) { done.run(); }
-                        @Override public void onError(int code, String msg) { done.run(); }
+                        @Override public void onSuccess(JSONArray rows) {
+                            // Reply message is already inserted server-side as
+                            // BotFather (sender_bot_id); realtime/history in the
+                            // original chat renders it. Nothing to fake locally.
+                        }
+                        @Override public void onError(int code, String msg) {}
+                    });
+        } catch (Exception ignored) {}
+    }
+
+    /**
+     * Inline mode: enqueue the query as a bot update (bot_inline_query);
+     * the bot answers via Bot API answerInlineQuery and results land in
+     * bot_inline_results. Mapping article results into the original inline
+     * UI cells still needs the bot-peer rendering pass + device test, so an
+     * article results are mapped into the original inline cells;
+     * anything unmappable stays an honest empty set, never fake.
+     */
+    private static void inlineBotResults(TLRPC.TL_messages_getInlineBotResults req,
+                                         RequestDelegate cb) {
+        String botUuid = req.bot == null ? null : FlashBridge.uuidForLong(req.bot.user_id);
+        if (botUuid == null) {
+            TLRPC.TL_messages_botResults empty = new TLRPC.TL_messages_botResults();
+            empty.query_id = 0;
+            FlashBridge.ok(cb, empty);
+            return;
+        }
+        FlashBridge.client().select("bots", "select=username&id=eq." + botUuid,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject bot = rows.length() > 0 ? rows.optJSONObject(0) : null;
+                        String username = bot == null ? "" : bot.optString("username", "");
+                        if (username.isEmpty()) {
+                            TLRPC.TL_messages_botResults empty =
+                                    new TLRPC.TL_messages_botResults();
+                            empty.query_id = 0;
+                            FlashBridge.ok(cb, empty);
+                            return;
+                        }
+                        try {
+                            FlashBridge.client().rpc("bot_inline_query",
+                                    new JSONObject().put("p_bot_username", username)
+                                            .put("p_query", req.query == null ? "" : req.query),
+                                    new FlashSupabaseClient.Callback<JSONArray>() {
+                                        @Override public void onSuccess(JSONArray r) {
+                                            JSONObject row = r.length() > 0
+                                                    ? r.optJSONObject(0) : null;
+                                            String qid = row == null ? ""
+                                                    : row.optString("query_id", "");
+                                            if (qid.isEmpty()) {
+                                                TLRPC.TL_messages_botResults res =
+                                                        new TLRPC.TL_messages_botResults();
+                                                res.query_id = 0;
+                                                FlashBridge.ok(cb, res);
+                                            } else {
+                                                pollInlineResults(qid, 0, cb);
+                                            }
+                                        }
+                                        @Override public void onError(int code, String msg) {
+                                            TLRPC.TL_messages_botResults res =
+                                                    new TLRPC.TL_messages_botResults();
+                                            res.query_id = 0;
+                                            FlashBridge.ok(cb, res);
+                                        }
+                                    });
+                        } catch (Exception e) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    }
+                    @Override public void onError(int code, String msg) {
+                        TLRPC.TL_messages_botResults empty = new TLRPC.TL_messages_botResults();
+                        empty.query_id = 0;
+                        FlashBridge.ok(cb, empty);
+                    }
+                });
+    }
+
+
+    /** Poll bot_inline_results briefly, map article results to original TL. */
+    private static void pollInlineResults(String qid, int attempt,
+                                          RequestDelegate cb) {
+        try {
+            FlashBridge.client().rpc("bot_inline_results",
+                    new JSONObject().put("p_query_id", qid),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray r) {
+                            JSONObject row = r.length() > 0
+                                    ? r.optJSONObject(0) : null;
+                            JSONArray results = row == null ? null
+                                    : row.optJSONArray("results");
+                            boolean pending = row != null
+                                    && row.optBoolean("pending", false);
+                            if ((results == null || results.length() == 0)
+                                    && pending && attempt < 6) {
+                                new android.os.Handler(
+                                        android.os.Looper.getMainLooper())
+                                        .postDelayed(() -> pollInlineResults(
+                                                qid, attempt + 1, cb), 700);
+                                return;
+                            }
+                            TLRPC.TL_messages_botResults res =
+                                    new TLRPC.TL_messages_botResults();
+                            res.query_id = qid.hashCode() & 0x7fffffffL;
+                            res.cache_time = row == null ? 0
+                                    : row.optInt("cache_time", 0);
+                            if (results != null) {
+                                for (int i = 0; i < results.length(); i++) {
+                                    JSONObject item = results.optJSONObject(i);
+                                    if (item == null) continue;
+                                    JSONObject content = item.optJSONObject(
+                                            "input_message_content");
+                                    String text = content == null ? ""
+                                            : content.optString("message_text", "");
+                                    if (text.isEmpty()) continue;
+                                    TLRPC.TL_botInlineResult result =
+                                            new TLRPC.TL_botInlineResult();
+                                    result.id = item.optString("id",
+                                            String.valueOf(i));
+                                    result.type = item.optString("type",
+                                            "article");
+                                    result.query_id = res.query_id;
+                                    String title = item.optString("title", "");
+                                    if (!title.isEmpty()) {
+                                        result.title = title;
+                                        result.flags |= 1 << 1;
+                                    }
+                                    String desc = item.optString(
+                                            "description", "");
+                                    if (!desc.isEmpty()) {
+                                        result.description = desc;
+                                        result.flags |= 1 << 2;
+                                    }
+                                    String url = item.optString("url", "");
+                                    if (!url.isEmpty()) {
+                                        result.url = url;
+                                        result.flags |= 1 << 3;
+                                    }
+                                    TLRPC.TL_botInlineMessageText send =
+                                            new TLRPC.TL_botInlineMessageText();
+                                    send.message = text;
+                                    send.no_webpage = content.optBoolean(
+                                            "disable_web_page_preview", false);
+                                    result.send_message = send;
+                                    res.results.add(result);
+                                }
+                            }
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            TLRPC.TL_messages_botResults res =
+                                    new TLRPC.TL_messages_botResults();
+                            res.query_id = 0;
+                            FlashBridge.ok(cb, res);
+                        }
                     });
         } catch (Exception e) {
-            done.run();
-        }
-    }
-
-    private static void requestCall(TL_phone.requestCall req, RequestDelegate cb) {
-        String toUser = req.user_id == null ? null
-                : FlashBridge.uuidForLong(req.user_id.user_id);
-        if (toUser == null) {
-            FlashBridge.err(cb, 400, "USER_ID_INVALID");
-            return;
-        }
-        try {
-            JSONObject payload = new JSONObject()
-                    .put("video", req.video)
-                    .put("random_id", req.random_id)
-                    .put("g_a_hash", android.util.Base64.encodeToString(
-                            req.g_a_hash == null ? new byte[0] : req.g_a_hash,
-                            android.util.Base64.NO_WRAP));
-            insertSignal(toUser, "request", payload, () -> {
-                TL_phone.TL_phone_phoneCall res = new TL_phone.TL_phone_phoneCall();
-                TL_phone.TL_phoneCallWaiting waiting = new TL_phone.TL_phoneCallWaiting();
-                waiting.id = FlashBridge.longId(toUser);
-                waiting.access_hash = waiting.id;
-                waiting.date = (int) (System.currentTimeMillis() / 1000);
-                waiting.admin_id = FlashBridge.longId(
-                        FlashBridge.client().getUserId());
-                waiting.participant_id = waiting.id;
-                waiting.video = req.video;
-                res.phone_call = waiting;
-                FlashBridge.ok(cb, res);
-            });
-        } catch (Exception e) {
             FlashBridge.err(cb, 500, "FLASH_ERROR");
         }
     }
 
-    private static void acceptCall(TL_phone.acceptCall req, RequestDelegate cb) {
-        String toUser = req.peer == null ? null : callIdFor(req.peer.id);
-        if (toUser == null) {
-            FlashBridge.err(cb, 400, "CALL_PEER_INVALID");
-            return;
-        }
-        try {
-            JSONObject payload = new JSONObject().put("g_b",
-                    android.util.Base64.encodeToString(
-                            req.g_b == null ? new byte[0] : req.g_b,
-                            android.util.Base64.NO_WRAP));
-            insertSignal(toUser, "accept", payload, () -> {
-                TL_phone.TL_phone_phoneCall res = new TL_phone.TL_phone_phoneCall();
-                TL_phone.TL_phoneCallAccepted accepted =
-                        new TL_phone.TL_phoneCallAccepted();
-                accepted.id = req.peer.id;
-                accepted.access_hash = req.peer.access_hash;
-                accepted.date = (int) (System.currentTimeMillis() / 1000);
-                accepted.admin_id = req.peer.id;
-                accepted.participant_id = FlashBridge.longId(
-                        FlashBridge.client().getUserId());
-                accepted.g_b = req.g_b;
-                res.phone_call = accepted;
-                FlashBridge.ok(cb, res);
-            });
-        } catch (Exception e) {
-            FlashBridge.err(cb, 500, "FLASH_ERROR");
-        }
-    }
+    // ---------- transcription / translation / calls ----------
+    // Implemented in FlashAi / FlashCalls; kept as delegating entry
+    // points for existing callers (FlashExtra feed translation,
+    // FlashBridge realtime call_signals).
 
-    private static void confirmCall(TL_phone.confirmCall req, RequestDelegate cb) {
-        String toUser = req.peer == null ? null : callIdFor(req.peer.id);
-        if (toUser == null) {
-            FlashBridge.err(cb, 400, "CALL_PEER_INVALID");
-            return;
-        }
-        try {
-            JSONObject payload = new JSONObject()
-                    .put("g_a", android.util.Base64.encodeToString(
-                            req.g_a == null ? new byte[0] : req.g_a,
-                            android.util.Base64.NO_WRAP))
-                    .put("key_fingerprint", req.key_fingerprint);
-            insertSignal(toUser, "confirm", payload, () -> {
-                TL_phone.TL_phone_phoneCall res = new TL_phone.TL_phone_phoneCall();
-                TL_phone.TL_phoneCall call = new TL_phone.TL_phoneCall();
-                call.id = req.peer.id;
-                call.access_hash = req.peer.access_hash;
-                call.date = (int) (System.currentTimeMillis() / 1000);
-                call.admin_id = FlashBridge.longId(FlashBridge.client().getUserId());
-                call.participant_id = req.peer.id;
-                call.g_a_or_b = req.g_a;
-                call.key_fingerprint = req.key_fingerprint;
-                res.phone_call = call;
-                FlashBridge.ok(cb, res);
-            });
-        } catch (Exception e) {
-            FlashBridge.err(cb, 500, "FLASH_ERROR");
-        }
-    }
-
-    private static void discardCall(TL_phone.discardCall req, RequestDelegate cb) {
-        String toUser = req.peer == null ? null : callIdFor(req.peer.id);
-        if (toUser != null) {
-            insertSignal(toUser, "discard", new JSONObject(), () -> {});
-        }
-        TL_phone.TL_phone_phoneCall res = new TL_phone.TL_phone_phoneCall();
-        TL_phone.TL_phoneCallDiscarded discarded = new TL_phone.TL_phoneCallDiscarded();
-        discarded.id = req.peer == null ? 0 : req.peer.id;
-        discarded.need_rating = false;
-        discarded.need_debug = false;
-        res.phone_call = discarded;
-        FlashBridge.ok(cb, res);
-    }
-
-    private static void sendSignaling(TL_phone.sendSignalingData req,
-                                      RequestDelegate cb) {
-        String toUser = req.peer == null ? null : callIdFor(req.peer.id);
-        if (toUser == null) {
-            FlashBridge.err(cb, 400, "CALL_PEER_INVALID");
-            return;
-        }
-        try {
-            JSONObject payload = new JSONObject().put("data",
-                    android.util.Base64.encodeToString(
-                            req.data == null ? new byte[0] : req.data,
-                            android.util.Base64.NO_WRAP));
-            insertSignal(toUser, "signaling", payload,
-                    () -> FlashBridge.ok(cb, new TLRPC.TL_boolTrue()));
-        } catch (Exception e) {
-            FlashBridge.err(cb, 500, "FLASH_ERROR");
-        }
+    static void translateFeed(TL_feed.TL_feed_translatePosts req, RequestDelegate cb) {
+        FlashAi.translateFeed(req, cb);
     }
 
     static void realtimeCall(JSONObject record) {
-        // Incoming call signaling is surfaced by the original call UI through
-        // TL updates; without TURN media may fail on strict NAT (honest limit).
-        String kind = record.optString("kind", "");
-        String from = record.optString("from_user", null);
-        if (from == null || from.equals(FlashBridge.client().getUserId())) return;
-        JSONObject payload = record.optJSONObject("payload");
-        if ("request".equals(kind)) {
-            org.telegram.tgnet.tl.TL_update.TL_updatePhoneCall update =
-                    new org.telegram.tgnet.tl.TL_update.TL_updatePhoneCall();
-            TL_phone.phoneCallRequested requested = new TL_phone.phoneCallRequested();
-            requested.id = FlashBridge.longId(from);
-            requested.access_hash = requested.id;
-            requested.date = (int) (System.currentTimeMillis() / 1000);
-            requested.admin_id = requested.id;
-            requested.participant_id = FlashBridge.longId(
-                    FlashBridge.client().getUserId());
-            requested.video = payload != null && payload.optBoolean("video", false);
-            if (payload != null) {
-                requested.g_a_hash = android.util.Base64.decode(
-                        payload.optString("g_a_hash", ""), android.util.Base64.NO_WRAP);
-            }
-            update.phone_call = requested;
-            TLRPC.TL_updates updates = new TLRPC.TL_updates();
-            updates.updates.add(update);
-            FlashBridge.pushUpdates(updates);
-        } else if ("discard".equals(kind)) {
-            org.telegram.tgnet.tl.TL_update.TL_updatePhoneCall update =
-                    new org.telegram.tgnet.tl.TL_update.TL_updatePhoneCall();
-            TL_phone.TL_phoneCallDiscarded discarded =
-                    new TL_phone.TL_phoneCallDiscarded();
-            discarded.id = FlashBridge.longId(from);
-            update.phone_call = discarded;
-            TLRPC.TL_updates updates = new TLRPC.TL_updates();
-            updates.updates.add(update);
-            FlashBridge.pushUpdates(updates);
-        }
+        FlashCalls.realtimeCall(record);
     }
 }

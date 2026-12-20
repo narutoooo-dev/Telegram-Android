@@ -387,11 +387,16 @@ public class MainActivity extends Activity {
         row("تعديل BotFather (المالك فقط)", null, true, v -> editBotFather());
         row("الهدايا وإنشاء هدية", null, true, v -> showGifts());
         row("اليوزرات المميزة", null, true, v -> showUsernames());
+        row("الدفع والأسعار (المالك فقط)", null, true, v -> showPayments());
         row("الملصقات", null, true, v -> showStickers());
         row("إعلان رسمي", null, true, v -> showAnnounce());
         row("مفاتيح الميزات والتوزيع", null, true, v -> showFlags());
         row("حدود التطبيق (عادي / بريميوم)", null, true, v -> showLimits());
         row("الحد الأدنى للإصدار", null, true, v -> showMinVersion());
+        row("المكالمات واللايف والتفريغ والترجمة", null, true, v -> showCallsAi());
+        row("حالة السيرفر والإيرادات والتخزين", null, true, v -> showStatus());
+        row("أسعار البريميوم وحزم النجوم", null, true, v -> showPricing());
+        row("مزادات اليوزرات", null, true, v -> showAuctions());
         row("سجل التدقيق", null, false, v -> showAudit());
         shadow();
         TextSettingsCell logout = row("تسجيل الخروج", null, false, v -> {
@@ -416,24 +421,140 @@ public class MainActivity extends Activity {
     }
 
     private void showStickers() {
-        listScreen("الملصقات", "sticker_packs", "select=*&order=created_at.desc&limit=100",
-                r -> r.optString("title", "") + " @" + r.optString("short_name", ""),
-                r -> toast(r.optString("title", "")));
+        screen("حزم الملصقات", true);
+        row("إنشاء حزمة جديدة", null, false, v -> createStickerPack());
+        shadow();
+        header("الحزم الحالية");
+        select("sticker_packs", "select=*&order=created_at.desc&limit=100",
+                (rows, error) -> runOnUiThread(() -> {
+                    if (rows != null) for (int i = 0; i < rows.length(); i++) {
+                        JSONObject pack = rows.optJSONObject(i);
+                        if (pack != null) row(pack.optString("title"),
+                                "@" + pack.optString("short_name")
+                                        + (pack.optBoolean("is_active") ? " (منشورة)" : " (مسودة)")
+                                        + (pack.optBoolean("is_scam") ? " SCAM" : ""),
+                                i < rows.length() - 1, v -> stickerPackActions(pack));
+                    }
+                    shadow();
+                }));
+    }
+
+    private void createStickerPack() {
+        screen("إنشاء حزمة ملصقات", true);
+        EditTextBoldCursor slug = field("المعرّف الإنجليزي (مثال: flash_cats)", false);
+        EditTextBoldCursor title = field("اسم الحزمة", false);
+        EditTextBoldCursor shortName = field("الاسم القصير للرابط", false);
+        EditTextBoldCursor kind = field("النوع: stickers / custom_emoji / masks", false);
+        EditTextBoldCursor desc = field("الوصف", false);
+        EditTextBoldCursor cover = field("رابط صورة الغلاف https:// (اختياري)", false);
+        shadow();
+        row("حفظ كمسودة", null, false, v -> rpc("admin_upsert_sticker_pack", obj(
+                "p_slug", slug.getText().toString().trim().toLowerCase(),
+                "p_title", title.getText().toString().trim(),
+                "p_short_name", shortName.getText().toString().trim(),
+                "p_kind", kind.getText().toString().trim().isEmpty()
+                        ? "stickers" : kind.getText().toString().trim(),
+                "p_description", desc.getText().toString().trim(),
+                "p_cover_url", cover.getText().toString().trim().isEmpty()
+                        ? JSONObject.NULL : cover.getText().toString().trim(),
+                "p_official", true, "p_active", false, "p_scam", false),
+                (rows, error) -> runOnUiThread(() -> {
+                    toast(error == null ? "تم حفظ الحزمة كمسودة ✔" : "رفض السيرفر: " + error);
+                    if (error == null) showStickers();
+                })));
+        shadow();
+    }
+
+    private void stickerPackActions(JSONObject pack) {
+        boolean active = pack.optBoolean("is_active");
+        sheet(pack.optString("title"), new String[]{
+                        "إضافة ملصق (رفع ملف)",
+                        active ? "إلغاء النشر" : "نشر الحزمة",
+                        pack.optBoolean("is_scam") ? "إزالة SCAM" : "وضع SCAM",
+                        "معاينة الملصقات"},
+                (d, w) -> {
+                    if (w == 0) uploadContent("stickers/" + pack.optString("slug"),
+                            url -> addStickerItem(pack, url));
+                    else if (w == 1) rpcDone("admin_publish_sticker_pack",
+                            obj("p_pack", pack.optString("id"), "p_publish", !active));
+                    else if (w == 2) rpcDone("admin_upsert_sticker_pack", obj(
+                            "p_slug", pack.optString("slug"),
+                            "p_title", pack.optString("title"),
+                            "p_short_name", pack.optString("short_name"),
+                            "p_kind", pack.optString("kind", "stickers"),
+                            "p_description", pack.optString("description"),
+                            "p_cover_url", pack.isNull("cover_url")
+                                    ? JSONObject.NULL : pack.optString("cover_url"),
+                            "p_official", pack.optBoolean("is_official"),
+                            "p_active", active,
+                            "p_scam", !pack.optBoolean("is_scam")));
+                    else previewStickerPack(pack);
+                });
+    }
+
+    private void addStickerItem(JSONObject pack, String url) {
+        String path = url.substring(url.indexOf("/content/") + "/content/".length());
+        boolean animated = url.endsWith(".tgs") || url.endsWith(".json");
+        boolean video = url.endsWith(".webm");
+        rpcDone("admin_upsert_sticker_item", obj(
+                "p_pack", pack.optString("id"),
+                "p_document_id", path, "p_emoji", "🙂",
+                "p_bucket", "content", "p_path", path,
+                "p_mime", video ? "video/webm" : animated ? "application/x-tgsticker" : "image/webp",
+                "p_width", 512, "p_height", 512, "p_size", 0,
+                "p_animated", animated, "p_video", video, "p_sort", 0));
+    }
+
+    private void previewStickerPack(JSONObject pack) {
+        screen("معاينة: " + pack.optString("title"), true);
+        select("sticker_items", "select=*&pack_id=eq." + pack.optString("id")
+                        + "&order=sort_order,created_at&limit=200",
+                (rows, error) -> runOnUiThread(() -> {
+                    if (rows == null || rows.length() == 0) info("لا توجد ملصقات بعد.");
+                    else for (int i = 0; i < rows.length(); i++) {
+                        JSONObject item = rows.optJSONObject(i);
+                        if (item != null) row(item.optString("emoji") + " " + item.optString("path"),
+                                item.optString("mime_type"), i < rows.length() - 1,
+                                v -> sheet("ملصق", new String[]{"حذف الملصق"},
+                                        (d, w) -> rpcDone("admin_delete_sticker_item",
+                                                obj("p_item", item.optString("id")))));
+                    }
+                    shadow();
+                }));
     }
 
     private void showMinVersion() {
         screen("الحد الأدنى للإصدار", true);
-        info("أقل إصدار مسموح به. من دونه يظهر تحديث إجباري في الشاشة الأصلية.");
-        EditTextBoldCursor field = field("رقم الإصدار", false);
-        row("حفظ", null, false, v -> {
-            try {
-                int version = Integer.parseInt(field.getText().toString().trim());
-                rpcDone("admin_set_min_version", obj("p_version", version));
-            } catch (Exception e) {
-                toast("أدخل رقمًا صحيحًا");
-            }
-        });
+        info("أقل إصدار مسموح به. من دونه يظهر التحديث في الشاشة الأصلية. للمالك فقط.");
+        EditTextBoldCursor code = field("رقم الإصدار (versionCode)", false);
+        code.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor name = field("اسم الإصدار (مثال: 1.2.0)", false);
+        EditTextBoldCursor url = field("رابط التحديث https://", false);
+        EditTextBoldCursor message = field("رسالة التحديث للمستخدم", false);
+        row("حفظ مع تحديث إجباري", null, true, v -> saveMinVersion(code, name, url, message, true));
+        row("حفظ بدون إجبار", null, false, v -> saveMinVersion(code, name, url, message, false));
         shadow();
+        select("app_config", "select=key,value&key=in.(min_app_version,min_version_name,update_url,force_update)",
+                (rows, error) -> runOnUiThread(() -> {
+                    if (rows != null) for (int i = 0; i < rows.length(); i++) {
+                        JSONObject c = rows.optJSONObject(i);
+                        if (c != null) row(c.optString("key"), c.optString("value"), true, null);
+                    }
+                    shadow();
+                }));
+    }
+
+    private void saveMinVersion(EditTextBoldCursor code, EditTextBoldCursor name,
+                                EditTextBoldCursor url, EditTextBoldCursor message,
+                                boolean force) {
+        try {
+            rpcDone("admin_set_min_version_v2", obj(
+                    "p_code", Integer.parseInt(code.getText().toString().trim()),
+                    "p_name", name.getText().toString().trim(),
+                    "p_url", url.getText().toString().trim(),
+                    "p_message", message.getText().toString().trim(),
+                    "p_force", force));
+        } catch (Exception e) { toast("أدخل رقم إصدار صحيحًا"); }
     }
 
     private void listScreen(String title, String table, String query,
@@ -491,6 +612,13 @@ public class MainActivity extends Activity {
                 u.optBoolean("is_scam") ? "إزالة SCAM" : "وضع SCAM",
                 u.optBoolean("is_fake") ? "إزالة FAKE" : "وضع FAKE",
                 u.optBoolean("is_banned") ? "فك الحظر" : "حظر الحساب ⛔",
+                "بريميوم بمدة مخصصة (أيام)",
+                "نجوم بمبلغ مخصص (+/-)",
+                "admin".equals(u.optString("role")) ? "إلغاء صلاحية الأدمن" : "تعيين أدمن (المالك فقط)",
+                "تقييد مؤقت (منع إرسال/إنشاء)",
+                "رفع التقييد",
+                "فرض تسجيل الخروج من كل الأجهزة",
+                "حذف الحساب نهائيًا (المالك فقط) ⛔",
         };
         sheet(u.optString("display_name", "") + " @" + u.optString("username", "-"),
                 actions, (dialog, which) -> {
@@ -503,6 +631,20 @@ public class MainActivity extends Activity {
                         case 5: flag("admin_set_user_flag", id, "is_scam", !u.optBoolean("is_scam")); break;
                         case 6: flag("admin_set_user_flag", id, "is_fake", !u.optBoolean("is_fake")); break;
                         case 7: flag("admin_set_user_flag", id, "is_banned", !u.optBoolean("is_banned")); break;
+                        case 8: customAmount("مدة البريميوم بالأيام", days ->
+                                rpcDone("admin_grant_premium", obj("p_user", id, "p_days", (int) days))); break;
+                        case 9: customAmount("مبلغ النجوم (سالب للخصم)", amount ->
+                                rpcDone("admin_adjust_stars", obj("p_user", id, "p_delta", amount,
+                                        "p_note", "admin", "p_idempotency_key",
+                                        "admin-" + java.util.UUID.randomUUID()))); break;
+                        case 10: rpcDone("admin_set_role", obj("p_user", id, "p_role",
+                                "admin".equals(u.optString("role")) ? "user" : "admin")); break;
+                        case 11: restrictUser(u); break;
+                        case 12: rpcDone("admin_restrict_user", obj("p_user", id, "p_hours", 0,
+                                "p_reason", JSONObject.NULL, "p_can_send", true,
+                                "p_can_create", true)); break;
+                        case 13: rpcDone("admin_force_logout", obj("p_user", id)); break;
+                        case 14: confirmDeleteAccount(u); break;
                     }
                 });
     }
@@ -522,11 +664,20 @@ public class MainActivity extends Activity {
         listScreen("البلاغات", "reports", "select=*&order=created_at.desc&limit=50",
                 r -> r.optString("target_type") + " | " + r.optString("category")
                         + " | " + r.optString("status") + " | " + r.optString("details"),
-                r -> sheet("إجراء على البلاغ",
-                        new String[]{"قيد المراجعة", "تم الإجراء", "رفض البلاغ"},
-                        (d, w) -> rpcDone("admin_set_report_status",
-                                obj("p_report", r.optString("id"), "p_status",
-                                        new String[]{"reviewing", "actioned", "dismissed"}[w]))));
+                r -> {
+                    String[] labels = {"قيد المراجعة", "رفض البلاغ",
+                            "حظر المستخدم المُبلَّغ عنه", "SCAM على المستخدم",
+                            "FAKE على المستخدم", "إغلاق المجموعة/القناة",
+                            "SCAM على المجموعة/القناة", "تعليق البوت 30 يومًا",
+                            "SCAM على البوت", "حذف الرسالة المُبلَّغ عنها"};
+                    String[] actions = {"reviewing", "dismiss", "ban_user", "scam_user",
+                            "fake_user", "close_chat", "scam_chat", "suspend_bot",
+                            "scam_bot", "delete_message"};
+                    sheet("إجراء مباشر على البلاغ", labels,
+                            (d, w) -> rpcDone("admin_report_action",
+                                    obj("p_report", r.optString("id"),
+                                            "p_action", actions[w], "p_note", "admin")));
+                });
     }
 
     private void showChats() {
@@ -558,9 +709,22 @@ public class MainActivity extends Activity {
                                     b.optBoolean("is_verified") ? "إلغاء التوثيق" : "توثيق ✔",
                                     b.optBoolean("is_scam") ? "إزالة SCAM" : "وضع SCAM",
                                     b.optBoolean("is_fake") ? "إزالة FAKE" : "وضع FAKE",
-                                    b.optBoolean("is_active") ? "تعليق البوت" : "تفعيل البوت"},
-                            (d, w) -> flag("admin_set_bot_flag", b.optString("id"),
-                                    fields[w], !b.optBoolean(fields[w])));
+                                    b.optBoolean("is_active") ? "إيقاف البوت" : "تفعيل البوت",
+                                    "تعليق مؤقت 24 ساعة",
+                                    "رفع التعليق المؤقت",
+                                    "إلغاء توكن البوت فورًا"},
+                            (d, w) -> {
+                                if (w < 4) flag("admin_set_bot_flag", b.optString("id"),
+                                        fields[w], !b.optBoolean(fields[w]));
+                                else if (w == 4) rpcDone("admin_suspend_bot", obj(
+                                        "p_bot", b.optString("id"), "p_hours", 24,
+                                        "p_reason", "admin"));
+                                else if (w == 5) rpcDone("admin_suspend_bot", obj(
+                                        "p_bot", b.optString("id"), "p_hours", 0,
+                                        "p_reason", JSONObject.NULL));
+                                else rpcDone("admin_revoke_bot_token",
+                                        obj("p_bot", b.optString("id")));
+                            });
                 });
     }
 
@@ -577,7 +741,7 @@ public class MainActivity extends Activity {
                         if (g != null) row("🎁 " + g.optString("name"),
                                 g.optLong("stars_price") + " نجمة"
                                         + (g.optBoolean("is_active") ? "" : " (متوقفة)"),
-                                i < rows.length() - 1, v -> grantGift(g));
+                                i < rows.length() - 1, v -> giftActions(g));
                     }
                     shadow();
                 }));
@@ -594,19 +758,28 @@ public class MainActivity extends Activity {
         EditTextBoldCursor supply = field("الكمية المحدودة (فارغ = غير محدود)", false);
         supply.setInputType(InputType.TYPE_CLASS_NUMBER);
         EditTextBoldCursor rarity = field("الندرة: common / rare / epic / legendary", false);
+        EditTextBoldCursor animation = field("رابط الأنيميشن https:// (tgs/lottie/webm/gif)", false);
+        EditTextBoldCursor animationType = field("نوع الأنيميشن: tgs / lottie / webm / gif / png", false);
+        row("رفع ملف أنيميشن من الجهاز", null, true,
+                v -> uploadContent("gifts", url -> runOnUiThread(() -> {
+                    animation.setText(url);
+                    toast("تم الرفع ✔ عاين الرابط ثم احفظ");
+                })));
         shadow();
         row("حفظ كمسودة (غير مفعّلة)", null, true,
-                v -> saveGift(slug, name, desc, price, supply, rarity, false));
-        row("حفظ وتفعيل البيع", null, false,
-                v -> saveGift(slug, name, desc, price, supply, rarity, true));
+                v -> saveGift(slug, name, desc, price, supply, rarity, animation, animationType, false));
+        row("حفظ ونشر للبيع", null, false,
+                v -> saveGift(slug, name, desc, price, supply, rarity, animation, animationType, true));
         shadow();
     }
 
     private void saveGift(EditTextBoldCursor slug, EditTextBoldCursor name,
                           EditTextBoldCursor desc, EditTextBoldCursor price,
                           EditTextBoldCursor supply, EditTextBoldCursor rarity,
+                          EditTextBoldCursor animation, EditTextBoldCursor animationType,
                           boolean active) {
         try {
+            String anim = animation.getText().toString().trim();
             JSONObject args = obj(
                     "p_slug", slug.getText().toString().trim(),
                     "p_name", name.getText().toString().trim(),
@@ -614,11 +787,16 @@ public class MainActivity extends Activity {
                     "p_price", Long.parseLong(price.getText().toString().trim()),
                     "p_rarity", rarity.getText().toString().trim().isEmpty()
                             ? "common" : rarity.getText().toString().trim(),
+                    "p_media_url", JSONObject.NULL,
+                    "p_animation_url", anim.isEmpty() ? JSONObject.NULL : anim,
+                    "p_animation_type", anim.isEmpty() ? JSONObject.NULL
+                            : animationType.getText().toString().trim().isEmpty()
+                            ? "tgs" : animationType.getText().toString().trim(),
+                    "p_preview_url", anim.isEmpty() ? JSONObject.NULL : anim,
                     "p_active", active);
             String s = supply.getText().toString().trim();
             args.put("p_supply", s.isEmpty() ? JSONObject.NULL : Integer.parseInt(s));
-            args.put("p_media_url", JSONObject.NULL);
-            rpc("admin_create_gift", args, (rows, error) -> runOnUiThread(() -> {
+            rpc("admin_upsert_gift_v2", args, (rows, error) -> runOnUiThread(() -> {
                 toast(error == null ? "تم حفظ الهدية ✔" : "رفض السيرفر: " + error);
                 if (error == null) showGifts();
             }));
@@ -627,10 +805,58 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void giftActions(JSONObject gift) {
+        boolean active = gift.optBoolean("is_active");
+        sheet(gift.optString("name"), new String[]{
+                        "معاينة الأنيميشن/الصورة",
+                        "اختبار: منح نسخة تجريبية لمستخدم",
+                        active ? "إلغاء النشر" : "نشر الهدية للبيع",
+                        "منح هدية لمستخدم"},
+                (d, w) -> {
+                    if (w == 0) previewGift(gift);
+                    else if (w == 1) pickUserForGift(gift, true);
+                    else if (w == 2) rpcDone("admin_publish_gift",
+                            obj("p_gift", gift.optString("id"), "p_publish", !active));
+                    else pickUserForGift(gift, false);
+                });
+    }
+
+    private void previewGift(JSONObject gift) {
+        screen("معاينة: " + gift.optString("name"), true);
+        String url = gift.optString("preview_url", "");
+        if (url.isEmpty() || "null".equals(url)) url = gift.optString("animation_url", "");
+        if (url.isEmpty() || "null".equals(url)) url = gift.optString("media_url", "");
+        info("السعر: " + gift.optLong("stars_price") + " نجمة | الندرة: "
+                + gift.optString("rarity") + " | النوع: "
+                + gift.optString("animation_type", "-"));
+        info(url.isEmpty() || "null".equals(url)
+                ? "لا توجد صورة أو أنيميشن بعد — ارفع ملفًا أولًا."
+                : "رابط المعاينة: " + url);
+        shadow();
+    }
+
+    private void pickUserForGift(JSONObject gift, boolean test) {
+        screen((test ? "اختبار هدية: " : "منح هدية: ") + gift.optString("name"), true);
+        header("اختر المستخدم");
+        select("profiles", "select=id,username,display_name&order=created_at.desc&limit=50",
+                (rows, error) -> runOnUiThread(() -> {
+                    if (rows != null) for (int i = 0; i < rows.length(); i++) {
+                        JSONObject u = rows.optJSONObject(i);
+                        if (u != null) row(u.optString("display_name"),
+                                "@" + u.optString("username", "-"),
+                                i < rows.length() - 1,
+                                v -> rpcDone(test ? "admin_test_gift" : "admin_grant_gift",
+                                        obj("p_gift", gift.optString("id"),
+                                                "p_user", u.optString("id"))));
+                    }
+                    shadow();
+                }));
+    }
+
     private void grantGift(JSONObject gift) {
         screen("منح هدية: " + gift.optString("name"), true);
         header("اختر المستخدم");
-        select("profiles", "select=*&order=created_at.desc&limit=50",
+        select("profiles", "select=id,username,display_name&order=created_at.desc&limit=50",
                 (rows, error) -> runOnUiThread(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject u = rows.optJSONObject(i);
@@ -668,7 +894,9 @@ public class MainActivity extends Activity {
                         if (u != null) row("@" + u.optString("username"),
                                 u.optString("status") + " — "
                                         + u.optLong("price_stars") + " نجمة",
-                                i < rows.length() - 1, null);
+                                i < rows.length() - 1, v -> sheet("@" + u.optString("username"),
+                                        new String[]{"نقل اليوزر لمستخدم (المالك فقط)"},
+                                        (d, w) -> transferUsername(u.optString("username"))));
                     }
                     shadow();
                 }));
@@ -798,6 +1026,228 @@ public class MainActivity extends Activity {
         shadow();
     }
 
+
+    // ---------- payments: prices/plans/providers (owner only, v22) ----------
+    private void showPayments() {
+        screen("الدفع والأسعار", true);
+        info("جارٍ التحميل…");
+        rpc("admin_payment_overview", new JSONObject(), (rows, error) ->
+                runOnUiThread(() -> {
+                    JSONObject root = rows != null && rows.length() > 0
+                            ? rows.optJSONObject(0) : null;
+                    screen("الدفع والأسعار", true);
+                    if (root == null) {
+                        info("هذا القسم للمالك فقط. رفض السيرفر: " + error);
+                        shadow();
+                        return;
+                    }
+                    JSONObject status = root.optJSONObject("status");
+                    boolean configured = status != null
+                            && status.optBoolean("configured", false);
+                    info(configured
+                            ? "الدفع مهيأ عبر: " + status.optString("provider")
+                            : "الدفع غير مهيأ بعد: لا مزوّد مفعّل أو لا خطط نشطة، "
+                                    + "لذلك تظهر نقاط الشراء في التطبيق غير متاحة "
+                                    + "ولا يُفعَّل أي شراء. مفاتيح التاجر توضع في "
+                                    + "أسرار الخادم فقط، لا هنا ولا في المحادثة.");
+                    header("المزوّدون");
+                    JSONArray providers = root.optJSONArray("providers");
+                    if (providers != null) for (int i = 0; i < providers.length(); i++) {
+                        JSONObject c = providers.optJSONObject(i);
+                        if (c == null) continue;
+                        row(c.optString("provider"),
+                                (c.optBoolean("is_enabled") ? "مفعّل" : "متوقف")
+                                        + " — " + c.optString("mode"),
+                                i < providers.length() - 1,
+                                v -> providerSheet(c));
+                    }
+                    shadow();
+                    header("الخطط والأسعار (بالجنيه)");
+                    JSONArray plans = root.optJSONArray("plans");
+                    if (plans != null) for (int i = 0; i < plans.length(); i++) {
+                        JSONObject plan = plans.optJSONObject(i);
+                        if (plan == null) continue;
+                        row(plan.optString("title") + " (" + plan.optString("kind") + ")",
+                                (plan.optLong("amount_minor") / 100.0) + " "
+                                        + plan.optString("currency", "EGP")
+                                        + (plan.optBoolean("is_active")
+                                                ? " — نشطة" : " — متوقفة"),
+                                i < plans.length() - 1,
+                                v -> editPaymentPlan(plan));
+                    }
+                    row("إنشاء خطة جديدة", null, false,
+                            v -> editPaymentPlan(null));
+                    shadow();
+                    header("أحدث الطلبات");
+                    JSONArray orders = root.optJSONArray("recent_orders");
+                    if (orders == null || orders.length() == 0) {
+                        info("لا توجد طلبات بعد.");
+                    } else for (int i = 0; i < orders.length(); i++) {
+                        JSONObject o = orders.optJSONObject(i);
+                        if (o == null) continue;
+                        row(o.optString("sku") + " — " + o.optString("status"),
+                                (o.optLong("amount_minor") / 100.0) + " "
+                                        + o.optString("currency", "EGP")
+                                        + " عبر " + o.optString("provider"),
+                                i < orders.length() - 1,
+                                v -> orderSheet(o));
+                    }
+                    shadow();
+                }));
+    }
+
+    private void providerSheet(JSONObject c) {
+        String provider = c.optString("provider");
+        if ("mock".equals(provider)) {
+            toast("المحاكاة لا تُفعَّل من الأدمن أبدًا");
+            return;
+        }
+        sheet(provider, new String[]{
+                "تفعيل (اختبار)", "تفعيل (حقيقي)", "إيقاف",
+                "تعليمات التحويل اليدوي"}, (dialog, which) -> {
+            if (which == 3) {
+                screen("تعليمات التحويل اليدوي", true);
+                info("تظهر للمشتري عند اختيار الدفع اليدوي. اكتب تعليمات "
+                        + "قصيرة؛ التفعيل لا يحدث إلا بعد تأكيدك استلام التحويل.");
+                EditTextBoldCursor instructions = field("التعليمات", false);
+                JSONObject pub = c.optJSONObject("public_config");
+                if (pub != null) {
+                    instructions.setText(pub.optString("instructions", ""));
+                }
+                row("حفظ التعليمات", null, false, v -> {
+                    try {
+                        JSONObject config = new JSONObject().put("instructions",
+                                instructions.getText().toString().trim());
+                        rpc("admin_set_payment_provider", obj(
+                                "p_provider", provider,
+                                "p_enabled", c.optBoolean("is_enabled"),
+                                "p_mode", c.optString("mode", "test"),
+                                "p_public_config", config),
+                                (rows, error) -> runOnUiThread(() -> {
+                                    toast(error == null ? "تم الحفظ ✔"
+                                            : "رفض السيرفر: " + error);
+                                    if (error == null) showPayments();
+                                }));
+                    } catch (Exception e) { toast("تعذّر الحفظ"); }
+                });
+                shadow();
+                return;
+            }
+            boolean enabled = which != 2;
+            String mode = which == 1 ? "live" : "test";
+            rpc("admin_set_payment_provider", obj(
+                    "p_provider", provider, "p_enabled", enabled,
+                    "p_mode", mode, "p_public_config", JSONObject.NULL),
+                    (rows, error) -> runOnUiThread(() -> {
+                        toast(error == null ? "تم التنفيذ على السيرفر ✔"
+                                : "رفض السيرفر: " + error);
+                        if (error == null) showPayments();
+                    }));
+        });
+    }
+
+    private void editPaymentPlan(JSONObject plan) {
+        screen(plan == null ? "خطة جديدة" : plan.optString("title"), true);
+        info("النوع: stars أو premium أو gift أو username. السعر بالجنيه. "
+                + "للنجوم املأ عدد النجوم، وللبريميوم عدد الأيام، وللهدية "
+                + "معرّف الهدية، ولليوزرنيم اليوزرنيم المميز. التعديل للمالك "
+                + "فقط ويُسجَّل في التدقيق.");
+        EditTextBoldCursor sku = field("الرمز (مثال: stars_100)", false);
+        EditTextBoldCursor kind = field("النوع", false);
+        EditTextBoldCursor title = field("العنوان", false);
+        EditTextBoldCursor amount = field("السعر بالجنيه", false);
+        amount.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        EditTextBoldCursor stars = field("عدد النجوم (لخطط النجوم)", false);
+        stars.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor days = field("أيام البريميوم (لخطط البريميوم)", false);
+        days.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor giftId = field("معرّف الهدية (لخطط الهدايا)", false);
+        EditTextBoldCursor username = field("اليوزرنيم (لخطط اليوزرنيم)", false);
+        if (plan != null) {
+            sku.setText(plan.optString("sku"));
+            kind.setText(plan.optString("kind"));
+            title.setText(plan.optString("title"));
+            amount.setText(String.valueOf(plan.optLong("amount_minor") / 100.0));
+            if (!plan.isNull("stars_amount")) {
+                stars.setText(String.valueOf(plan.optLong("stars_amount")));
+            }
+            if (!plan.isNull("premium_days")) {
+                days.setText(String.valueOf(plan.optInt("premium_days")));
+            }
+            if (!plan.isNull("gift_id")) giftId.setText(plan.optString("gift_id"));
+            if (!plan.isNull("username")) username.setText(plan.optString("username"));
+        }
+        row("حفظ وتفعيل", null, true, v -> savePaymentPlan(
+                sku, kind, title, amount, stars, days, giftId, username, true));
+        row("حفظ وإيقاف", null, false, v -> savePaymentPlan(
+                sku, kind, title, amount, stars, days, giftId, username, false));
+        shadow();
+    }
+
+    private void savePaymentPlan(EditTextBoldCursor sku, EditTextBoldCursor kind,
+            EditTextBoldCursor title, EditTextBoldCursor amount,
+            EditTextBoldCursor stars, EditTextBoldCursor days,
+            EditTextBoldCursor giftId, EditTextBoldCursor username,
+            boolean active) {
+        try {
+            String kindValue = kind.getText().toString().trim().toLowerCase();
+            JSONObject args = obj(
+                    "p_sku", sku.getText().toString().trim().toLowerCase(),
+                    "p_kind", kindValue,
+                    "p_title", title.getText().toString().trim(),
+                    "p_amount_minor", Math.round(Double.parseDouble(
+                            amount.getText().toString().trim()) * 100),
+                    "p_currency", "EGP",
+                    "p_stars_amount", "stars".equals(kindValue)
+                            ? Long.parseLong(stars.getText().toString().trim())
+                            : JSONObject.NULL,
+                    "p_premium_days", "premium".equals(kindValue)
+                            ? Integer.parseInt(days.getText().toString().trim())
+                            : JSONObject.NULL,
+                    "p_gift_id", "gift".equals(kindValue)
+                            ? giftId.getText().toString().trim()
+                            : JSONObject.NULL,
+                    "p_username", "username".equals(kindValue)
+                            ? username.getText().toString().trim().toLowerCase()
+                            : JSONObject.NULL,
+                    "p_active", active,
+                    "p_sort_order", 0);
+            rpc("admin_upsert_payment_plan", args, (rows, error) ->
+                    runOnUiThread(() -> {
+                        toast(error == null ? "تم حفظ الخطة ✔"
+                                : "رفض السيرفر: " + error);
+                        if (error == null) showPayments();
+                    }));
+        } catch (Exception e) {
+            toast("راجع الحقول والأرقام");
+        }
+    }
+
+    private void orderSheet(JSONObject o) {
+        String id = o.optString("id");
+        boolean manualPending = "manual".equals(o.optString("provider"))
+                && ("pending".equals(o.optString("status"))
+                        || "awaiting_payment".equals(o.optString("status")));
+        String[] items = manualPending
+                ? new String[]{"تأكيد استلام التحويل وتفعيل الطلب",
+                        "رفض الطلب", "تسجيل استرداد وإلغاء التفعيل"}
+                : new String[]{"تسجيل استرداد وإلغاء التفعيل"};
+        sheet(o.optString("sku") + " — " + o.optString("status"), items,
+                (dialog, which) -> {
+                    if (manualPending && which == 0) {
+                        rpcDone("admin_confirm_manual_payment", obj(
+                                "p_order", id, "p_note", "manual transfer confirmed"));
+                    } else if (manualPending && which == 1) {
+                        rpcDone("admin_reject_manual_payment", obj(
+                                "p_order", id, "p_note", "manual transfer not received"));
+                    } else {
+                        rpcDone("admin_refund_payment_order", obj(
+                                "p_order", id, "p_note", "owner recorded refund"));
+                    }
+                });
+    }
+
     private void showAudit() {
         listScreen("سجل التدقيق", "admin_audit_log",
                 "select=*&order=created_at.desc&limit=50",
@@ -808,5 +1258,371 @@ public class MainActivity extends Activity {
                         .setMessage(a.optString("details"))
                         .setPositiveButton("حسنًا", null).show());
     }
-}
 
+    // ---------- calls / live / transcription / translation (v23) ----------
+    // Original Telegram cells only. Provider API keys are NEVER entered
+    // here or in chat: they go in Supabase Edge Function secrets. TURN
+    // username/credential go to the private server table via the
+    // owner-only RPC and are never shown back.
+    private void showCallsAi() {
+        screen("المكالمات واللايف والذكاء", true);
+        TextSettingsCell status = row("الحالة", "…", false, null);
+        shadow();
+        header("المكالمات الفردية والجماعية");
+        info("الفردي يعمل بإشارة السيرفر وSTUN، وTURN للشبكات المقفولة. الجماعي واللايف يحتاجان مزوّد SFU (LiveKit مثلًا)؛ حتى ضبطه تظهر الميزة غير متاحة بصدق في الشاشة الأصلية.");
+        EditTextBoldCursor turnUrls = field("روابط TURN (مفصولة بفاصلة)", false);
+        EditTextBoldCursor turnUser = field("اسم مستخدم TURN", false);
+        EditTextBoldCursor turnPass = field("كلمة سر TURN (لا تظهر بعد الحفظ)", true);
+        row("حفظ إعداد TURN (المالك فقط)", null, true, v -> {
+            try {
+                org.json.JSONArray urls = new org.json.JSONArray();
+                for (String u : turnUrls.getText().toString().split(",")) {
+                    if (!u.trim().isEmpty()) urls.put(u.trim());
+                }
+                JSONObject p = new JSONObject().put("turn_urls", urls);
+                String user = turnUser.getText().toString().trim();
+                String pass = turnPass.getText().toString().trim();
+                if (!user.isEmpty()) p.put("turn_username", user);
+                if (!pass.isEmpty()) p.put("turn_credential", pass);
+                rpcDone("admin_set_call_config", obj("p", p));
+                turnPass.setText("");
+            } catch (Exception e) { toast("راجع القيم"); }
+        });
+        EditTextBoldCursor sfuUrl = field("رابط SFU (wss://…)", false);
+        row("مزود SFU", null, true, v -> sheet("مزود SFU",
+                new String[]{"بدون (مغلق)", "LiveKit", "mediasoup", "Cloudflare", "مخصص"},
+                (d, w) -> {
+                    String[] providers = {"none", "livekit", "mediasoup", "cloudflare", "custom"};
+                    try {
+                        JSONObject p = new JSONObject()
+                                .put("sfu_provider", providers[w])
+                                .put("sfu_url", sfuUrl.getText().toString().trim());
+                        rpcDone("admin_set_call_config", obj("p", p));
+                    } catch (Exception e) { toast("راجع القيم"); }
+                }));
+        shadow();
+        header("التفريغ الصوتي والترجمة");
+        info("مفاتيح المزودين في أسرار Edge Functions فقط (GROQ_API_KEY وغيرها)، لا هنا ولا في الشات. التفعيل والحصص اليومية من هنا، للمالك فقط.");
+        row("تفعيل التفريغ (Groq Whisper)", null, true, v -> sheet("التفريغ الصوتي",
+                new String[]{"تفعيل", "إيقاف"},
+                (d, w) -> {
+                    try {
+                        JSONObject t = new JSONObject()
+                                .put("provider", "groq")
+                                .put("model", "whisper-large-v3-turbo")
+                                .put("enabled", w == 0);
+                        rpcDone("admin_set_ai_config",
+                                obj("p", new JSONObject().put("transcribe", t)));
+                    } catch (Exception e) { toast("راجع القيم"); }
+                }));
+        row("مزود الترجمة وتفعيلها", null, true, v -> sheet("الترجمة",
+                new String[]{"LibreTranslate (ذاتي)", "Azure", "Google", "إيقاف"},
+                (d, w) -> {
+                    try {
+                        String[] providers = {"libretranslate", "azure", "google", "libretranslate"};
+                        JSONObject t = new JSONObject()
+                                .put("provider", providers[w])
+                                .put("enabled", w != 3);
+                        rpcDone("admin_set_ai_config",
+                                obj("p", new JSONObject().put("translate", t)));
+                    } catch (Exception e) { toast("راجع القيم"); }
+                }));
+        EditTextBoldCursor freeSeconds = field("ثواني تفريغ يوميًا (عادي)", false);
+        freeSeconds.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor premiumSeconds = field("ثواني تفريغ يوميًا (بريميوم)", false);
+        premiumSeconds.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor freeChars = field("حروف ترجمة يوميًا (عادي)", false);
+        freeChars.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor premiumChars = field("حروف ترجمة يوميًا (بريميوم)", false);
+        premiumChars.setInputType(InputType.TYPE_CLASS_NUMBER);
+        row("حفظ الحصص (المالك فقط)", null, false, v -> {
+            try {
+                JSONObject p = new JSONObject();
+                JSONObject t = new JSONObject();
+                if (!freeSeconds.getText().toString().trim().isEmpty())
+                    t.put("free_seconds_per_day",
+                            Long.parseLong(freeSeconds.getText().toString().trim()));
+                if (!premiumSeconds.getText().toString().trim().isEmpty())
+                    t.put("premium_seconds_per_day",
+                            Long.parseLong(premiumSeconds.getText().toString().trim()));
+                if (t.length() > 0) p.put("transcribe", t);
+                JSONObject l = new JSONObject();
+                if (!freeChars.getText().toString().trim().isEmpty())
+                    l.put("free_chars_per_day",
+                            Long.parseLong(freeChars.getText().toString().trim()));
+                if (!premiumChars.getText().toString().trim().isEmpty())
+                    l.put("premium_chars_per_day",
+                            Long.parseLong(premiumChars.getText().toString().trim()));
+                if (l.length() > 0) p.put("translate", l);
+                if (p.length() == 0) { toast("أدخل قيمة واحدة على الأقل"); return; }
+                rpcDone("admin_set_ai_config", obj("p", p));
+            } catch (Exception e) { toast("راجع الأرقام"); }
+        });
+        shadow();
+        rpc("admin_ai_usage", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
+            if (rows != null && rows.length() > 0) {
+                JSONObject u = rows.optJSONObject(0);
+                status.setTextAndValue("استخدام اليوم / غرف حية / دفع معلّق",
+                        u.optLong("transcribe_seconds") + "ث تفريغ | "
+                                + u.optLong("translate_chars") + " حرف | "
+                                + u.optLong("live_rooms") + " غرفة | "
+                                + u.optLong("pending_call_pushes") + " دفع", true);
+            } else {
+                status.setTextAndValue("الحالة", "غير متاحة الآن", true);
+            }
+        }));
+        rpc("get_call_config", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
+            if (rows != null && rows.length() > 0) {
+                JSONObject cfg = rows.optJSONObject(0);
+                JSONObject sfu = cfg.optJSONObject("sfu");
+                toast("TURN: " + (cfg.optBoolean("turn_configured") ? "مضبوط" : "غير مضبوط")
+                        + " | SFU: " + (sfu == null ? "none" : sfu.optString("provider", "none")));
+            }
+        }));
+    }
+
+    // ---------- scope D: status / pricing / auctions / helpers ----------
+    private void showStatus() {
+        screen("حالة السيرفر", true);
+        info("جارٍ التحميل…");
+        rpc("admin_status", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
+            screen("حالة السيرفر والإيرادات والتخزين", true);
+            if (rows == null || rows.length() == 0) {
+                info("تعذّر التحميل: " + error);
+                shadow();
+                return;
+            }
+            JSONObject st = rows.optJSONObject(0);
+            if (st == null) { info("لا توجد بيانات."); shadow(); return; }
+            header("المستخدمون والمحتوى");
+            row("المستخدمون", String.valueOf(st.optLong("users")), true, null);
+            row("بريميوم / محظورون / مقيدون", st.optLong("premium_users") + " / "
+                    + st.optLong("banned_users") + " / " + st.optLong("restricted_users"), true, null);
+            row("مجموعات / قنوات / رسائل", st.optLong("groups") + " / "
+                    + st.optLong("channels") + " / " + st.optLong("messages"), true, null);
+            row("بلاغات مفتوحة", String.valueOf(st.optLong("open_reports")), false, null);
+            shadow();
+            header("البوتات");
+            row("بوتات / معلّقة", st.optLong("bots") + " / " + st.optLong("bots_suspended"), true, null);
+            row("تحديثات بوت معلّقة / فاشلة", st.optLong("bot_updates_pending")
+                    + " / " + st.optLong("bot_updates_failed"), false, null);
+            shadow();
+            header("النجوم والهدايا (الإيرادات)");
+            row("نجوم متداولة لدى المستخدمين", String.valueOf(st.optLong("stars_outstanding")), true, null);
+            row("نجوم مشتراة (إيراد فعلي)", String.valueOf(st.optLong("stars_purchased_total")), true, null);
+            row("نجوم منحها الأدمن", String.valueOf(st.optLong("stars_admin_granted_total")), true, null);
+            row("هدايا منشورة / مصكوكة", st.optLong("gifts_published")
+                    + " / " + st.optLong("gifts_minted"), true, null);
+            row("مزادات يوزرات نشطة", String.valueOf(st.optLong("auctions_active")), false, null);
+            shadow();
+            header("التخزين");
+            row("حجم قاعدة البيانات", (st.optLong("db_size_bytes") / 1048576) + " MB", true, null);
+            JSONArray storage = st.optJSONArray("storage");
+            if (storage != null) for (int i = 0; i < storage.length(); i++) {
+                JSONObject b = storage.optJSONObject(i);
+                if (b != null) row("bucket: " + b.optString("bucket"),
+                        b.optLong("objects") + " ملف | "
+                                + (b.optLong("bytes") / 1048576) + " MB",
+                        i < storage.length() - 1, null);
+            }
+            shadow();
+        }));
+    }
+
+    private void showPricing() {
+        screen("أسعار البريميوم والنجوم", true);
+        info("للمالك فقط. خطط البريميوم بصيغة JSON: [{\"days\":30,\"stars\":250}] وحزم النجوم: [{\"stars\":100,\"price_egp\":50}]");
+        EditTextBoldCursor premium = field("خطط البريميوم JSON", false);
+        premium.setMaxLines(4);
+        row("حفظ خطط البريميوم", null, true, v -> savePricing("premium_plans", premium));
+        EditTextBoldCursor stars = field("حزم النجوم JSON", false);
+        stars.setMaxLines(4);
+        row("حفظ حزم النجوم", null, false, v -> savePricing("stars_packages", stars));
+        shadow();
+        select("app_config", "select=key,value&key=in.(premium_plans,stars_packages)",
+                (rows, error) -> runOnUiThread(() -> {
+                    if (rows != null) for (int i = 0; i < rows.length(); i++) {
+                        JSONObject c = rows.optJSONObject(i);
+                        if (c != null) info(c.optString("key") + ": " + c.optString("value"));
+                    }
+                    shadow();
+                }));
+    }
+
+    private void savePricing(String key, EditTextBoldCursor field) {
+        try {
+            rpcDone("admin_set_pricing", obj("p_key", key,
+                    "p_value", new JSONArray(field.getText().toString().trim())));
+        } catch (Exception e) { toast("صيغة JSON غير صحيحة"); }
+    }
+
+    private void showAuctions() {
+        screen("مزادات اليوزرات", true);
+        EditTextBoldCursor username = field("اليوزرنيم (بدون @)", false);
+        EditTextBoldCursor minBid = field("أقل مزايدة بالنجوم", false);
+        minBid.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor hours = field("المدة بالساعات", false);
+        hours.setInputType(InputType.TYPE_CLASS_NUMBER);
+        row("بدء مزاد (المالك فقط)", null, false, v -> {
+            try {
+                rpcDone("admin_create_username_auction", obj(
+                        "p_username", username.getText().toString().trim().toLowerCase(),
+                        "p_min_bid", Long.parseLong(minBid.getText().toString().trim()),
+                        "p_hours", Integer.parseInt(hours.getText().toString().trim())));
+            } catch (Exception e) { toast("راجع الأرقام"); }
+        });
+        shadow();
+        header("المزادات الحالية");
+        select("username_auctions", "select=*&order=created_at.desc&limit=50",
+                (rows, error) -> runOnUiThread(() -> {
+                    if (rows != null) for (int i = 0; i < rows.length(); i++) {
+                        JSONObject a = rows.optJSONObject(i);
+                        if (a != null) row("@" + a.optString("username"),
+                                a.optString("status") + " | الحالي "
+                                        + a.optLong("current_bid_stars") + " نجمة",
+                                i < rows.length() - 1,
+                                v -> sheet("@" + a.optString("username"), new String[]{
+                                                "إنهاء وتسليم للفائز (المالك فقط)",
+                                                "إلغاء المزاد (المالك فقط)"},
+                                        (d, w) -> rpcDone(w == 0
+                                                        ? "admin_settle_username_auction"
+                                                        : "admin_cancel_username_auction",
+                                                obj("p_auction", a.optString("id")))));
+                    }
+                    shadow();
+                }));
+    }
+
+    private void transferUsername(String username) {
+        screen("نقل @" + username, true);
+        header("اختر المستخدم المستلم");
+        select("profiles", "select=id,username,display_name&order=created_at.desc&limit=50",
+                (rows, error) -> runOnUiThread(() -> {
+                    if (rows != null) for (int i = 0; i < rows.length(); i++) {
+                        JSONObject u = rows.optJSONObject(i);
+                        if (u != null) row(u.optString("display_name"),
+                                "@" + u.optString("username", "-"),
+                                i < rows.length() - 1,
+                                v -> rpcDone("admin_transfer_username",
+                                        obj("p_username", username,
+                                                "p_to_user", u.optString("id"))));
+                    }
+                    shadow();
+                }));
+    }
+
+    private interface AmountCb { void run(long amount); }
+
+    private void customAmount(String title, AmountCb cb) {
+        screen(title, true);
+        EditTextBoldCursor amount = field(title, false);
+        amount.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        row("تنفيذ", null, false, v -> {
+            try {
+                cb.run(Long.parseLong(amount.getText().toString().trim()));
+            } catch (Exception e) { toast("أدخل رقمًا صحيحًا"); }
+        });
+        shadow();
+    }
+
+    private void restrictUser(JSONObject u) {
+        screen("تقييد مؤقت: " + u.optString("display_name"), true);
+        EditTextBoldCursor hours = field("المدة بالساعات", false);
+        hours.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor reason = field("السبب", false);
+        row("تقييد: منع الإرسال والإنشاء", null, true, v -> {
+            try {
+                rpcDone("admin_restrict_user", obj("p_user", u.optString("id"),
+                        "p_hours", Integer.parseInt(hours.getText().toString().trim()),
+                        "p_reason", reason.getText().toString().trim(),
+                        "p_can_send", false, "p_can_create", false));
+            } catch (Exception e) { toast("راجع المدة"); }
+        });
+        row("تقييد: منع الإرسال فقط", null, false, v -> {
+            try {
+                rpcDone("admin_restrict_user", obj("p_user", u.optString("id"),
+                        "p_hours", Integer.parseInt(hours.getText().toString().trim()),
+                        "p_reason", reason.getText().toString().trim(),
+                        "p_can_send", false, "p_can_create", true));
+            } catch (Exception e) { toast("راجع المدة"); }
+        });
+        shadow();
+    }
+
+    private void confirmDeleteAccount(JSONObject u) {
+        screen("حذف الحساب نهائيًا", true);
+        info("سيُمحى الاسم واليوزرنيم والصورة والرقم، ويُحظر الدخول وتُقتل الجلسات. "
+                + "الرسائل تبقى لدى الطرف الآخر. للمالك فقط ولا يمكن التراجع.");
+        EditTextBoldCursor confirm = field("اكتب اليوزرنيم للتأكيد: @"
+                + u.optString("username", ""), false);
+        row("حذف الحساب الآن ⛔", null, false, v -> rpcDone("admin_delete_account",
+                obj("p_user", u.optString("id"),
+                        "p_confirm", confirm.getText().toString().trim().replace("@", ""))));
+        shadow();
+    }
+
+    // ---------- content upload (sticker/gift animation) ----------
+    private java.util.function.Consumer<String> pendingUpload;
+    private String pendingUploadFolder;
+
+    private void uploadContent(String folder, java.util.function.Consumer<String> done) {
+        pendingUpload = done;
+        pendingUploadFolder = folder;
+        android.content.Intent intent = new android.content.Intent(
+                android.content.Intent.ACTION_OPEN_DOCUMENT);
+        intent.setType("*/*");
+        intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+        startActivityForResult(intent, 4242);
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode,
+                                              android.content.Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != 4242 || resultCode != RESULT_OK || data == null
+                || data.getData() == null || pendingUpload == null) return;
+        android.net.Uri uri = data.getData();
+        java.util.function.Consumer<String> done = pendingUpload;
+        String folder = pendingUploadFolder;
+        pendingUpload = null;
+        pool.execute(() -> {
+            try {
+                String name = "file-" + System.currentTimeMillis();
+                try (android.database.Cursor cursor = getContentResolver().query(
+                        uri, null, null, null, null)) {
+                    if (cursor != null && cursor.moveToFirst()) {
+                        int idx = cursor.getColumnIndex(
+                                android.provider.OpenableColumns.DISPLAY_NAME);
+                        if (idx >= 0) name = cursor.getString(idx);
+                    }
+                }
+                name = name.replaceAll("[^A-Za-z0-9._-]", "_");
+                String path = folder + "/" + System.currentTimeMillis() + "-" + name;
+                byte[] bytes;
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while (in != null && (n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    bytes = out.toByteArray();
+                }
+                HttpURLConnection conn = (HttpURLConnection) new URL(
+                        BASE + "/storage/v1/object/content/" + path).openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setRequestProperty("apikey", KEY);
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+                conn.setRequestProperty("Content-Type", "application/octet-stream");
+                conn.setRequestProperty("x-upsert", "true");
+                try (OutputStream out = conn.getOutputStream()) { out.write(bytes); }
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) {
+                    done.accept(BASE + "/storage/v1/object/public/content/" + path);
+                } else {
+                    toast("فشل الرفع (" + code + ") — تأكد أنك أدمن");
+                }
+            } catch (Exception e) {
+                toast("فشل الرفع: " + e.getMessage());
+            }
+        });
+    }
+}

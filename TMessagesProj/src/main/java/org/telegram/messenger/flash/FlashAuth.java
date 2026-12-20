@@ -83,7 +83,7 @@ public final class FlashAuth {
     private void ensureProfile(String uid, String displayName,
                                FlashSupabaseClient.Callback<JSONObject> callback,
                                JSONObject sessionJson) {
-        client.select("profiles", "id=eq." + uid + "&select=*",
+        client.select("profiles", "id=eq." + uid + "&select=id,username,display_name",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         if (rows.length() > 0) { callback.onSuccess(sessionJson); return; }
@@ -117,6 +117,7 @@ public final class FlashAuth {
     }
 
     public void signOut() {
+        try { FlashPush.unregisterCurrent(); } catch (Exception ignored) {}
         client.request("POST", FlashServerConfig.AUTH_URL + "/logout", new JSONObject(), true,
                 new FlashSupabaseClient.Callback<JSONObject>() {
                     @Override public void onSuccess(JSONObject r) { client.clearSession(); }

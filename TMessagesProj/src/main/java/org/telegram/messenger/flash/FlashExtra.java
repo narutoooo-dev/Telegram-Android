@@ -9,6 +9,7 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_feed;
+import org.telegram.tgnet.tl.TL_bots;
 
 import java.net.URLEncoder;
 import java.util.ArrayList;
@@ -639,7 +640,34 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TLRPC.TL_help_getAppUpdate) {
-            FlashBridge.ok(cb, new TLRPC.TL_help_noAppUpdate());
+            // Original update screen, driven by Admin min-version config
+            // (app_config via FlashBridge.loadAppConfig). versionCode is the
+            // raw APK versionCode; Admin sets the same raw number.
+            int currentCode = 0;
+            try {
+                currentCode = org.telegram.messenger.ApplicationLoader.applicationContext
+                        .getPackageManager().getPackageInfo(
+                                org.telegram.messenger.ApplicationLoader.applicationContext
+                                        .getPackageName(), 0).versionCode;
+            } catch (Exception ignored) {}
+            if (FlashBridge.minAppVersionCode > 0
+                    && currentCode < FlashBridge.minAppVersionCode) {
+                TLRPC.TL_help_appUpdate update = new TLRPC.TL_help_appUpdate();
+                update.can_not_skip = FlashBridge.forceUpdate;
+                update.id = FlashBridge.minAppVersionCode;
+                update.version = FlashBridge.minVersionName == null
+                        || FlashBridge.minVersionName.isEmpty()
+                        ? String.valueOf(FlashBridge.minAppVersionCode)
+                        : FlashBridge.minVersionName;
+                update.text = FlashBridge.forceUpdateMessage == null
+                        || FlashBridge.forceUpdateMessage.isEmpty()
+                        ? "A new version is available. Please update."
+                        : FlashBridge.forceUpdateMessage;
+                update.url = FlashBridge.updateUrl == null ? "" : FlashBridge.updateUrl;
+                FlashBridge.ok(cb, update);
+            } else {
+                FlashBridge.ok(cb, new TLRPC.TL_help_noAppUpdate());
+            }
             return true;
         }
         if (request instanceof TLRPC.TL_help_getNearestDc) {
@@ -667,16 +695,38 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TLRPC.TL_help_getPremiumPromo) {
-            TLRPC.TL_help_premiumPromo res = new TLRPC.TL_help_premiumPromo();
-            res.status_text = "";
-            res.status_entities = new ArrayList<>();
-            res.video_sections = new ArrayList<>();
-            res.videos = new ArrayList<>();
-            res.period_options = new ArrayList<>();
-            res.users = new ArrayList<>();
-            res.currency = "USD";
-            res.monthly_amount = 0;
-            FlashBridge.ok(cb, res);
+            // Original Premium screen, prices from our server plans (v22).
+            // Not configured yet (no merchant): no period options and a
+            // zero monthly amount, so nothing looks purchasable or faked.
+            FlashEconomy.paymentPlans("premium", (configured, provider, plans) -> {
+                TLRPC.TL_help_premiumPromo res = new TLRPC.TL_help_premiumPromo();
+                res.status_text = "";
+                res.status_entities = new ArrayList<>();
+                res.video_sections = new ArrayList<>();
+                res.videos = new ArrayList<>();
+                res.period_options = new ArrayList<>();
+                res.users = new ArrayList<>();
+                res.currency = "EGP";
+                res.monthly_amount = 0;
+                if (configured) {
+                    for (int i = 0; i < plans.length(); i++) {
+                        org.json.JSONObject plan = plans.optJSONObject(i);
+                        if (plan == null) continue;
+                        TLRPC.TL_premiumSubscriptionOption option =
+                                new TLRPC.TL_premiumSubscriptionOption();
+                        option.months = Math.max(1, Math.round(
+                                plan.optInt("premium_days", 30) / 30f));
+                        option.currency = plan.optString("currency", "EGP");
+                        option.amount = plan.optLong("amount_minor", 0);
+                        res.period_options.add(option);
+                        if (option.months == 1) {
+                            res.monthly_amount = option.amount;
+                            res.currency = option.currency;
+                        }
+                    }
+                }
+                FlashBridge.ok(cb, res);
+            });
             return true;
         }
         if (request instanceof TLRPC.TL_help_getPeerColors
@@ -819,7 +869,7 @@ final class FlashExtra {
                         JSONObject profile = rows.length() > 0
                                 ? rows.optJSONObject(0) : null;
                         if (profile == null) {
-                            FlashBridge.err(cb, 400, "USER_ID_INVALID");
+                            getFullBot(userId, cb);
                             return;
                         }
                         ArrayList<String> ids = new ArrayList<>();
@@ -879,6 +929,67 @@ final class FlashExtra {
                     }
                     @Override public void onError(int code, String msg) {
                         FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                });
+    }
+
+    /** Bot profile in the original profile screen (v24 bots table). */
+    private static void getFullBot(String botId, RequestDelegate cb) {
+        FlashBridge.client().select("bots",
+                "id=eq." + botId + "&is_active=eq.true&select="
+                        + FlashBridge.BOT_SELECT,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject bot = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        if (bot == null) {
+                            FlashBridge.err(cb, 400, "USER_ID_INVALID");
+                            return;
+                        }
+                        TLRPC.TL_users_userFull res = new TLRPC.TL_users_userFull();
+                        TLRPC.TL_userFull full = new TLRPC.TL_userFull();
+                        full.id = FlashBridge.longId(botId);
+                        String about = bot.optString("about_text", "");
+                        if (about.isEmpty() || "null".equals(about)) {
+                            about = bot.optString("description", "");
+                        }
+                        full.about = "null".equals(about) ? "" : about;
+                        if (!full.about.isEmpty()) full.flags |= 1 << 1;
+                        full.common_chats_count = 0;
+                        full.phone_calls_available = false;
+                        full.video_calls_available = false;
+                        full.notify_settings = new TLRPC.TL_peerNotifySettings();
+                        full.flags |= 1 << 4;
+                        TL_bots.TL_botInfo info = new TL_bots.TL_botInfo();
+                        info.user_id = full.id;
+                        info.flags |= 1;
+                        String desc = bot.optString("description", "");
+                        if (!desc.isEmpty() && !"null".equals(desc)) {
+                            info.description = desc;
+                            info.flags |= 2;
+                        }
+                        JSONArray commands = bot.optJSONArray("commands");
+                        if (commands != null && commands.length() > 0) {
+                            for (int i = 0; i < commands.length(); i++) {
+                                JSONObject c = commands.optJSONObject(i);
+                                if (c == null) continue;
+                                TLRPC.TL_botCommand cmd =
+                                        new TLRPC.TL_botCommand();
+                                cmd.command = c.optString("command", "");
+                                cmd.description = c.optString("description", "");
+                                if (!cmd.command.isEmpty()) {
+                                    info.commands.add(cmd);
+                                }
+                            }
+                            if (!info.commands.isEmpty()) info.flags |= 4;
+                        }
+                        full.bot_info.add(info);
+                        res.full_user = full;
+                        res.users.add(FlashBridge.botUser(bot));
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        FlashBridge.err(cb, 400, "USER_ID_INVALID");
                     }
                 });
     }
@@ -1231,8 +1342,42 @@ final class FlashExtra {
                             FlashBridge.ok(cb, res);
                             return;
                         }
+                        FlashBridge.client().select("bots",
+                                "username=eq." + encode(name)
+                                        + "&is_active=eq.true&select="
+                                        + FlashBridge.BOT_SELECT,
+                                new FlashSupabaseClient.Callback<JSONArray>() {
+                                    @Override public void onSuccess(JSONArray bots) {
+                                        JSONObject bot = bots.length() > 0
+                                                ? bots.optJSONObject(0) : null;
+                                        if (bot != null) {
+                                            TLRPC.TL_contacts_resolvedPeer res =
+                                                    new TLRPC.TL_contacts_resolvedPeer();
+                                            TLRPC.TL_peerUser peer =
+                                                    new TLRPC.TL_peerUser();
+                                            peer.user_id = FlashBridge.longId(
+                                                    bot.optString("id"));
+                                            res.peer = peer;
+                                            res.users.add(FlashBridge.botUser(bot));
+                                            FlashBridge.ok(cb, res);
+                                            return;
+                                        }
+                                        resolveChatUsername(name, cb);
+                                    }
+                                    @Override public void onError(int code, String msg) {
+                                        resolveChatUsername(name, cb);
+                                    }
+                                });
+                    }
+                    @Override public void onError(int code, String msg) {
+                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                });
+    }
+
+    private static void resolveChatUsername(String name, RequestDelegate cb) {
                         FlashBridge.client().select("chats",
-                                "username=eq." + encode(name) + "&select=*",
+                                "username=eq." + encode(name) + "&select=" + FlashBridge.PROFILE_SELECT,
                                 new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray chats) {
                                         JSONObject chat = chats.length() > 0
@@ -1254,11 +1399,6 @@ final class FlashExtra {
                                         FlashBridge.err(cb, 500, "FLASH_ERROR");
                                     }
                                 });
-                    }
-                    @Override public void onError(int code, String msg) {
-                        FlashBridge.err(cb, 500, "FLASH_ERROR");
-                    }
-                });
     }
 
     private static void resolvePhone(String phone, RequestDelegate cb) {

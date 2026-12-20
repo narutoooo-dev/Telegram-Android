@@ -177,19 +177,45 @@ public final class FlashSupabaseClient {
         }
     }
 
+    // Sensitive profiles columns (phone_hash, recovery_email) are revoked
+    // from anon/authenticated in migration v21. Any profiles query that
+    // would expand to "*" (select or return=representation) must name the
+    // safe columns explicitly or Postgres denies the whole request.
+    static final String PROFILE_SAFE_SELECT =
+            "id,username,display_name,first_name,last_name,bio,avatar_url,"
+            + "is_verified,is_official,is_premium,premium_until,role,is_banned,"
+            + "created_at,updated_at,last_seen_at,is_scam,is_fake,birthday,"
+            + "color_index,profile_color_index,emoji_status_document_id,"
+            + "personal_channel_id";
+
+    private static String safeProfilesQuery(String table, String query) {
+        if (!"profiles".equals(table)) return query;
+        String q = query == null ? "" : query;
+        if (q.contains("select=*")) {
+            q = q.replace("select=*", "select=" + PROFILE_SAFE_SELECT);
+        } else if (!q.contains("select=")) {
+            q = q + (q.isEmpty() ? "" : "&") + "select=" + PROFILE_SAFE_SELECT;
+        }
+        return q;
+    }
+
     /** PostgREST table query helper: GET /rest/v1/<table>?<query> */
     public void select(String table, String query, Callback<JSONArray> callback) {
-        requestArray("GET", FlashServerConfig.REST_URL + "/" + table + "?" + query, null, callback);
+        requestArray("GET", FlashServerConfig.REST_URL + "/" + table + "?"
+                + safeProfilesQuery(table, query), null, callback);
     }
 
     /** PostgREST insert; returns inserted rows. */
     public void insert(String table, JSONObject row, Callback<JSONArray> callback) {
-        requestArray("POST", FlashServerConfig.REST_URL + "/" + table, row, callback);
+        String suffix = "profiles".equals(table)
+                ? "?select=" + PROFILE_SAFE_SELECT : "";
+        requestArray("POST", FlashServerConfig.REST_URL + "/" + table + suffix, row, callback);
     }
 
     /** PostgREST update; returns updated rows. */
     public void update(String table, String query, JSONObject row, Callback<JSONArray> callback) {
-        requestArray("PATCH", FlashServerConfig.REST_URL + "/" + table + "?" + query, row, callback);
+        requestArray("PATCH", FlashServerConfig.REST_URL + "/" + table + "?"
+                + safeProfilesQuery(table, query), row, callback);
     }
 
     /** PostgREST delete; RLS decides what may actually be removed. */

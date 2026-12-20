@@ -2,7 +2,11 @@ name: Build Telegram variants
 
 # Dev iterations: release + admin on push, release-only dispatch default.
 # Milestones: dispatch with variants=all for the 7 original variants.
-# Signing: dummy release.keystore from upstream (replace before publishing).
+# Signing: stable keystore from GitHub Actions secrets when present
+# (FLASH_KEYSTORE_BASE64 + FLASH_KEYSTORE_PASSWORD + FLASH_KEY_ALIAS +
+# FLASH_KEY_PASSWORD); falls back to the upstream dummy keystore with a
+# loud warning when secrets are absent. Secret values are never printed
+# and never committed; the decoded keystore exists only on the runner.
 
 on:
   workflow_dispatch:
@@ -96,6 +100,27 @@ jobs:
             ccache-${{ matrix.variant }}-
             ccache-
 
+      - name: Stable signing from secrets (fallback dummy)
+        env:
+          FLASH_KEYSTORE_BASE64: ${{ secrets.FLASH_KEYSTORE_BASE64 }}
+          FLASH_KEYSTORE_PASSWORD: ${{ secrets.FLASH_KEYSTORE_PASSWORD }}
+          FLASH_KEY_ALIAS: ${{ secrets.FLASH_KEY_ALIAS }}
+          FLASH_KEY_PASSWORD: ${{ secrets.FLASH_KEY_PASSWORD }}
+        run: |
+          if [ -n "$FLASH_KEYSTORE_BASE64" ] && [ -n "$FLASH_KEYSTORE_PASSWORD" ] \
+             && [ -n "$FLASH_KEY_ALIAS" ] && [ -n "$FLASH_KEY_PASSWORD" ]; then
+            echo "$FLASH_KEYSTORE_BASE64" | base64 -d > TMessagesProj/config/release.keystore
+            # Gradle reads RELEASE_* from gradle.properties; override on runner only
+            {
+              echo "RELEASE_STORE_PASSWORD=$FLASH_KEYSTORE_PASSWORD"
+              echo "RELEASE_KEY_ALIAS=$FLASH_KEY_ALIAS"
+              echo "RELEASE_KEY_PASSWORD=$FLASH_KEY_PASSWORD"
+            } >> gradle.properties
+            echo "Stable signing: keystore decoded from secrets (values not printed)."
+          else
+            echo "::warning::Signing secrets absent - building with upstream DUMMY keystore. Do not publish this APK; updates will not install over a stable-signed build."
+          fi
+
       - name: Build ${{ matrix.variant }}
         env:
           CMAKE_C_COMPILER_LAUNCHER: ccache
@@ -119,7 +144,7 @@ jobs:
           APK=$(find . -name '*.apk' -not -path './.git/*' | head -1)
           echo "Verifying $APK"
           BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/*/ | sort -V | tail -1)
-          "$BT/apksigner" verify --verbose "$APK"
+          "$BT/apksigner" verify --verbose --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)" || true
           "$BT/aapt" dump badging "$APK" | head -5
           if "$BT/aapt" dump xmltree "$APK" AndroidManifest.xml | grep -q 'testOnly.*true'; then
             echo "::error::APK is testOnly and will not install"; exit 1

@@ -27,6 +27,12 @@ public class GcmPushListenerService extends FirebaseMessagingService {
             FileLog.d("FCM received data: " + data + " from: " + from);
         }
 
+        if (data.containsKey("flash_type")) {
+            // Our server's data-only push (message/call): original screens,
+            // notification built by FlashPush; never the encrypted "p" path.
+            org.telegram.messenger.flash.FlashPush.handlePush(data);
+            return;
+        }
         PushListenerController.processRemoteMessage(PushListenerController.PUSH_TYPE_FIREBASE, data.get("p"), time);
     }
 
@@ -40,3 +46,4 @@ public class GcmPushListenerService extends FirebaseMessagingService {
         });
     }
 }
+
