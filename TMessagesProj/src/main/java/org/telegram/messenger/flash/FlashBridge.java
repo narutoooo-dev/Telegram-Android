@@ -214,6 +214,23 @@ public final class FlashBridge {
                 }
                 updates.updates.add(update);
                 pushUpdates(updates);
+            } else if ("message_reactions".equals(table)) {
+                JSONObject rec = record != null ? record : oldRecord;
+                if (rec == null) return;
+                String chatUuid = rec.optString("chat_id", null);
+                String messageUuid = rec.optString("message_id", null);
+                TLRPC.Peer peer = peerCache.get(chatUuid);
+                if (peer == null || messageUuid == null) return;
+                loadReactions(chatUuid, messageUuid, reactions -> {
+                    TL_update.TL_updateMessageReactions update =
+                            new TL_update.TL_updateMessageReactions();
+                    update.peer = peer;
+                    update.msg_id = intId(messageUuid);
+                    update.reactions = reactions;
+                    TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                    updates.updates.add(update);
+                    pushUpdates(updates);
+                });
             } else if ("chat_members".equals(table) || "chats".equals(table)
                     || "message_receipts".equals(table)) {
                 // Membership/title/pin/mute/read state: resync dialogs so
@@ -392,6 +409,97 @@ public final class FlashBridge {
                     }
                     @Override public void onError() { ok(cb, new TLRPC.TL_updates()); }
                 });
+            } else if (object instanceof TLRPC.TL_messages_editMessage) {
+                TLRPC.TL_messages_editMessage req =
+                        (TLRPC.TL_messages_editMessage) object;
+                String messageUuid = uuidForInt(req.id);
+                if (messageUuid == null) { err(cb, 400, "MESSAGE_ID_INVALID"); return true; }
+                try {
+                    client().update("messages", "id=eq." + messageUuid,
+                            new JSONObject().put("text", req.message == null ? "" : req.message),
+                            new FlashSupabaseClient.Callback<JSONArray>() {
+                                @Override public void onSuccess(JSONArray rows) {
+                                    ok(cb, new TLRPC.TL_updates());
+                                }
+                                @Override public void onError(int code, String msg) {
+                                    err(cb, 403, "MESSAGE_EDIT_FORBIDDEN");
+                                }
+                            });
+                } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
+            } else if (object instanceof TLRPC.TL_messages_deleteMessages
+                    || object instanceof TLRPC.TL_channels_deleteMessages) {
+                ArrayList<Integer> ids = object instanceof TLRPC.TL_messages_deleteMessages
+                        ? ((TLRPC.TL_messages_deleteMessages) object).id
+                        : ((TLRPC.TL_channels_deleteMessages) object).id;
+                deleteMessages(ids, cb);
+            } else if (object instanceof TLRPC.TL_messages_updatePinnedMessage) {
+                TLRPC.TL_messages_updatePinnedMessage req =
+                        (TLRPC.TL_messages_updatePinnedMessage) object;
+                String messageUuid = uuidForInt(req.id);
+                resolveChat(req.peer, new ChatResolver() {
+                    @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
+                        if (messageUuid == null) { ok(cb, new TLRPC.TL_updates()); return; }
+                        FlashSupabaseClient.Callback<JSONArray> done =
+                                new FlashSupabaseClient.Callback<JSONArray>() {
+                                    @Override public void onSuccess(JSONArray rows) {
+                                        ok(cb, new TLRPC.TL_updates());
+                                    }
+                                    @Override public void onError(int code, String msg) {
+                                        err(cb, 403, "PIN_FORBIDDEN");
+                                    }
+                                };
+                        try {
+                            if (req.unpin) {
+                                client().delete("pinned_messages",
+                                        "chat_id=eq." + chatUuid
+                                                + "&message_id=eq." + messageUuid, done);
+                            } else {
+                                client().insert("pinned_messages", new JSONObject()
+                                        .put("chat_id", chatUuid)
+                                        .put("message_id", messageUuid)
+                                        .put("pinned_by", client().getUserId()), done);
+                            }
+                        } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
+                    }
+                    @Override public void onError() { err(cb, 400, "PEER_ID_INVALID"); }
+                });
+            } else if (object instanceof TLRPC.TL_messages_sendVote) {
+                TLRPC.TL_messages_sendVote req = (TLRPC.TL_messages_sendVote) object;
+                String messageUuid = uuidForInt(req.msg_id);
+                int option = -1;
+                if (req.options != null && !req.options.isEmpty()
+                        && req.options.get(0) != null && req.options.get(0).length > 0) {
+                    option = req.options.get(0)[0] & 0xff;
+                }
+                if (messageUuid == null || option < 0) {
+                    err(cb, 400, "POLL_OPTION_INVALID"); return true;
+                }
+                final int chosenOption = option;
+                client().select("polls", "message_id=eq." + messageUuid + "&select=id",
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                JSONObject poll = rows.length() > 0
+                                        ? rows.optJSONObject(0) : null;
+                                if (poll == null) { err(cb, 400, "POLL_INVALID"); return; }
+                                try {
+                                    client().insert("poll_votes", new JSONObject()
+                                            .put("poll_id", poll.optString("id"))
+                                            .put("user_id", client().getUserId())
+                                            .put("option_index", chosenOption),
+                                            new FlashSupabaseClient.Callback<JSONArray>() {
+                                                @Override public void onSuccess(JSONArray r) {
+                                                    ok(cb, new TLRPC.TL_updates());
+                                                }
+                                                @Override public void onError(int c, String m) {
+                                                    err(cb, 403, "POLL_VOTE_FORBIDDEN");
+                                                }
+                                            });
+                                } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
+                            }
+                            @Override public void onError(int code, String msg) {
+                                err(cb, 500, "FLASH_ERROR");
+                            }
+                        });
             } else if (object instanceof TLRPC.TL_messages_getAllStickers
                     || object instanceof TLRPC.TL_messages_getEmojiStickers) {
                 // No sticker packs published yet: empty original set list,
@@ -400,11 +508,25 @@ public final class FlashBridge {
                 res.hash = "0";
                 ok(cb, res);
             } else if (object instanceof TL_stories.TL_stories_getAllStories) {
-                TL_stories.TL_stories_allStories res =
-                        new TL_stories.TL_stories_allStories();
-                res.count = 0;
-                res.state = "";
-                ok(cb, res);
+                client().select("stories",
+                        "expires_at=gt." + Instant.now().toString()
+                                + "&select=id,author_id&order=created_at.desc&limit=100",
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                TL_stories.TL_stories_allStories res =
+                                        new TL_stories.TL_stories_allStories();
+                                res.count = rows.length();
+                                res.state = "";
+                                ok(cb, res);
+                            }
+                            @Override public void onError(int code, String msg) {
+                                TL_stories.TL_stories_allStories res =
+                                        new TL_stories.TL_stories_allStories();
+                                res.count = 0;
+                                res.state = "";
+                                ok(cb, res);
+                            }
+                        });
             } else {
                 FileLog.d("FlashBridge unsupported TL request: "
                         + object.getClass().getSimpleName());
@@ -842,7 +964,7 @@ public final class FlashBridge {
                                 res.count = res.messages.size();
                                 loadProfiles(new ArrayList<>(senderIds), users -> {
                                     res.users.addAll(users);
-                                    ok(cb, res);
+                                    attachReactions(chatUuid, res, () -> ok(cb, res));
                                 });
                             }
                             @Override public void onError(int code, String msg) {
@@ -1087,6 +1209,137 @@ public final class FlashBridge {
             if (done != null) done.run();
         }
     }
+
+    private interface ReactionsCallback {
+        void onReactions(TLRPC.TL_messageReactions reactions);
+    }
+
+    /** Aggregate message_reactions rows into the original TL shape.
+     *  Premium 3 / free 1 is enforced server-side by set_reaction (v12). */
+    private static void loadReactions(String chatUuid, String messageUuid,
+                                      ReactionsCallback callback) {
+        client().select("message_reactions",
+                "message_id=eq." + messageUuid + "&select=emoji,user_id",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        TLRPC.TL_messageReactions res = new TLRPC.TL_messageReactions();
+                        Map<String, TLRPC.TL_reactionCount> byEmoji = new HashMap<>();
+                        String me = client().getUserId();
+                        for (int i = 0; i < rows.length(); i++) {
+                            JSONObject row = rows.optJSONObject(i);
+                            if (row == null) continue;
+                            String emoji = row.optString("emoji", "");
+                            if (emoji.isEmpty()) continue;
+                            TLRPC.TL_reactionCount count = byEmoji.get(emoji);
+                            if (count == null) {
+                                count = new TLRPC.TL_reactionCount();
+                                TLRPC.TL_reactionEmoji reaction =
+                                        new TLRPC.TL_reactionEmoji();
+                                reaction.emoticon = emoji;
+                                count.reaction = reaction;
+                                byEmoji.put(emoji, count);
+                                res.results.add(count);
+                            }
+                            count.count++;
+                            if (me != null && me.equals(row.optString("user_id"))) {
+                                count.chosen = true;
+                            }
+                        }
+                        callback.onReactions(res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        callback.onReactions(new TLRPC.TL_messageReactions());
+                    }
+                });
+    }
+
+    private static void deleteMessages(ArrayList<Integer> ids, RequestDelegate cb) {
+        ArrayList<String> uuids = new ArrayList<>();
+        if (ids != null) {
+            for (Integer id : ids) {
+                String uuid = id == null ? null : uuidForInt(id);
+                if (uuid != null) uuids.add(uuid);
+            }
+        }
+        TLRPC.TL_messages_affectedMessages res =
+                new TLRPC.TL_messages_affectedMessages();
+        if (uuids.isEmpty()) { ok(cb, res); return; }
+        StringBuilder in = new StringBuilder("id=in.(");
+        for (int i = 0; i < uuids.size(); i++) {
+            if (i > 0) in.append(",");
+            in.append(uuids.get(i));
+        }
+        in.append(")");
+        try {
+            client().update("messages", in.toString(),
+                    new JSONObject().put("deleted_at", Instant.now().toString()),
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        res.pts_count = rows.length();
+                        ok(cb, res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        err(cb, 403, "MESSAGE_DELETE_FORBIDDEN");
+                    }
+                });
+        } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
+    }
+
+    /** Attach aggregated reactions to history messages (original bubbles). */
+    private static void attachReactions(String chatUuid,
+                                        TLRPC.TL_messages_messages res,
+                                        Runnable done) {
+        client().select("message_reactions",
+                "chat_id=eq." + chatUuid + "&select=message_id,emoji,user_id",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        Map<Integer, TLRPC.TL_messageReactions> byMessage =
+                                new HashMap<>();
+                        String me = client().getUserId();
+                        for (int i = 0; i < rows.length(); i++) {
+                            JSONObject row = rows.optJSONObject(i);
+                            if (row == null) continue;
+                            int msgId = intId(row.optString("message_id"));
+                            String emoji = row.optString("emoji", "");
+                            if (emoji.isEmpty()) continue;
+                            TLRPC.TL_messageReactions reactions = byMessage.get(msgId);
+                            if (reactions == null) {
+                                reactions = new TLRPC.TL_messageReactions();
+                                byMessage.put(msgId, reactions);
+                            }
+                            TLRPC.TL_reactionCount found = null;
+                            for (TLRPC.ReactionCount rc : reactions.results) {
+                                if (rc instanceof TLRPC.TL_reactionCount
+                                        && rc.reaction instanceof TLRPC.TL_reactionEmoji
+                                        && emoji.equals(((TLRPC.TL_reactionEmoji)
+                                                rc.reaction).emoticon)) {
+                                    found = (TLRPC.TL_reactionCount) rc;
+                                    break;
+                                }
+                            }
+                            if (found == null) {
+                                found = new TLRPC.TL_reactionCount();
+                                TLRPC.TL_reactionEmoji reaction =
+                                        new TLRPC.TL_reactionEmoji();
+                                reaction.emoticon = emoji;
+                                found.reaction = reaction;
+                                reactions.results.add(found);
+                            }
+                            found.count++;
+                            if (me != null && me.equals(row.optString("user_id"))) {
+                                found.chosen = true;
+                            }
+                        }
+                        for (TLRPC.Message message : res.messages) {
+                            TLRPC.TL_messageReactions reactions =
+                                    byMessage.get(message.id);
+                            if (reactions != null) message.reactions = reactions;
+                        }
+                        done.run();
+                    }
+                    @Override public void onError(int code, String msg) {
+                        done.run();
+                    }
+                });
+    }
 }
-
-

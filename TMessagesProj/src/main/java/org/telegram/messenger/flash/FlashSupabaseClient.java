@@ -1,3 +1,4 @@
+{"status": 200, "sha": "6931f930a970a958537598b10f2bf0685db2eeb5", "path": "TMessagesProj/src/main/java/org/telegram/messenger/flash/FlashSupabaseClient.java"}
 package org.telegram.messenger.flash;
 
 import android.content.Context;
@@ -186,8 +187,14 @@ public final class FlashSupabaseClient {
         requestArray("PATCH", FlashServerConfig.REST_URL + "/" + table + "?" + query, row, callback);
     }
 
+    /** PostgREST delete; RLS decides what may actually be removed. */
+    public void delete(String table, String query, Callback<JSONArray> callback) {
+        requestArray("DELETE", FlashServerConfig.REST_URL + "/" + table + "?" + query, null, callback);
+    }
+
     /** PostgREST RPC: POST /rest/v1/rpc/<fn> */
     public void rpc(String fn, JSONObject args, Callback<JSONArray> callback) {
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, callback);
     }
 }
+
