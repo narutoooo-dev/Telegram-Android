@@ -8,6 +8,7 @@ import org.json.JSONObject;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessagesController;
+import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
@@ -377,20 +378,21 @@ public final class FlashBridge {
             } else if (object instanceof TLRPC.TL_messages_sendReaction) {
                 TLRPC.TL_messages_sendReaction req =
                         (TLRPC.TL_messages_sendReaction) object;
-                String emoji = "";
+                ArrayList<String> emojis = new ArrayList<>();
                 if (req.reaction != null) {
                     for (TLRPC.Reaction r : req.reaction) {
                         if (r instanceof TLRPC.TL_reactionEmoji) {
-                            emoji = ((TLRPC.TL_reactionEmoji) r).emoticon;
+                            emojis.add(((TLRPC.TL_reactionEmoji) r).emoticon);
                         }
                     }
                 }
+                if (emojis.isEmpty()) emojis.add("");
                 String messageUuid = uuidForInt(req.msg_id);
-                final String reactionEmoji = emoji;
                 resolveChat(req.peer, new ChatResolver() {
                     @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
                         if (messageUuid == null) { ok(cb, new TLRPC.TL_updates()); return; }
                         try {
+                            for (String reactionEmoji : emojis) {
                             client().rpc("set_reaction", new JSONObject()
                                     .put("p_chat", chatUuid)
                                     .put("p_message", messageUuid)
@@ -403,6 +405,7 @@ public final class FlashBridge {
                                         ok(cb, new TLRPC.TL_updates());
                                     }
                                     });
+                            }
                         } catch (Exception e) {
                             ok(cb, new TLRPC.TL_updates());
                         }
@@ -567,12 +570,16 @@ public final class FlashBridge {
                             }
                             TLRPC.TL_auth_sentCode res = new TLRPC.TL_auth_sentCode();
                             res.phone_code_hash = pendingSessionId;
-                            TLRPC.TL_auth_sentCodeTypeSms type =
-                                    new TLRPC.TL_auth_sentCodeTypeSms();
+                            // Bot verification, NOT SMS: original code screen
+                            // auto-completes behind itself once the bot
+                            // session is verified (pollBotVerification).
+                            TLRPC.TL_auth_sentCodeTypeApp type =
+                                    new TLRPC.TL_auth_sentCodeTypeApp();
                             type.length = 6;
                             res.type = type;
                             res.timeout = 60;
                             ok(cb, res);
+                            pollBotVerification(pendingSessionId, pendingCode, 0);
                         }
                         @Override public void onError(int code, String msg) {
                             err(cb, 500, "FLASH_ERROR");
@@ -1341,5 +1348,50 @@ public final class FlashBridge {
                         done.run();
                     }
                 });
+    }
+
+    private static String pollingSessionId = "";
+
+    /** While the original Enter code screen is showing, poll our server;
+     *  when @FlashMessengerVerifyBot verification lands, fill the code into
+     *  that same original screen (didReceiveSmsCode is its own auto-fill
+     *  path) so it completes sign-in by itself. No invented screen. */
+    private static void pollBotVerification(String sessionId, String code, int attempt) {
+        if (attempt == 0) {
+            if (sessionId.equals(pollingSessionId)) return;
+            pollingSessionId = sessionId;
+        }
+        if (!sessionId.equals(pollingSessionId) || attempt > 150) return;
+        try {
+            client().rpc("check_phone_verification",
+                    new JSONObject().put("p_session", sessionId),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject r = rows.length() > 0 ? rows.optJSONObject(0) : null;
+                            String status = r == null ? "" : r.optString("status", "");
+                            if ("verified".equals(status)) {
+                                pollingSessionId = "";
+                                new android.os.Handler(android.os.Looper.getMainLooper())
+                                        .post(() -> NotificationCenter.getGlobalInstance()
+                                                .postNotificationName(
+                                                        NotificationCenter.didReceiveSmsCode,
+                                                        code));
+                            } else if ("pending".equals(status)) {
+                                new android.os.Handler(android.os.Looper.getMainLooper())
+                                        .postDelayed(() -> pollBotVerification(
+                                                sessionId, code, attempt + 1), 2000);
+                            } else {
+                                pollingSessionId = "";
+                            }
+                        }
+                        @Override public void onError(int code2, String msg) {
+                            new android.os.Handler(android.os.Looper.getMainLooper())
+                                    .postDelayed(() -> pollBotVerification(
+                                            sessionId, code, attempt + 1), 3000);
+                        }
+                    });
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
     }
 }

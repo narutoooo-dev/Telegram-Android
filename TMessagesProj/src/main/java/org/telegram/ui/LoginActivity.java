@@ -4556,7 +4556,9 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                 return;
             }
             waitingForEvent = true;
-            if (currentType == AUTH_TYPE_FRAGMENT_SMS) {
+            if (currentType == AUTH_TYPE_FRAGMENT_SMS || currentType == AUTH_TYPE_MESSAGE) {
+                // AUTH_TYPE_MESSAGE here is bot verification on our server:
+                // the code auto-fills this same original screen when verified.
                 NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.didReceiveSmsCode);
             } else if (currentType == AUTH_TYPE_SMS) {
                 AndroidUtilities.setWaitingForSms(true);
@@ -4652,7 +4654,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                 str = spanned;
             } else {
                 if (currentType == AUTH_TYPE_MESSAGE) {
-                    str = AndroidUtilities.replaceTags(LocaleController.formatString("SentAppCodeWithPhone", R.string.SentAppCodeWithPhone, LocaleController.addNbsp(number)));
+                    str = "أرسل الرمز إلى بوت التحقق وشارك رقم هاتفك، وسيكتمل تسجيل الدخول تلقائيًا هنا.";
                 } else if (currentType == AUTH_TYPE_SMS) {
                     str = AndroidUtilities.replaceTags(LocaleController.formatString("SentSmsCode", R.string.SentSmsCode, LocaleController.addNbsp(number)));
                 } else if (currentType == AUTH_TYPE_FLASH_CALL) {
