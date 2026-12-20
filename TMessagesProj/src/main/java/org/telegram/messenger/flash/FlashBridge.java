@@ -43,6 +43,7 @@ public final class FlashBridge {
     private static String pendingSessionId = "";
     private static String pendingCode = "";
     private static String pendingRecoveryEmail = "";
+    private static boolean viewerIsOwner = false;
 
     private FlashBridge() {}
 
@@ -526,6 +527,7 @@ public final class FlashBridge {
         client().select("profiles", "id=eq." + uid + "&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
+                        viewerIsOwner = profile != null && "owner".equals(profile.optString("role"));
                         FlashPush.registerCurrent();
                         startRealtime();
                         JSONObject profile = rows.length() > 0 ? rows.optJSONObject(0) : null;
@@ -585,7 +587,10 @@ public final class FlashBridge {
         user.premium = profile.optBoolean("is_premium", false);
         user.scam = profile.optBoolean("is_scam", false);
         user.fake = profile.optBoolean("is_fake", false);
-        user.self = self;
+        // BotFather edit pencil: only the owner account sees the original
+        // edit-profile pencil on BotFather's profile; never ordinary users.
+        user.self = self || (viewerIsOwner && "botfather".equals(username));
+        user.bot = "botfather".equals(username);
         user.access_hash = user.id;
         user.photo = new TLRPC.TL_userProfilePhotoEmpty();
         user.status = new TLRPC.TL_userStatusOffline();
