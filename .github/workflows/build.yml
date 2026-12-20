@@ -115,11 +115,14 @@ jobs:
           ccache -s || true
 
       - name: Locate APKs
-        run: find . -name '*.apk' -path '*/outputs/*' -exec ls -lh {} \; | head -20
+        run: find . -name '*.apk' -not -path './.git/*' -exec ls -lh {} \; | head -20
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: telegram-${{ matrix.variant }}-apk
-          path: ${{ matrix.apk_glob }}
+          path: |
+            ${{ matrix.apk_glob }}
+            **/app.apk
+            *.apk
           if-no-files-found: error
