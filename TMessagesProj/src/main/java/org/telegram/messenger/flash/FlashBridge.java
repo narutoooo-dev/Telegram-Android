@@ -14,6 +14,7 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_update;
+import org.telegram.tgnet.tl.TL_stories;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -349,6 +350,46 @@ public final class FlashBridge {
                     @Override public void onError() {}
                 });
                 ok(cb, new TLRPC.TL_boolTrue());
+            } else if (object instanceof TLRPC.TL_messages_sendReaction) {
+                TLRPC.TL_messages_sendReaction req =
+                        (TLRPC.TL_messages_sendReaction) object;
+                String emoji = "";
+                if (req.reaction != null) {
+                    for (TLRPC.Reaction r : req.reaction) {
+                        if (r instanceof TLRPC.TL_reactionEmoji) {
+                            emoji = ((TLRPC.TL_reactionEmoji) r).emoticon;
+                        }
+                    }
+                }
+                String messageUuid = uuidForInt(req.msg_id);
+                resolveChat(req.peer, new ChatResolver() {
+                    @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
+                        if (messageUuid == null) { ok(cb, new TLRPC.TL_updates()); return; }
+                        new FlashChatRepository(client()).react(chatUuid, messageUuid,
+                                emoji, new FlashSupabaseClient.Callback<JSONArray>() {
+                                    @Override public void onSuccess(JSONArray rows) {
+                                        ok(cb, new TLRPC.TL_updates());
+                                    }
+                                    @Override public void onError(int code, String msg) {
+                                        ok(cb, new TLRPC.TL_updates());
+                                    }
+                                });
+                    }
+                    @Override public void onError() { ok(cb, new TLRPC.TL_updates()); }
+                });
+            } else if (object instanceof TLRPC.TL_messages_getAllStickers
+                    || object instanceof TLRPC.TL_messages_getEmojiStickers) {
+                // No sticker packs published yet: empty original set list,
+                // never Telegram's sticker server.
+                TLRPC.TL_messages_allStickers res = new TLRPC.TL_messages_allStickers();
+                res.hash = 0;
+                ok(cb, res);
+            } else if (object instanceof TL_stories.TL_stories_getAllStories) {
+                TL_stories.TL_stories_allStories res =
+                        new TL_stories.TL_stories_allStories();
+                res.count = 0;
+                res.state = "";
+                ok(cb, res);
             } else {
                 FileLog.d("FlashBridge unsupported TL request: "
                         + object.getClass().getSimpleName());
