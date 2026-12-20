@@ -34,7 +34,10 @@ final class FlashEconomy {
                 || request instanceof TL_stars.TL_payments_getStarsGiftOptions
                 || request instanceof TL_stars.TL_payments_getStarsGiveawayOptions) {
             // Real-money purchase needs a merchant account (Naruto blocker).
-            FlashBridge.ok(cb, new ArrayList<>());
+            org.telegram.tgnet.Vector<TL_stars.TL_starsTopupOption> empty =
+                    new org.telegram.tgnet.Vector<>(
+                            TL_stars.TL_starsTopupOption::TLdeserialize);
+            FlashBridge.ok(cb, empty);
             return true;
         }
         if (request instanceof TL_stars.getStarGifts) {
@@ -130,7 +133,10 @@ final class FlashEconomy {
             return true;
         }
         if (request instanceof TLRPC.TL_payments_getPremiumGiftCodeOptions) {
-            FlashBridge.ok(cb, new ArrayList<>());
+            org.telegram.tgnet.Vector<TLRPC.TL_premiumGiftOption> empty =
+                    new org.telegram.tgnet.Vector<>(
+                            TLRPC.TL_premiumGiftOption::TLdeserialize);
+            FlashBridge.ok(cb, empty);
             return true;
         }
         return false;
@@ -163,7 +169,7 @@ final class FlashEconomy {
                                             tx.id = entry.optString("id", "");
                                             tx.amount = TL_stars.StarsAmount.ofStars(
                                                     entry.optLong("amount", 0));
-                                            tx.date = FlashBridge.epochSeconds(
+                                            tx.date = (int) FlashBridge.epochSeconds(
                                                     entry.optString("created_at", null));
                                             tx.title = entry.optString("reason", "");
                                             tx.description = "";
@@ -253,7 +259,7 @@ final class FlashEconomy {
                             JSONObject catalog = row.optJSONObject("gifts_catalog");
                             TL_stars.TL_savedStarGift saved =
                                     new TL_stars.TL_savedStarGift();
-                            saved.date = FlashBridge.epochSeconds(
+                            saved.date = (int) FlashBridge.epochSeconds(
                                     row.optString("created_at", null));
                             saved.gift = catalog == null
                                     ? new TL_stars.TL_starGift() : toStarGift(catalog);
@@ -372,7 +378,7 @@ final class FlashEconomy {
                             android.util.Base64.NO_WRAP));
             insertSignal(toUser, "request", payload, () -> {
                 TL_phone.TL_phone_phoneCall res = new TL_phone.TL_phone_phoneCall();
-                TL_phone.phoneCallWaiting waiting = new TL_phone.phoneCallWaiting();
+                TL_phone.TL_phoneCallWaiting waiting = new TL_phone.TL_phoneCallWaiting();
                 waiting.id = FlashBridge.longId(toUser);
                 waiting.access_hash = waiting.id;
                 waiting.date = (int) (System.currentTimeMillis() / 1000);

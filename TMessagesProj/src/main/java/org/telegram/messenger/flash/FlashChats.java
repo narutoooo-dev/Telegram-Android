@@ -274,7 +274,9 @@ final class FlashChats {
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getDialogUnreadMarks) {
-            FlashBridge.ok(cb, new ArrayList<TLRPC.DialogPeer>());
+            org.telegram.tgnet.Vector<TLRPC.DialogPeer> empty =
+                    new org.telegram.tgnet.Vector<>(TLRPC.DialogPeer::TLdeserialize);
+            FlashBridge.ok(cb, empty);
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getDialogFilters) {
@@ -536,7 +538,7 @@ final class FlashChats {
         }
         if (request instanceof TLRPC.TL_messages_report) {
             TLRPC.TL_messages_report req = (TLRPC.TL_messages_report) request;
-            report(req.peer, req.id, String.valueOf(req.reason), req.message, cb);
+            report(req.peer, req.id, "", req.message, cb);
             return true;
         }
         if (request instanceof org.telegram.tgnet.tl.TL_account.reportPeer) {
@@ -714,7 +716,7 @@ final class FlashChats {
                             new TLRPC.TL_chatParticipantAdmin();
                     admin.user_id = FlashBridge.longId(member.optString("user_id"));
                     admin.inviter_id = admin.user_id;
-                    admin.date = FlashBridge.epochSeconds(
+                    admin.date = (int) FlashBridge.epochSeconds(
                             member.optString("joined_at", null));
                     admin.rank = member.optString("custom_title", "");
                     participant = admin;
@@ -722,7 +724,7 @@ final class FlashChats {
                     TLRPC.TL_chatParticipant normal = new TLRPC.TL_chatParticipant();
                     normal.user_id = FlashBridge.longId(member.optString("user_id"));
                     normal.inviter_id = normal.user_id;
-                    normal.date = FlashBridge.epochSeconds(
+                    normal.date = (int) FlashBridge.epochSeconds(
                             member.optString("joined_at", null));
                     participant = normal;
                 }
@@ -779,7 +781,7 @@ final class FlashChats {
                                     admin.user_id = FlashBridge.longId(
                                             member.optString("user_id"));
                                     admin.promoted_by = admin.user_id;
-                                    admin.date = FlashBridge.epochSeconds(
+                                    admin.date = (int) FlashBridge.epochSeconds(
                                             member.optString("joined_at", null));
                                     admin.admin_rights =
                                             FlashBridge.adminRights(false);
@@ -793,7 +795,7 @@ final class FlashChats {
                                             member.optString("user_id"));
                                     banned.peer = peer;
                                     banned.kicked_by = peer.user_id;
-                                    banned.date = FlashBridge.epochSeconds(
+                                    banned.date = (int) FlashBridge.epochSeconds(
                                             member.optString("joined_at", null));
                                     banned.banned_rights =
                                             FlashBridge.bannedRights(true);
@@ -803,7 +805,7 @@ final class FlashChats {
                                             new TLRPC.TL_channelParticipant();
                                     normal.user_id = FlashBridge.longId(
                                             member.optString("user_id"));
-                                    normal.date = FlashBridge.epochSeconds(
+                                    normal.date = (int) FlashBridge.epochSeconds(
                                             member.optString("joined_at", null));
                                     participant = normal;
                                 }
@@ -1014,19 +1016,21 @@ final class FlashChats {
 
     private static void editChatPhoto(String chatId, TLRPC.InputChatPhoto photo,
                                       RequestDelegate cb) {
-        if (chatId == null || photo == null || photo.file == null) {
+        if (chatId == null || !(photo instanceof TLRPC.TL_inputChatUploadedPhoto)
+                || ((TLRPC.TL_inputChatUploadedPhoto) photo).file == null) {
             FlashBridge.err(cb, 400, "PHOTO_INVALID");
             return;
         }
-        byte[] bytes = FlashFiles.assemble(photo.file);
+        TLRPC.InputFile photoFile = ((TLRPC.TL_inputChatUploadedPhoto) photo).file;
+        byte[] bytes = FlashFiles.assemble(photoFile);
         if (bytes == null) {
             FlashBridge.err(cb, 400, "PHOTO_INVALID");
             return;
         }
-        String mime = FlashFiles.mime(photo.file.name, "image/jpeg");
-        String path = FlashFiles.newPath(chatId, photo.file.name, mime);
+        String mime = FlashFiles.mime(photoFile.name, "image/jpeg");
+        String path = FlashFiles.newPath(chatId, photoFile.name, mime);
         FlashFiles.upload("avatars", path, bytes, mime, () -> {
-            FlashFiles.forget(photo.file);
+            FlashFiles.forget(photoFile);
             editChat(chatId, patch("avatar_url", path), cb);
         }, () -> FlashBridge.err(cb, 500, "FLASH_ERROR"));
     }
@@ -1142,7 +1146,8 @@ final class FlashChats {
 
     private static void toggleDialogPin(TLRPC.InputDialogPeer peer, boolean pinned,
                                         RequestDelegate cb) {
-        TLRPC.InputPeer input = peer == null ? null : peer.peer;
+        TLRPC.InputPeer input = peer instanceof TLRPC.TL_inputDialogPeer
+                ? ((TLRPC.TL_inputDialogPeer) peer).peer : null;
         FlashBridge.peerIds(input, (authorId, chatId, peerTl) -> {
             String targetChat = chatId;
             if (targetChat == null && authorId != null) {
@@ -1162,7 +1167,8 @@ final class FlashChats {
 
     private static void markDialogUnread(TLRPC.InputDialogPeer peer, boolean unread,
                                          RequestDelegate cb) {
-        TLRPC.InputPeer input = peer == null ? null : peer.peer;
+        TLRPC.InputPeer input = peer instanceof TLRPC.TL_inputDialogPeer
+                ? ((TLRPC.TL_inputDialogPeer) peer).peer : null;
         FlashBridge.peerIds(input, (authorId, chatId, peerTl) ->
                 updateMemberFlag(chatId, "is_unread_marked", unread, cb));
     }
@@ -1677,7 +1683,7 @@ final class FlashChats {
                         if (emojiOnly) {
                             TLRPC.TL_messages_allStickers res =
                                     new TLRPC.TL_messages_allStickers();
-                            res.hash = 1;
+                            res.hash = "1";
                             for (int i = 0; i < rows.length(); i++) {
                                 JSONObject row = rows.optJSONObject(i);
                                 if (row != null) res.sets.add(toStickerSet(row));
@@ -1686,7 +1692,7 @@ final class FlashChats {
                         } else {
                             TLRPC.TL_messages_allStickers res =
                                     new TLRPC.TL_messages_allStickers();
-                            res.hash = 1;
+                            res.hash = "1";
                             for (int i = 0; i < rows.length(); i++) {
                                 JSONObject row = rows.optJSONObject(i);
                                 if (row != null) res.sets.add(toStickerSet(row));
@@ -1697,7 +1703,7 @@ final class FlashChats {
                     @Override public void onError(int code, String msg) {
                         TLRPC.TL_messages_allStickers res =
                                 new TLRPC.TL_messages_allStickers();
-                        res.hash = 1;
+                        res.hash = "1";
                         FlashBridge.ok(cb, res);
                     }
                 });
@@ -1827,7 +1833,8 @@ final class FlashChats {
 
     private static void customEmojiDocuments(ArrayList<Long> documentIds,
                                              RequestDelegate cb) {
-        ArrayList<TLRPC.Document> result = new ArrayList<>();
+        org.telegram.tgnet.Vector<TLRPC.Document> result =
+                new org.telegram.tgnet.Vector<>(TLRPC.Document::TLdeserialize);
         if (documentIds == null || documentIds.isEmpty()) {
             FlashBridge.ok(cb, result);
             return;
@@ -1850,7 +1857,7 @@ final class FlashChats {
                             if (row == null) continue;
                             JSONObject media = row.optJSONObject("media");
                             if (media != null) {
-                                result.add(FlashFiles.document(media));
+                                result.objects.add(FlashFiles.document(media));
                             }
                         }
                         FlashBridge.ok(cb, result);

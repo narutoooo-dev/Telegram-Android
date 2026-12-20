@@ -468,7 +468,8 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TL_feed.TL_feed_getSponsoredMessages) {
-            TLRPC.messages_SponsoredMessages res = new TLRPC.messages_SponsoredMessages();
+            TLRPC.TL_messages_sponsoredMessagesEmpty res =
+                    new TLRPC.TL_messages_sponsoredMessagesEmpty();
             FlashBridge.ok(cb, res);
             return true;
         }
@@ -489,7 +490,7 @@ final class FlashExtra {
                                 peer.channel_id = FlashBridge.longId(
                                         row.optString("chat_id"));
                                 item.peer = peer;
-                                item.hidden_at = FlashBridge.epochSeconds(
+                                item.hidden_at = (int) FlashBridge.epochSeconds(
                                         row.optString("created_at", null));
                                 res.items.add(item);
                                 chatIds.add(row.optString("chat_id"));
@@ -560,8 +561,8 @@ final class FlashExtra {
             try {
                 JSONObject args = new JSONObject()
                         .put("p_chat", chatId)
-                        .put("p_in_news", req.in_news)
-                        .put("p_leave", req.leave);
+                        .put("p_in_news", req.news)
+                        .put("p_leave", false);
                 FlashBridge.client().rpc("set_channel_news", args,
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
@@ -706,7 +707,10 @@ final class FlashExtra {
                 || request instanceof TLRPC.TL_langpack_getLanguages) {
             // Built-in language packs only; no server pack to download.
             if (request instanceof TLRPC.TL_langpack_getLanguages) {
-                FlashBridge.ok(cb, new ArrayList<>());
+                org.telegram.tgnet.Vector<TLRPC.TL_langPackLanguage> empty =
+                        new org.telegram.tgnet.Vector<>(
+                                TLRPC.TL_langPackLanguage::TLdeserialize);
+                FlashBridge.ok(cb, empty);
             } else {
                 TLRPC.TL_langPackDifference res = new TLRPC.TL_langPackDifference();
                 res.lang_code = "";
@@ -1153,7 +1157,10 @@ final class FlashExtra {
                     new JSONObject().put("avatar_url", JSONObject.NULL),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
-                            FlashBridge.ok(cb, new ArrayList<Long>());
+                            org.telegram.tgnet.Vector<org.telegram.tgnet.Vector.Long> empty =
+                                    new org.telegram.tgnet.Vector<>(
+                                            org.telegram.tgnet.Vector.Long::TLDeserialize);
+                            FlashBridge.ok(cb, empty);
                             FlashBridge.loadDialogs(null);
                         }
                         @Override public void onError(int code, String msg) {
@@ -1301,7 +1308,7 @@ final class FlashExtra {
                                     : FlashBridge.profileLinkBase() + "contact/"
                                             + row.optString("token", "");
                             res.expires = row == null ? 0
-                                    : FlashBridge.epochSeconds(
+                                    : (int) FlashBridge.epochSeconds(
                                             row.optString("expires_at", null));
                             FlashBridge.ok(cb, res);
                         }

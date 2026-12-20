@@ -263,7 +263,7 @@ public final class FlashBridge {
                 updates.updates.add(update);
                 pushUpdates(updates);
             } else if ("call_signals".equals(table)) {
-                FlashExtra.realtimeCall(record);
+                FlashEconomy.realtimeCall(record);
             } else if ("announcements".equals(table) && record != null) {
                 loadDialogs(null);
             }
@@ -2090,8 +2090,7 @@ public final class FlashBridge {
             }
             return;
         }
-        if (input instanceof TLRPC.TL_inputMediaGeo
-                || input instanceof TLRPC.TL_inputMediaGeoLive
+        if (input instanceof TLRPC.TL_inputMediaGeoLive
                 || input instanceof TLRPC.TL_inputMediaVenue) {
             try {
                 JSONObject media = new JSONObject().put("kind", "location");
