@@ -1,11 +1,17 @@
 name: Build Telegram variants
 
-# Phase 1: prove the original Telegram Android project builds on our fork.
-# Signing uses the dummy release.keystore shipped in the upstream repo
-# (see README: replace it before publishing). No production secrets here.
+# Dev iterations: release only (org.flash.messenger, arm64) by default.
+# Milestones: dispatch with variants=all for the 7 original variants.
+# Signing: dummy release.keystore from upstream (replace before publishing).
 
 on:
   workflow_dispatch:
+    inputs:
+      variants:
+        description: 'Which variants to build'
+        type: choice
+        default: release
+        options: [release, beta, all]
   push:
     branches: [flash-server]
     paths:
@@ -14,9 +20,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: ${{ matrix.variant }}
+    if: >-
+      inputs.variants == 'all' ||
+      ((inputs.variants == 'release' || inputs.variants == '') && matrix.variant == 'release') ||
+      (inputs.variants == 'beta' && startsWith(matrix.variant, 'beta'))
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
@@ -62,23 +76,48 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # android-actions/setup-android@v3 fails: it installs the removed
-      # 'tools' package (sdkmanager exit 1, run 50586176051). Use the
-      # runner's preinstalled SDK directly instead.
       - name: Install SDK packages (platform 36, NDK, CMake)
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          ls "$ANDROID_HOME/ndk" || true
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;27.2.12479018" "cmake;3.22.1"
+          if [ -d "$ANDROID_HOME/ndk/27.2.12479018" ] && [ -d "$ANDROID_HOME/platforms/android-36" ]; then
+            echo "SDK packages already present, skipping sdkmanager"
+          else
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;27.2.12479018" "cmake;3.22.1"
+          fi
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.variant }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.variant }}-
+            ccache-
 
       - name: Build ${{ matrix.variant }}
-        run: ./gradlew ${{ matrix.task }} --stacktrace --max-workers=2
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CCACHE_DIR: ~/.ccache
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ccache || true
+          EXTRA=""
+          if [ "${{ matrix.variant }}" = "release" ] && [ "${{ inputs.variants }}" != "all" ]; then
+            # Dev iteration: arm64 only (Naruto's Redmi 9T), skip other ABIs.
+            EXTRA="-Pandroid.injected.build.abi=arm64-v8a"
+          fi
+          ./gradlew ${{ matrix.task }} $EXTRA --max-workers=4 \
+            -Dorg.gradle.caching=true -Dorg.gradle.parallel=true \
+            -Dorg.gradle.configureondemand=true
+          ccache -s || true
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
