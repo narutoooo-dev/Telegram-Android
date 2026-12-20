@@ -11,11 +11,9 @@ on:
         description: 'Which variants to build'
         type: choice
         default: release
-        options: [release, beta, admin, all]
-  push:
-    branches: [flash-server]
-    paths:
-      - '.github/workflows/build.yml'
+        options: [release, beta, admin, release-admin, all]
+  # Push trigger disabled by Naruto 2026-12-20: batch all updates first,
+  # dispatch ONE final release+admin build at the end (variants input).
 
 permissions:
   contents: read
@@ -42,6 +40,7 @@ jobs:
             all) M="$ALL" ;;
             beta) M=$(echo "$ALL" | jq -c '[.[] | select(.variant | startswith("beta"))]') ;;
             admin) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "admin")]') ;;
+            release-admin) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "release" or .variant == "admin")]') ;;
             *) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "release")]') ;;
           esac
           echo "matrix={\"include\":$M}" >> "$GITHUB_OUTPUT"
