@@ -103,18 +103,28 @@ jobs:
           CCACHE_DIR: ~/.ccache
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ccache || true
-          EXTRA=""
-          if [ "${{ matrix.variant }}" = "release" ] && [ "${{ inputs.variants }}" != "all" ]; then
-            # Dev iteration: arm64 only (Naruto's Redmi 9T), skip other ABIs.
-            EXTRA="-Pandroid.injected.build.abi=arm64-v8a"
-          fi
-          ./gradlew ${{ matrix.task }} $EXTRA --max-workers=4 \
+          # NEVER use -Pandroid.injected.build.abi: AGP marks such APKs
+          # android:testOnly=true and Android refuses to install them
+          # ("package appears to be invalid", verified on Redmi 9T).
+          ./gradlew ${{ matrix.task }} --max-workers=4 \
             -Dorg.gradle.caching=true -Dorg.gradle.parallel=true \
             -Dorg.gradle.configureondemand=true
           ccache -s || true
 
       - name: Locate APKs
         run: find . -name '*.apk' -not -path './.git/*' -exec ls -lh {} \; | head -20
+
+      - name: Verify APK installable (signed, not testOnly)
+        run: |
+          APK=$(find . -name '*.apk' -not -path './.git/*' | head -1)
+          echo "Verifying $APK"
+          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/*/ | sort -V | tail -1)
+          "$BT/apksigner" verify --verbose "$APK"
+          "$BT/aapt" dump badging "$APK" | head -5
+          if "$BT/aapt" dump xmltree "$APK" AndroidManifest.xml | grep -q 'testOnly.*true'; then
+            echo "::error::APK is testOnly and will not install"; exit 1
+          fi
+          echo "APK installable: signed, not testOnly"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
