@@ -65,6 +65,12 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        // Original Telegram cells draw with Theme's shared paints/drawables
+        // (e.g. TextSettingsCell -> Theme.dividerPaint). LaunchActivity
+        // initializes them before any UI; Admin bypasses LaunchActivity,
+        // so it must do the same or the first divider crashes with an NPE.
+        Theme.createCommonChatResources();
+        Theme.createDialogsResources(this);
         token = prefs().getString("token", null);
         if (token == null) showLogin(); else verifyAdmin();
     }
