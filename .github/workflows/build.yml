@@ -1,6 +1,6 @@
 name: Build Telegram variants
 
-# Dev iterations: release+admin on push, release-only dispatch default.
+# Dev iterations: release + admin on push, release-only dispatch default.
 # Milestones: dispatch with variants=all for the 7 original variants.
 # Signing: dummy release.keystore from upstream (replace before publishing).
 
