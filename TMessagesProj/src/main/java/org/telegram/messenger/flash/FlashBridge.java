@@ -13,6 +13,7 @@ import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
+import org.telegram.tgnet.tl.TL_update;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -75,7 +76,7 @@ public final class FlashBridge {
         });
     }
 
-    private static void pushUpdates(TLRPC.TL_updates updates) {
+    private static void pushUpdates(TL_update.TL_updates updates) {
         AndroidUtilitiesRun(() -> {
             try {
                 MessagesController.getInstance(UserConfig.selectedAccount)
@@ -94,17 +95,17 @@ public final class FlashBridge {
         if (chatId == null || userId == null || userId.equals(client().getUserId())) return;
         TLRPC.Peer peer = peerCache.get(chatId);
         if (peer == null) return;
-        TLRPC.TL_updates updates = new TLRPC.TL_updates();
+        TL_update.TL_updates updates = new TL_update.TL_updates();
         TLRPC.SendMessageAction action = typing
                 ? new TLRPC.TL_sendMessageTypingAction()
                 : new TLRPC.TL_sendMessageCancelAction();
         if (peer instanceof TLRPC.TL_peerUser) {
-            TLRPC.TL_updateUserTyping update = new TLRPC.TL_updateUserTyping();
+            TL_update.TL_updateUserTyping update = new TL_update.TL_updateUserTyping();
             update.user_id = longId(userId);
             update.action = action;
             updates.updates.add(update);
         } else if (peer instanceof TLRPC.TL_peerChat) {
-            TLRPC.TL_updateChatUserTyping update = new TLRPC.TL_updateChatUserTyping();
+            TL_update.TL_updateChatUserTyping update = new TL_update.TL_updateChatUserTyping();
             update.chat_id = peer.chat_id;
             TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
             from.user_id = longId(userId);
@@ -112,7 +113,7 @@ public final class FlashBridge {
             update.action = action;
             updates.updates.add(update);
         } else {
-            TLRPC.TL_updateChannelUserTyping update = new TLRPC.TL_updateChannelUserTyping();
+            TL_update.TL_updateChannelUserTyping update = new TL_update.TL_updateChannelUserTyping();
             update.channel_id = peer.channel_id;
             TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
             from.user_id = longId(userId);
@@ -142,31 +143,31 @@ public final class FlashBridge {
                     loadDialogs(null);
                     return;
                 }
-                TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                TL_update.TL_updates updates = new TL_update.TL_updates();
                 String type = chatTypeCache.get(chatUuid);
                 if ("DELETE".equals(event)) {
                     if ("channel".equals(type)) {
-                        TLRPC.TL_updateDeleteChannelMessages update =
-                                new TLRPC.TL_updateDeleteChannelMessages();
+                        TL_update.TL_updateDeleteChannelMessages update =
+                                new TL_update.TL_updateDeleteChannelMessages();
                         update.channel_id = peer.channel_id;
                         update.messages.add(intId(msg.optString("id")));
                         updates.updates.add(update);
                     } else {
-                        TLRPC.TL_updateDeleteMessages update =
-                                new TLRPC.TL_updateDeleteMessages();
+                        TL_update.TL_updateDeleteMessages update =
+                                new TL_update.TL_updateDeleteMessages();
                         update.messages.add(intId(msg.optString("id")));
                         updates.updates.add(update);
                     }
                 } else if ("UPDATE".equals(event)) {
                     TLRPC.TL_message message = toMessage(msg, peer);
                     if ("channel".equals(type)) {
-                        TLRPC.TL_updateEditChannelMessage update =
-                                new TLRPC.TL_updateEditChannelMessage();
+                        TL_update.TL_updateEditChannelMessage update =
+                                new TL_update.TL_updateEditChannelMessage();
                         update.message = message;
                         updates.updates.add(update);
                     } else {
-                        TLRPC.TL_updateEditMessage update =
-                                new TLRPC.TL_updateEditMessage();
+                        TL_update.TL_updateEditMessage update =
+                                new TL_update.TL_updateEditMessage();
                         update.message = message;
                         updates.updates.add(update);
                     }
@@ -174,32 +175,32 @@ public final class FlashBridge {
                     TLRPC.TL_message message = toMessage(msg, peer);
                     message.unread = true;
                     if ("channel".equals(type)) {
-                        TLRPC.TL_updateNewChannelMessage update =
-                                new TLRPC.TL_updateNewChannelMessage();
+                        TL_update.TL_updateNewChannelMessage update =
+                                new TL_update.TL_updateNewChannelMessage();
                         update.message = message;
                         updates.updates.add(update);
                     } else {
-                        TLRPC.TL_updateNewMessage update =
-                                new TLRPC.TL_updateNewMessage();
+                        TL_update.TL_updateNewMessage update =
+                                new TL_update.TL_updateNewMessage();
                         update.message = message;
                         updates.updates.add(update);
                     }
                 }
                 pushUpdates(updates);
             } else if ("profiles".equals(table) && record != null) {
-                TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                TL_update.TL_updates updates = new TL_update.TL_updates();
                 TLRPC.TL_user user = toUser(record,
                         record.optString("id").equals(client().getUserId()));
                 updates.users.add(user);
-                TLRPC.TL_updateUserName update = new TLRPC.TL_updateUserName();
+                TL_update.TL_updateUserName update = new TL_update.TL_updateUserName();
                 update.user_id = user.id;
                 update.first_name = user.first_name;
                 update.last_name = "";
                 updates.updates.add(update);
                 pushUpdates(updates);
             } else if ("user_presence".equals(table) && record != null) {
-                TLRPC.TL_updates updates = new TLRPC.TL_updates();
-                TLRPC.TL_updateUserStatus update = new TLRPC.TL_updateUserStatus();
+                TL_update.TL_updates updates = new TL_update.TL_updates();
+                TL_update.TL_updateUserStatus update = new TL_update.TL_updateUserStatus();
                 update.user_id = longId(record.optString("user_id"));
                 if (record.optBoolean("is_online", false)) {
                     TLRPC.TL_userStatusOnline status = new TLRPC.TL_userStatusOnline();
@@ -875,8 +876,8 @@ public final class FlashBridge {
                             @Override public void onSuccess(JSONArray rows) {
                                 JSONObject msg = rows.length() > 0
                                         ? rows.optJSONObject(0) : null;
-                                TLRPC.TL_updateShortSentMessage res =
-                                        new TLRPC.TL_updateShortSentMessage();
+                                TL_update.TL_updateShortSentMessage res =
+                                        new TL_update.TL_updateShortSentMessage();
                                 res.out = true;
                                 res.id = msg == null
                                         ? (int) (System.currentTimeMillis() & 0x7fffffff)
@@ -999,7 +1000,7 @@ public final class FlashBridge {
                                     if (uuid != null) addMember(chatUuid, uuid, "member");
                                 }
                             }
-                            TLRPC.TL_updates res = new TLRPC.TL_updates();
+                            TL_update.TL_updates res = new TL_update.TL_updates();
                             res.chats.add(toChat(chat, 1));
                             res.date = (int) (System.currentTimeMillis() / 1000);
                             ok(cb, res);
@@ -1023,7 +1024,7 @@ public final class FlashBridge {
                         }
                         String chatUuid = chat.optString("id");
                         joinSelf(chatUuid, "owner", () -> {
-                            TLRPC.TL_updates res = new TLRPC.TL_updates();
+                            TL_update.TL_updates res = new TL_update.TL_updates();
                             res.chats.add(toChat(chat, 1));
                             res.date = (int) (System.currentTimeMillis() / 1000);
                             ok(cb, res);
