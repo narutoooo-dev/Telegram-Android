@@ -388,6 +388,7 @@ public class MainActivity extends Activity {
                 row("البلاغات", null, true, v -> showReports());
                 row("المجموعات والقنوات", null, true, v -> showChats());
                 row("البوتات", null, true, v -> showBots());
+                row("تعديل BotFather (المالك فقط)", null, true, v -> editBotFather());
                 row("الهدايا وإنشاء هدية", null, true, v -> showGifts());
                 row("اليوزرات المميزة", null, true, v -> showUsernames());
                 row("إعلان رسمي", null, true, v -> showAnnounce());
@@ -677,6 +678,52 @@ public class MainActivity extends Activity {
                     "p_rollout", Integer.parseInt(rollout.getText().toString().trim()),
                     "p_audience", "all"));
         } catch (Exception e) { toast("راجع النسبة"); }
+    }
+
+    private void editBotFather() {
+        screen("تعديل BotFather", true);
+        info("للمالك فقط. اليوزرنيم @botfather محمي ولا يتغير. التعديلات تصل للمستخدمين لحظيًا وتُسجَّل في التدقيق. المستخدمون العاديون يستخدمون أوامر BotFather فقط لإنشاء بوتاتهم.");
+        EditTextBoldCursor name = field("الاسم", false);
+        EditTextBoldCursor desc = field("النبذة / الوصف", false);
+        EditTextBoldCursor welcome = field("رسالة الترحيب / البدء", false);
+        EditTextBoldCursor commands = field("قائمة الأوامر ونصوصها", false);
+        EditTextBoldCursor photo = field("رابط الصورة", false);
+        EditTextBoldCursor maintenance = field("رسالة الصيانة عند الإيقاف", false);
+        select("bots", "select=*&username=eq.botfather", (rows, error) ->
+                runOnUiThread(() -> {
+                    JSONObject b = rows != null && rows.length() > 0
+                            ? rows.optJSONObject(0) : null;
+                    if (b != null) {
+                        name.setText(b.optString("display_name"));
+                        desc.setText(b.optString("description"));
+                        welcome.setText(b.optString("welcome_message"));
+                        commands.setText(b.optString("commands_text"));
+                        photo.setText(b.optString("photo_url", ""));
+                        maintenance.setText(b.optString("maintenance_message"));
+                    }
+                }));
+        row("حفظ وتفعيل (موثّق + رسمي)", null, true, v -> saveBotFather(
+                name, desc, welcome, commands, photo, maintenance, true));
+        row("حفظ وإيقاف مع رسالة الصيانة", null, false, v -> saveBotFather(
+                name, desc, welcome, commands, photo, maintenance, false));
+        shadow();
+    }
+
+    private void saveBotFather(EditTextBoldCursor name, EditTextBoldCursor desc,
+            EditTextBoldCursor welcome, EditTextBoldCursor commands,
+            EditTextBoldCursor photo, EditTextBoldCursor maintenance, boolean active) {
+        rpc("admin_edit_botfather", obj(
+                "p_name", name.getText().toString().trim(),
+                "p_description", desc.getText().toString().trim(),
+                "p_welcome", welcome.getText().toString().trim(),
+                "p_commands", commands.getText().toString().trim(),
+                "p_photo_url", photo.getText().toString().trim(),
+                "p_verified", true, "p_official", true,
+                "p_active", active,
+                "p_maintenance", maintenance.getText().toString().trim()),
+                (rows, error) -> toast(error == null
+                        ? "تم حفظ BotFather ووصل لحظيًا ✔"
+                        : "رفض السيرفر (المالك فقط): " + error));
     }
 
     private void showLimits() {
