@@ -970,7 +970,8 @@ final class FlashExtra {
                             }
                             if (!info.commands.isEmpty()) info.flags |= 4;
                         }
-                        full.bot_info.add(info);
+                        full.bot_info = info;
+                        full.flags |= 1 << 3;
                         res.full_user = full;
                         res.users.add(FlashBridge.botUser(bot));
                         FlashBridge.ok(cb, res);

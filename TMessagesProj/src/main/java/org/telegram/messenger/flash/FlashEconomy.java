@@ -52,7 +52,7 @@ final class FlashEconomy {
                         option.stars = plan.optLong("stars_amount", 0);
                         option.currency = plan.optString("currency", "EGP");
                         option.amount = plan.optLong("amount_minor", 0);
-                        options.add(option);
+                        options.objects.add(option);
                     }
                 }
                 FlashBridge.ok(cb, options);
@@ -73,7 +73,7 @@ final class FlashEconomy {
                         option.stars = plan.optLong("stars_amount", 0);
                         option.currency = plan.optString("currency", "EGP");
                         option.amount = plan.optLong("amount_minor", 0);
-                        options.add(option);
+                        options.objects.add(option);
                     }
                 }
                 FlashBridge.ok(cb, options);
@@ -150,7 +150,7 @@ final class FlashEconomy {
                                 plan.optInt("premium_days", 30) / 30f));
                         option.currency = plan.optString("currency", "EGP");
                         option.amount = plan.optLong("amount_minor", 0);
-                        options.add(option);
+                        options.objects.add(option);
                     }
                 }
                 FlashBridge.ok(cb, options);
