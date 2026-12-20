@@ -46,7 +46,7 @@ import java.util.concurrent.Executors;
 /**
  * Flash Admin (org.flash.messenger.admin).
  * UI is built ONLY from the fork's original Telegram components:
- * LoginActivity email-stage components (RLottieImageView, OutlineTextContainerView,
+ * LoginActivity original phone-stage components (RLottieImageView, OutlineTextContainerView,
  * EditTextBoldCursor, FragmentFloatingButton + TransformableLoginButtonView),
  * ActionBar, HeaderCell / TextSettingsCell / ShadowSectionCell / TextInfoPrivacyCell,
  * BottomSheet, Theme colors and AndroidUtilities fonts. No invented layouts.
@@ -262,7 +262,7 @@ public class MainActivity extends Activity {
 
         FrameLayout imageFrame = new FrameLayout(this);
         RLottieImageView image = new RLottieImageView(this);
-        image.setAnimation(R.raw.tsv_setup_mail, 120, 120);
+        image.setAnimation(R.raw.tsv_setup_intro, 120, 120);
         image.setAutoRepeat(false);
         imageFrame.addView(image, LayoutHelper.createFrame(120, 120, Gravity.CENTER_HORIZONTAL));
         column.addView(imageFrame, LayoutHelper.createFrame(
