@@ -1,4 +1,3 @@
-{"status": 200, "sha": "6931f930a970a958537598b10f2bf0685db2eeb5", "path": "TMessagesProj/src/main/java/org/telegram/messenger/flash/FlashSupabaseClient.java"}
 package org.telegram.messenger.flash;
 
 import android.content.Context;
@@ -197,4 +196,5 @@ public final class FlashSupabaseClient {
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, callback);
     }
 }
+
 
