@@ -1,0 +1,193 @@
+package org.telegram.messenger.flash;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Minimal Supabase REST/Auth client on HttpURLConnection + org.json only,
+ * so it compiles inside the original Telegram codebase with NO new Gradle
+ * dependency. All calls are async on a small pool; callbacks run on the
+ * pool thread — post to the UI thread in the calling screen code
+ * (AndroidUtilities.runOnUIThread in the original app).
+ *
+ * Session (access/refresh token, user id) persists in SharedPreferences.
+ * RLS on the server is the security boundary; this client only carries the
+ * user's own JWT.
+ */
+public final class FlashSupabaseClient {
+    public interface Callback<T> {
+        void onSuccess(T result);
+        void onError(int httpCode, String message);
+    }
+
+    private static FlashSupabaseClient instance;
+    private final ExecutorService pool = Executors.newFixedThreadPool(4);
+    private final SharedPreferences prefs;
+    private String accessToken;
+    private String refreshToken;
+    private String userId;
+
+    private FlashSupabaseClient(Context context) {
+        prefs = context.getSharedPreferences("flash_server_session", Context.MODE_PRIVATE);
+        accessToken = prefs.getString("access_token", null);
+        refreshToken = prefs.getString("refresh_token", null);
+        userId = prefs.getString("user_id", null);
+    }
+
+    public static synchronized FlashSupabaseClient get(Context context) {
+        if (instance == null) instance = new FlashSupabaseClient(context.getApplicationContext());
+        return instance;
+    }
+
+    public boolean isLoggedIn() { return accessToken != null && userId != null; }
+    public String getUserId() { return userId; }
+    public String getAccessToken() { return accessToken; }
+
+    void saveSession(String access, String refresh, String uid) {
+        accessToken = access; refreshToken = refresh; userId = uid;
+        prefs.edit().putString("access_token", access)
+                .putString("refresh_token", refresh)
+                .putString("user_id", uid).apply();
+    }
+
+    public void clearSession() {
+        accessToken = refreshToken = userId = null;
+        prefs.edit().clear().apply();
+    }
+
+    /** Generic JSON request. path is absolute URL. body may be null. */
+    public void request(String method, String url, JSONObject body, boolean auth,
+                        Callback<JSONObject> callback) {
+        pool.execute(() -> {
+            try {
+                String text = rawRequest(method, url,
+                        body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
+                        "application/json", auth);
+                callback.onSuccess(text == null || text.isEmpty()
+                        ? new JSONObject() : new JSONObject(text));
+            } catch (HttpError e) {
+                if (e.code == 401 && auth && refreshToken != null && refreshOnce()) {
+                    request(method, url, body, auth, callback); // retry once
+                } else {
+                    callback.onError(e.code, e.getMessage());
+                }
+            } catch (Exception e) {
+                callback.onError(-1, String.valueOf(e.getMessage()));
+            }
+        });
+    }
+
+    /** Same as request() but the response is a JSON array (PostgREST lists). */
+    public void requestArray(String method, String url, JSONObject body,
+                             Callback<JSONArray> callback) {
+        pool.execute(() -> {
+            try {
+                String text = rawRequest(method, url,
+                        body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
+                        "application/json", true);
+                if (text == null || text.isEmpty()) {
+                    callback.onSuccess(new JSONArray());
+                } else {
+                    String t = text.trim();
+                    // PostgREST: table/RPC-table = array, composite RPC = object,
+                    // scalar RPC (uuid/void) = JSON string/number. Wrap non-arrays.
+                    callback.onSuccess(t.startsWith("[") ? new JSONArray(t)
+                            : new JSONArray().put(t.startsWith("{") ? new JSONObject(t) : t));
+                }
+            } catch (HttpError e) {
+                if (e.code == 401 && refreshToken != null && refreshOnce()) {
+                    requestArray(method, url, body, callback);
+                } else {
+                    callback.onError(e.code, e.getMessage());
+                }
+            } catch (Exception e) {
+                callback.onError(-1, String.valueOf(e.getMessage()));
+            }
+        });
+    }
+
+    static final class HttpError extends Exception {
+        final int code;
+        HttpError(int code, String message) { super(message); this.code = code; }
+    }
+
+    /** Blocking raw request; call only off the UI thread. Returns body text. */
+    String rawRequest(String method, String url, byte[] body, String contentType,
+                      boolean auth) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(30000);
+        conn.setRequestProperty("apikey", FlashServerConfig.SUPABASE_PUBLISHABLE_KEY);
+        conn.setRequestProperty("Authorization", "Bearer "
+                + (auth && accessToken != null ? accessToken
+                   : FlashServerConfig.SUPABASE_PUBLISHABLE_KEY));
+        if (body != null) {
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", contentType);
+            conn.setRequestProperty("Prefer", "return=representation");
+            try (OutputStream out = conn.getOutputStream()) { out.write(body); }
+        }
+        int code = conn.getResponseCode();
+        InputStream in = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
+        StringBuilder sb = new StringBuilder();
+        if (in != null) {
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+            }
+        }
+        if (code < 200 || code >= 300) throw new HttpError(code, sb.toString());
+        return sb.toString();
+    }
+
+    private synchronized boolean refreshOnce() {
+        try {
+            JSONObject body = new JSONObject().put("refresh_token", refreshToken);
+            String text = rawRequest("POST",
+                    FlashServerConfig.AUTH_URL + "/token?grant_type=refresh_token",
+                    body.toString().getBytes(StandardCharsets.UTF_8),
+                    "application/json", false);
+            JSONObject json = new JSONObject(text);
+            saveSession(json.getString("access_token"), json.getString("refresh_token"),
+                    json.getJSONObject("user").getString("id"));
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** PostgREST table query helper: GET /rest/v1/<table>?<query> */
+    public void select(String table, String query, Callback<JSONArray> callback) {
+        requestArray("GET", FlashServerConfig.REST_URL + "/" + table + "?" + query, null, callback);
+    }
+
+    /** PostgREST insert; returns inserted rows. */
+    public void insert(String table, JSONObject row, Callback<JSONArray> callback) {
+        requestArray("POST", FlashServerConfig.REST_URL + "/" + table, row, callback);
+    }
+
+    /** PostgREST update; returns updated rows. */
+    public void update(String table, String query, JSONObject row, Callback<JSONArray> callback) {
+        requestArray("PATCH", FlashServerConfig.REST_URL + "/" + table + "?" + query, row, callback);
+    }
+
+    /** PostgREST RPC: POST /rest/v1/rpc/<fn> */
+    public void rpc(String fn, JSONObject args, Callback<JSONArray> callback) {
+        requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, callback);
+    }
+}

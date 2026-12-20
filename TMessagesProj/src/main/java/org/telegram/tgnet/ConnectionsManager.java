@@ -37,6 +37,7 @@ import org.telegram.messenger.FeedReports;
 import org.telegram.messenger.FileLoadOperation;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.flash.FlashBridge;
 import org.telegram.messenger.FileUploadOperation;
 import org.telegram.messenger.KeepAliveJob;
 import org.telegram.messenger.LocaleController;
@@ -421,6 +422,20 @@ public class ConnectionsManager extends BaseController {
     }
 
     private void sendRequestInternal(TLObject object, RequestDelegate onComplete, RequestDelegateTimestamp onCompleteTimestamp, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken) {
+        // Flash Team own server: original screens' TL requests are answered
+        // from our Supabase server (FlashBridge) or fail closed. MTProto to
+        // Telegram datacenters is never used (native DC list is empty).
+        if (FlashBridge.handle(object, (response, error) -> {
+            if (onComplete != null) {
+                onComplete.run(response, error);
+            } else if (onCompleteTimestamp != null) {
+                onCompleteTimestamp.run(response, error, (int) (System.currentTimeMillis() / 1000));
+            } else if (response instanceof TLRPC.Updates) {
+                AccountInstance.getInstance(currentAccount).getMessagesController().processUpdates((TLRPC.Updates) response, false);
+            }
+        })) {
+            return;
+        }
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("send request " + object + " with token = " + requestToken);
         }
@@ -1600,3 +1615,4 @@ public class ConnectionsManager extends BaseController {
 
 
 }
+
