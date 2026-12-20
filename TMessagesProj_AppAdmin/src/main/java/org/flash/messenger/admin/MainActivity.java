@@ -2617,10 +2617,11 @@ public class MainActivity extends Activity {
                                 .put("provider", "groq")
                                 .put("model", "whisper-large-v3-turbo")
                                 .put("enabled", w == 0);
+                        JSONObject p = new JSONObject().put("transcribe", t);
                         confirmConfig("التفريغ الصوتي",
                                 w == 0 ? "تفعيل Groq Whisper" : "إيقاف التفريغ",
                                 () -> rpcDone("admin_set_ai_config",
-                                        obj("p", new JSONObject().put("transcribe", t))));
+                                        obj("p", p)));
                     } catch (Exception e) { toast("راجع القيم"); }
                 }));
         row("مزود الترجمة وتفعيلها", null, true, v -> sheet("الترجمة",
@@ -2631,10 +2632,11 @@ public class MainActivity extends Activity {
                         JSONObject t = new JSONObject()
                                 .put("provider", providers[w])
                                 .put("enabled", w != 3);
+                        JSONObject p = new JSONObject().put("translate", t);
                         confirmConfig("الترجمة",
                                 providers[w] + (w != 3 ? " — مفعّلة" : " — متوقفة"),
                                 () -> rpcDone("admin_set_ai_config",
-                                        obj("p", new JSONObject().put("translate", t))));
+                                        obj("p", p)));
                     } catch (Exception e) { toast("راجع القيم"); }
                 }));
         EditTextBoldCursor freeSeconds = field("ثواني تفريغ يوميًا (عادي)", false);
