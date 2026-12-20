@@ -25,39 +25,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        run: |
+          ALL='[{"variant":"debug","task":":TMessagesProj_App:assembleAfatDebug","apk_glob":"TMessagesProj_App/build/outputs/apk/**/*.apk"},{"variant":"beta-ha-public","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_public","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk"},{"variant":"beta-ha-private","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_private","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk"},{"variant":"beta-ha-hardcore","task":":TMessagesProj_AppHockeyApp:assembleAfatHA_hardcore","apk_glob":"TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk"},{"variant":"standalone","task":":TMessagesProj_AppStandalone:assembleAfatStandalone","apk_glob":"TMessagesProj_AppStandalone/build/outputs/apk/**/*.apk"},{"variant":"release","task":":TMessagesProj_App:assembleAfatRelease","apk_glob":"TMessagesProj_App/build/outputs/apk/**/*.apk"},{"variant":"huawei-release","task":":TMessagesProj_AppHuawei:assembleAfatRelease","apk_glob":"TMessagesProj_AppHuawei/build/outputs/apk/**/*.apk"}]'
+          case "${{ inputs.variants }}" in
+            all) M="$ALL" ;;
+            beta) M=$(echo "$ALL" | jq -c '[.[] | select(.variant | startswith("beta"))]') ;;
+            *) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "release")]') ;;
+          esac
+          echo "matrix={\"include\":$M}" >> "$GITHUB_OUTPUT"
   build:
     name: ${{ matrix.variant }}
-    if: >-
-      inputs.variants == 'all' ||
-      ((inputs.variants == 'release' || inputs.variants == '') && matrix.variant == 'release') ||
-      (inputs.variants == 'beta' && startsWith(matrix.variant, 'beta'))
+    needs: setup
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - variant: debug
-            task: ':TMessagesProj_App:assembleAfatDebug'
-            apk_glob: 'TMessagesProj_App/build/outputs/apk/**/*.apk'
-          - variant: beta-ha-public
-            task: ':TMessagesProj_AppHockeyApp:assembleAfatHA_public'
-            apk_glob: 'TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk'
-          - variant: beta-ha-private
-            task: ':TMessagesProj_AppHockeyApp:assembleAfatHA_private'
-            apk_glob: 'TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk'
-          - variant: beta-ha-hardcore
-            task: ':TMessagesProj_AppHockeyApp:assembleAfatHA_hardcore'
-            apk_glob: 'TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk'
-          - variant: standalone
-            task: ':TMessagesProj_AppStandalone:assembleAfatStandalone'
-            apk_glob: 'TMessagesProj_AppStandalone/build/outputs/apk/**/*.apk'
-          - variant: release
-            task: ':TMessagesProj_App:assembleAfatRelease'
-            apk_glob: 'TMessagesProj_App/build/outputs/apk/**/*.apk'
-          - variant: huawei-release
-            task: ':TMessagesProj_AppHuawei:assembleAfatRelease'
-            apk_glob: 'TMessagesProj_AppHuawei/build/outputs/apk/**/*.apk'
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     steps:
       - name: Free disk space
         run: |
