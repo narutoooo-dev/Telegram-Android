@@ -392,6 +392,7 @@ public class MainActivity extends Activity {
                 row("اليوزرات المميزة", null, true, v -> showUsernames());
                 row("إعلان رسمي", null, true, v -> showAnnounce());
                 row("مفاتيح الميزات والتوزيع", null, true, v -> showFlags());
+                row("حدود التطبيق (عادي / بريميوم)", null, true, v -> showLimits());
                 row("سجل التدقيق", null, false, v -> showAudit());
                 shadow();
                 TextSettingsCell logout = row("تسجيل الخروج", null, false, v -> {
@@ -676,6 +677,41 @@ public class MainActivity extends Activity {
                     "p_rollout", Integer.parseInt(rollout.getText().toString().trim()),
                     "p_audience", "all"));
         } catch (Exception e) { toast("راجع النسبة"); }
+    }
+
+    private void showLimits() {
+        listScreen("حدود التطبيق", "app_limits", "select=*&order=key",
+                l -> l.optString("key") + "  |  "
+                        + (l.isNull("free_value") ? "∞" : l.optLong("free_value"))
+                        + " / "
+                        + (l.isNull("premium_value") ? "∞" : l.optLong("premium_value")),
+                this::editLimit);
+    }
+
+    private void editLimit(JSONObject l) {
+        screen(l.optString("key"), true);
+        info("القيم الأصلية لتيليجرام. التعديل للمالك فقط، ويصل للتطبيقات لحظيًا عبر Realtime ويُسجَّل في سجل التدقيق. اترك القيمة فارغة لغير محدود.");
+        EditTextBoldCursor free = field("العادي", false);
+        free.setInputType(InputType.TYPE_CLASS_NUMBER);
+        if (!l.isNull("free_value")) free.setText(String.valueOf(l.optLong("free_value")));
+        EditTextBoldCursor premium = field("بريميوم", false);
+        premium.setInputType(InputType.TYPE_CLASS_NUMBER);
+        if (!l.isNull("premium_value")) premium.setText(String.valueOf(l.optLong("premium_value")));
+        row("حفظ الحد", null, false, v -> {
+            try {
+                JSONObject args = obj("p_key", l.optString("key"));
+                String f = free.getText().toString().trim();
+                String pr = premium.getText().toString().trim();
+                args.put("p_free", f.isEmpty() ? JSONObject.NULL : Long.parseLong(f));
+                args.put("p_premium", pr.isEmpty() ? JSONObject.NULL : Long.parseLong(pr));
+                rpc("admin_set_limit", args, (rows, error) -> runOnUiThread(() -> {
+                    toast(error == null ? "تم حفظ الحد ووصل لحظيًا ✔"
+                            : "رفض السيرفر (المالك فقط): " + error);
+                    if (error == null) showLimits();
+                }));
+            } catch (Exception e) { toast("راجع الأرقام"); }
+        });
+        shadow();
     }
 
     private void showAudit() {
