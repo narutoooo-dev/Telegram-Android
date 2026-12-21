@@ -77,6 +77,44 @@ public final class FlashBridge {
     private static boolean viewerIsOwner = false;
     private static String viewerRoleUid = null;
     static JSONObject selfProfile;
+    // Freeze ban (v46): own freeze status from my_freeze_status(),
+    // rendered ONLY through the original restriction surface
+    // (TL_user.restricted + restriction_reason) on the self user.
+    // No new screen/design; server triggers are the enforcement.
+    static volatile JSONObject selfFreeze;
+    private static volatile long lastFreezeLoadAt;
+
+    static void loadMyFreeze() {
+        long now = System.currentTimeMillis();
+        if (now - lastFreezeLoadAt < 30000) return;
+        lastFreezeLoadAt = now;
+        try {
+            client().rpc("my_freeze_status", new JSONObject(),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            selfFreeze = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                        }
+                        @Override public void onError(int code, String msg) {
+                            // Background status load: never banner.
+                            lastFreezeLoadAt = 0;
+                        }
+                    });
+        } catch (Exception ignored) { lastFreezeLoadAt = 0; }
+    }
+
+    /** Map server freeze codes to original TL errors the existing
+     *  screens already render (USER_RESTRICTED restriction dialog,
+     *  CHAT_WRITE_FORBIDDEN write banner). Background callers keep
+     *  using errSilent; this is for user-initiated actions only. */
+    static String freezeErrorText(String msg, String fallback) {
+        String m = msg == null ? "" : msg;
+        if (m.contains("account_frozen")) return "USER_RESTRICTED";
+        if (m.contains("chat_frozen")) return "CHAT_WRITE_FORBIDDEN";
+        if (m.contains("bot_frozen")) return "USER_BOT";
+        if (m.contains("economy_frozen")) return "USER_RESTRICTED";
+        return fallback;
+    }
 
     // BotFather pencil root cause: the original profile screen shows the
     // edit pencil for a bot only when user.bot && user.bot_can_edit
@@ -112,6 +150,7 @@ public final class FlashBridge {
         viewerIsOwner = "owner".equals(profile.optString("role"));
         viewerRoleUid = me;
         idMap().edit().putBoolean("role_owner_" + me, viewerIsOwner).apply();
+        loadMyFreeze();
     }
 
     /** Load the signed-in profile once if role is still unknown. */
@@ -1282,6 +1321,7 @@ public final class FlashBridge {
             long now = System.currentTimeMillis();
             if (now - lastStartupSyncAt < 60_000) return;
             lastStartupSyncAt = now;
+            applyLinkPrefix();
             FlashConnection.refresh();
             client().ensureFreshSession();
             try { startRealtime(); } catch (Throwable e) {
@@ -1436,8 +1476,28 @@ public final class FlashBridge {
                 TLRPC.TL_messages_sendReaction req =
                         (TLRPC.TL_messages_sendReaction) object;
                 ArrayList<String> emojis = new ArrayList<>();
+                final long[] paidStars = {0};
                 if (req.reaction != null) {
                     for (TLRPC.Reaction r : req.reaction) {
+                        if (r != null && r.getClass().getSimpleName()
+                                .toLowerCase().contains("paid")) {
+                            // Paid Stars reaction entry: amount field
+                            // name varies by TL revision; read it
+                            // reflectively, charge on our server.
+                            for (String field : new String[]{
+                                    "stars_amount", "amount", "stars"}) {
+                                try {
+                                    Object value = r.getClass()
+                                            .getField(field).get(r);
+                                    if (value instanceof Number) {
+                                        paidStars[0] = ((Number) value)
+                                                .longValue();
+                                    }
+                                } catch (Exception ignored) {}
+                            }
+                            if (paidStars[0] <= 0) paidStars[0] = 1;
+                            continue;
+                        }
                         if (r instanceof TLRPC.TL_reactionEmoji) {
                             emojis.add(FlashThemes.normalizeReaction(
                                     ((TLRPC.TL_reactionEmoji) r)
@@ -1464,6 +1524,30 @@ public final class FlashBridge {
                         ArrayList<String> steps = new ArrayList<>();
                         steps.add("");
                         steps.addAll(emojis);
+                        if (paidStars[0] > 0) {
+                            try {
+                                client().rpc("flash_paid_reaction",
+                                        new JSONObject()
+                                                .put("p_chat", chatUuid)
+                                                .put("p_message", messageUuid)
+                                                .put("p_stars", paidStars[0]),
+                                        new FlashSupabaseClient
+                                                .Callback<JSONArray>() {
+                                            @Override public void onSuccess(
+                                                    JSONArray rows) {
+                                                sendReactionStep(chatUuid,
+                                                        messageUuid, steps,
+                                                        0, cb);
+                                            }
+                                            @Override public void onError(
+                                                    int code, String msg) {
+                                                err(cb, 403,
+                                                        "STARS_BALANCE_TOO_LOW");
+                                            }
+                                        });
+                                return;
+                            } catch (Exception ignored) {}
+                        }
                         sendReactionStep(chatUuid, messageUuid, steps, 0,
                                 cb);
                     }
@@ -2033,6 +2117,22 @@ public final class FlashBridge {
 
     static String profileLinkBase() { return profileLinkBase; }
 
+    static void applyLinkPrefix() {
+        // Original screens build public links from
+        // MessagesController.linkPrefix (Direct Messages link showed
+        // t.me/<username>?direct). Our domain is flash.deltadev.me;
+        // cached upstream config kept the t.me default.
+        try {
+            String base = profileLinkBase.replace("https://", "")
+                    .replace("http://", "");
+            while (base.endsWith("/")) {
+                base = base.substring(0, base.length() - 1);
+            }
+            MessagesController.getInstance(UserConfig.selectedAccount)
+                    .linkPrefix = base;
+        } catch (Exception ignored) {}
+    }
+
     private static void loadAppConfig() {
         client().select("app_config", "select=key,value",
                 new FlashSupabaseClient.Callback<JSONArray>() {
@@ -2056,6 +2156,7 @@ public final class FlashBridge {
                                 if (!value.isEmpty() && !"null".equals(value)) {
                                     profileLinkBase = value.endsWith("/")
                                             ? value : value + "/";
+                                    applyLinkPrefix();
                                 }
                             }
                         }
@@ -2261,6 +2362,33 @@ public final class FlashBridge {
             user.status = status;
         } else {
             user.status = new TLRPC.TL_userStatusOffline();
+        }
+        if (self && selfFreeze != null) {
+            JSONObject account = selfFreeze.optJSONObject("account");
+            if (account != null && account.optBoolean("active")) {
+                user.restricted = true;
+                TLRPC.RestrictionReason reason =
+                        new TLRPC.RestrictionReason();
+                reason.platform = "all";
+                reason.reason = "freeze";
+                StringBuilder text = new StringBuilder(
+                        "حسابك مجمّد مؤقتًا: يمكنك تسجيل الدخول والقراءة، "
+                        + "ولا يمكنك الإرسال أو الإنشاء أو النشر أو الشراء "
+                        + "أو التحويل حتى ينتهي التجميد.");
+                if (account.optBoolean("permanent")) {
+                    text.append(" التجميد دائم حتى يفكّه المسؤول.");
+                } else {
+                    text.append(" ينتهي في ")
+                            .append(account.optString("ends_at", ""))
+                            .append(".");
+                }
+                String why = account.optString("reason", "");
+                if (!why.isEmpty() && !"null".equals(why)) {
+                    text.append(" السبب: ").append(why);
+                }
+                reason.text = text.toString();
+                user.restriction_reason.add(reason);
+            }
         }
         applyUserFlags(user);
         return user;
@@ -2630,11 +2758,15 @@ public final class FlashBridge {
         TLRPC.Chat result;
         if ("community".equals(type)) {
             result = new TLRPC.TL_community();
-        } else if ("channel".equals(type) || "megagroup".equals(type) || "forum".equals(type)) {
+        } else if ("channel".equals(type) || "megagroup".equals(type) || "forum".equals(type)
+                || "monoforum".equals(type)) {
             TLRPC.TL_channel channel = new TLRPC.TL_channel();
-            channel.broadcast = "channel".equals(type);
-            channel.megagroup = !"channel".equals(type);
-            channel.forum = "forum".equals(type);
+            channel.broadcast = "channel".equals(type)
+                    || "monoforum".equals(type);
+            channel.megagroup = !"channel".equals(type)
+                    && !"monoforum".equals(type);
+            channel.forum = "forum".equals(type)
+                    || "monoforum".equals(type);
             result = channel;
         } else {
             result = new TLRPC.TL_chat();
@@ -2727,6 +2859,28 @@ public final class FlashBridge {
         result.has_geo = chat.optJSONObject("location") != null;
         result.signature_profiles =
                 chat.optBoolean("signature_profiles", false);
+        // Direct Messages (monoforum): original PostSuggestions /
+        // ChatEdit screens read these off the Chat object; never
+        // setting them showed Off/0 and no inbox thread.
+        result.broadcast_messages_allowed =
+                chat.optBoolean("direct_messages_enabled", false);
+        result.paid_reactions_available =
+                chat.optBoolean("paid_reactions_enabled", false);
+        String monoId = cleanText(
+                chat.optString("linked_monoforum_chat_id", null));
+        if (monoId != null) {
+            result.linked_monoforum_id = longId(monoId);
+        }
+        result.send_paid_messages_stars =
+                chat.optLong("direct_messages_stars", 0);
+        if ("monoforum".equals(type)) {
+            result.monoforum = true;
+            String parentId = cleanText(
+                    chat.optString("monoforum_parent_chat_id", null));
+            if (parentId != null) {
+                result.linked_monoforum_id = longId(parentId);
+            }
+        }
         result.autotranslation =
                 !chat.optBoolean("translations_disabled", false);
         // Tabs/sidebar are per-account (v45 chat_members); the chats
@@ -2779,6 +2933,8 @@ public final class FlashBridge {
             // it the DB round-trip dropped the community link and the
             // profile/sheet entry vanished on re-entry.
             if (result.linked_community_id != 0) result.flags2 |= 1 << 20;
+            if (result.broadcast_messages_allowed) result.flags2 |= 1 << 16;
+            if (result.send_paid_messages_stars > 0) result.flags2 |= 1 << 14;
         } else {
             if (result.admin_rights != null) result.flags |= 1 << 14;
             if (result.default_banned_rights != null) result.flags |= 1 << 18;
@@ -5215,7 +5371,8 @@ public final class FlashBridge {
                                 ok(cb, res);
                             }
                             @Override public void onError(int code, String msg) {
-                                err(cb, 403, "CHAT_WRITE_FORBIDDEN");
+                                err(cb, 403, freezeErrorText(msg,
+                                        "CHAT_WRITE_FORBIDDEN"));
                             }
                         });
             }
@@ -6477,7 +6634,8 @@ public final class FlashBridge {
                             }
                         }
                         @Override public void onError(int code, String msg) {
-                            err(cb, 403, "CHAT_CREATE_FORBIDDEN");
+                            err(cb, 403, freezeErrorText(msg,
+                                    "CHAT_CREATE_FORBIDDEN"));
                         }
                     });
         } catch (Exception e) {
@@ -6583,6 +6741,11 @@ public final class FlashBridge {
      *  reactions are stored "custom:<document_id>" and were read back
      *  as a literal emoticon, so they rendered blank in bubbles. */
     static TLRPC.Reaction reactionFromStored(String stored) {
+        if ("paid".equals(stored)) {
+            TLRPC.TL_reactionEmoji star = new TLRPC.TL_reactionEmoji();
+            star.emoticon = "⭐";
+            return star;
+        }
         if (stored != null && stored.startsWith("custom:")) {
             try {
                 TLRPC.TL_reactionCustomEmoji custom =
@@ -6649,7 +6812,8 @@ public final class FlashBridge {
     static void loadReactions(String chatUuid, String messageUuid,
                                       ReactionsCallback callback) {
         client().select("message_reactions",
-                "message_id=eq." + messageUuid + "&select=emoji,user_id",
+                "message_id=eq." + messageUuid
+                        + "&select=emoji,user_id,stars_amount",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         TLRPC.TL_messageReactions res = new TLRPC.TL_messageReactions();
@@ -6670,7 +6834,10 @@ public final class FlashBridge {
                                 byEmoji.put(emoji, count);
                                 res.results.add(count);
                             }
-                            count.count++;
+                            count.count += "paid".equals(emoji)
+                                    ? (int) Math.max(1,
+                                            row.optLong("stars_amount", 1))
+                                    : 1;
                             if (me != null && me.equals(row.optString("user_id"))) {
                                 count.chosen = true;
                             }
@@ -6720,7 +6887,8 @@ public final class FlashBridge {
                                         TLRPC.messages_Messages res,
                                         Runnable done) {
         client().select("message_reactions",
-                "chat_id=eq." + chatUuid + "&select=message_id,emoji,user_id",
+                "chat_id=eq." + chatUuid
+                        + "&select=message_id,emoji,user_id,stars_amount",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         Map<Integer, TLRPC.TL_messageReactions> byMessage =
@@ -6754,7 +6922,10 @@ public final class FlashBridge {
                                 if (found.reaction == null) continue;
                                 reactions.results.add(found);
                             }
-                            found.count++;
+                            found.count += "paid".equals(emoji)
+                                    ? (int) Math.max(1,
+                                            row.optLong("stars_amount", 1))
+                                    : 1;
                             if (me != null && me.equals(row.optString("user_id"))) {
                                 found.chosen = true;
                                 found.flags |= 1; // chosen_order present
@@ -8102,7 +8273,13 @@ public final class FlashBridge {
                             // network/server failures must not read as
                             // "you cannot write here".
                             String m = msg == null ? "" : msg;
-                            if (m.contains("not a member")
+                            if (m.contains("account_frozen")
+                                    || m.contains("chat_frozen")
+                                    || m.contains("bot_frozen")
+                                    || m.contains("economy_frozen")) {
+                                err(cb, 403, freezeErrorText(m,
+                                        "CHAT_WRITE_FORBIDDEN"));
+                            } else if (m.contains("not a member")
                                     || m.contains("only channel admins")
                                     || m.contains("banned")) {
                                 err(cb, 403, "CHAT_WRITE_FORBIDDEN");
@@ -9337,6 +9514,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

@@ -5,6 +5,8 @@ import org.json.JSONObject;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_stars;
+import org.telegram.tgnet.tl.TL_stats;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -424,13 +426,19 @@ final class FlashChats {
                                         && ((TLRPC.TL_chatReactionsAll)
                                                 req.available_reactions).allow_custom);
                     }
+                    int limit = (req.flags & 1) != 0
+                            ? Math.max(1, Math.min(11,
+                                    req.reactions_limit)) : 0;
+                    avail.put("paid", req.paid_enabled);
+                    if (limit > 0) avail.put("limit", limit);
                     JSONObject patch = new JSONObject()
                             .put("available_reactions", avail)
                             .put("reactions_enabled",
-                                    !"none".equals(avail.optString("mode")))
+                                    !"none".equals(avail.optString("mode"))
+                                            || req.paid_enabled)
                             .put("paid_reactions_enabled", req.paid_enabled);
-                    if ((req.flags & 1) != 0) {
-                        patch.put("reactions_limit", req.reactions_limit);
+                    if (limit > 0) {
+                        patch.put("reactions_limit", limit);
                     }
                     editChat(chatId, patch, cb, false);
                 } catch (Exception e) { FlashBridge.err(cb, 500, "FLASH_ERROR"); }
@@ -949,6 +957,35 @@ final class FlashChats {
             importContacts(req.contacts, cb);
             return true;
         }
+        if (request instanceof TL_stars.updatePaidMessagesPrice) {
+            // Channel Direct Messages save (PostSuggestionsEditActivity).
+            // Was unhandled -> FLASH_UNSUPPORTED -> generic
+            // "An error occurred." banner over a correct-looking screen,
+            // and nothing persisted.
+            TL_stars.updatePaidMessagesPrice req =
+                    (TL_stars.updatePaidMessagesPrice) request;
+            setDirectMessages(channelId(req.channel),
+                    req.suggestions_allowed,
+                    req.send_paid_messages_stars, cb);
+            return true;
+        }
+        if (request instanceof TL_stats.TL_getBroadcastStats
+                || request instanceof TL_stats.TL_getMegagroupStats) {
+            boolean broadcast = request
+                    instanceof TL_stats.TL_getBroadcastStats;
+            TLRPC.InputChannel channel = broadcast
+                    ? ((TL_stats.TL_getBroadcastStats) request).channel
+                    : ((TL_stats.TL_getMegagroupStats) request).channel;
+            chatStats(channelId(channel), broadcast, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_channels_getChannelRecommendations) {
+            TLRPC.TL_channels_getChannelRecommendations req =
+                    (TLRPC.TL_channels_getChannelRecommendations) request;
+            channelRecommendations(req.channel == null ? null
+                    : channelId(req.channel), cb);
+            return true;
+        }
         if (request instanceof TLRPC.TL_messages_getAvailableReactions) {
             availableReactions(cb);
             return true;
@@ -1110,28 +1147,42 @@ final class FlashChats {
         }
         if (request instanceof TLRPC.TL_messages_getEmojiKeywords
                 || request instanceof TLRPC.TL_messages_getEmojiKeywordsDifference) {
-            TLRPC.TL_emojiKeywordsDifference res =
-                    new TLRPC.TL_emojiKeywordsDifference();
-            res.lang_code = "";
-            res.from_version = 0;
-            res.version = 0;
-            FlashBridge.ok(cb, res);
+            // Empty keywords (lang_code="") made emoji search blank
+            // everywhere and poisoned the keyword cache version.
+            String lang = request
+                    instanceof TLRPC.TL_messages_getEmojiKeywords
+                    ? ((TLRPC.TL_messages_getEmojiKeywords) request).lang_code
+                    : ((TLRPC.TL_messages_getEmojiKeywordsDifference)
+                            request).lang_code;
+            FlashBridge.ok(cb, emojiKeywords(lang));
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getEmojiGroups
                 || request instanceof TLRPC.TL_messages_getEmojiStatusGroups
                 || request instanceof TLRPC.TL_messages_getEmojiProfilePhotoGroups) {
+            // Categories are local (EmojiData.dataColored) in this
+            // client; answer a stable non-empty hash so the picker
+            // does not treat groups as permanently loading/empty.
             TLRPC.TL_messages_emojiGroups res = new TLRPC.TL_messages_emojiGroups();
-            res.hash = 1;
+            res.hash = 47;
             FlashBridge.ok(cb, res);
             return true;
         }
         if (request instanceof org.telegram.tgnet.tl.TL_account.getDefaultEmojiStatuses
                 || request instanceof org.telegram.tgnet.tl.TL_account.getDefaultProfilePhotoEmojis
                 || request instanceof org.telegram.tgnet.tl.TL_account.getDefaultGroupPhotoEmojis) {
+            // Standard set as default statuses/profile/group emoji:
+            // empty list left those original pickers with only Flash
+            // custom packs (or blank).
             org.telegram.tgnet.tl.TL_account.TL_emojiStatuses statuses =
                     new org.telegram.tgnet.tl.TL_account.TL_emojiStatuses();
-            statuses.hash = 1;
+            statuses.hash = 47;
+            String[] standard = standardReactions();
+            for (int i = 0; i < standard.length; i++) {
+                TLRPC.TL_emojiStatus status = new TLRPC.TL_emojiStatus();
+                status.document_id = 0x464C0000L + i + 1;
+                statuses.statuses.add(status);
+            }
             FlashBridge.ok(cb, statuses);
             return true;
         }
@@ -1684,14 +1735,20 @@ final class FlashChats {
                                                 boolean channel) {
         String mode = "all";
         JSONArray reactions = null;
-        int limit = 0;
-        boolean paid = false;
+        // ROOT CAUSE (blank/wrong Reactions screen): limit + paid live
+        // in chats.reactions_limit / paid_reactions_enabled columns
+        // (what setChatAvailableReactions writes), but this read them
+        // from available_reactions json keys "limit"/"paid" that no
+        // writer ever set, so every reopen reset slider to default
+        // and paid toggle to off.
+        int limit = chat.optInt("reactions_limit", 0);
+        boolean paid = chat.optBoolean("paid_reactions_enabled", false);
         JSONObject stored = chat.optJSONObject("available_reactions");
         if (stored != null) {
             mode = stored.optString("mode", "all");
             reactions = stored.optJSONArray("reactions");
-            limit = stored.optInt("limit", 0);
-            paid = stored.optBoolean("paid", false);
+            if (limit == 0) limit = stored.optInt("limit", 0);
+            if (!paid) paid = stored.optBoolean("paid", false);
         } else if (chat.has("reactions_enabled")
                 && !chat.optBoolean("reactions_enabled", true)) {
             mode = "none";
@@ -1725,8 +1782,14 @@ final class FlashChats {
         } else {
             full.available_reactions = new TLRPC.TL_chatReactionsAll();
             ((TLRPC.TL_chatReactionsAll) full.available_reactions)
-                    .allow_custom = true;
+                    .allow_custom = stored == null
+                            || stored.optBoolean("allow_custom", true);
         }
+        // Paid reactions row in the original channel screen is gated
+        // on paid_media_allowed; never setting it hid Enable Paid
+        // Reactions entirely (reference shows it). Our server charges
+        // Stars for paid reactions (v47), so channels allow it.
+        full.paid_media_allowed = channel;
         if (channel) {
             full.flags |= 1 << 30; // available_reactions
             if (limit > 0) {
@@ -5625,10 +5688,311 @@ final class FlashChats {
 
     // ---------- stickers / emoji ----------
 
+    static String[] standardReactions() {
+        return new String[]{"❤", "👍", "👎", "🔥", "🥰", "👏", "😁", "🤔", "🤯",
+                "😱", "🤬", "😢", "🎉", "🤩", "🤮", "💩", "🙏", "👌", "🕊", "🤡",
+                "🥱", "🥴", "😍", "🐳", "❤‍🔥", "🌚", "🌭", "💯", "🤣", "⚡",
+                "🍌", "🏆", "💔", "🤨", "😐", "🍓", "🍾", "💋", "🖕", "😈",
+                "😴", "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈", "😇", "😨",
+                "🤝", "✍", "🤗", "🫡", "🎅", "🎄", "☃", "💅", "🤪", "🗿",
+                "🆒", "💘", "🙉", "🦄", "😘", "💊", "🙊", "😎", "👾", "🤷‍♂",
+                "🤷", "🤷‍♀", "😡"};
+    }
+
+    private static TLRPC.TL_emojiKeywordsDifference emojiKeywords(
+            String lang) {
+        TLRPC.TL_emojiKeywordsDifference res =
+                new TLRPC.TL_emojiKeywordsDifference();
+        res.lang_code = lang == null || lang.isEmpty() ? "en" : lang;
+        res.from_version = 0;
+        res.version = 47;
+        String[][] pairs = {
+            {"heart love", "❤"}, {"like thumbs up", "👍"},
+            {"dislike thumbs down", "👎"}, {"fire hot", "🔥"},
+            {"love smile", "🥰"}, {"clap applause", "👏"},
+            {"smile grin", "😁"}, {"think hmm", "🤔"},
+            {"mind blown wow", "🤯"}, {"scream scared", "😱"},
+            {"angry swear", "🤬"}, {"cry sad tear", "😢"},
+            {"party celebrate", "🎉"}, {"star eyes wow", "🤩"},
+            {"sick vomit", "🤮"}, {"poop", "💩"},
+            {"pray please thanks", "🙏"}, {"ok perfect", "👌"},
+            {"dove peace", "🕊"}, {"clown", "🤡"},
+            {"yawn tired", "🥱"}, {"woozy drunk", "🥴"},
+            {"heart eyes love", "😍"}, {"whale", "🐳"},
+            {"heart fire passion", "❤‍🔥"}, {"moon", "🌚"},
+            {"hotdog", "🌭"}, {"hundred perfect", "💯"},
+            {"laugh lol", "🤣"}, {"lightning flash", "⚡"},
+            {"banana", "🍌"}, {"trophy win", "🏆"},
+            {"broken heart", "💔"}, {"suspicious", "🤨"},
+            {"neutral", "😐"}, {"strawberry", "🍓"},
+            {"champagne party", "🍾"}, {"kiss lips", "💋"},
+            {"middle finger", "🖕"}, {"devil evil", "😈"},
+            {"sleep", "😴"}, {"cry sob", "😭"},
+            {"nerd glasses", "🤓"}, {"ghost", "👻"},
+            {"computer work", "👨‍💻"}, {"eyes look", "👀"},
+            {"pumpkin halloween", "🎃"}, {"see no evil monkey", "🙈"},
+            {"angel innocent", "😇"}, {"fear scared", "😨"},
+            {"handshake deal", "🤝"}, {"write hand", "✍"},
+            {"hug", "🤗"}, {"salute respect", "🫡"},
+            {"santa christmas", "🎅"}, {"christmas tree", "🎄"},
+            {"snowman winter", "☃"}, {"nails polish", "💅"},
+            {"crazy zany", "🤪"}, {"moai stone", "🗿"},
+            {"cool", "🆒"}, {"heart arrow cupid", "💘"},
+            {"hear no evil monkey", "🙉"}, {"unicorn", "🦄"},
+            {"kiss", "😘"}, {"pill medicine", "💊"},
+            {"speak no evil monkey", "🙊"}, {"cool sunglasses", "😎"},
+            {"alien monster game", "👾"}, {"shrug man", "🤷‍♂"},
+            {"shrug", "🤷"}, {"shrug woman", "🤷‍♀"},
+            {"angry mad", "😡"},
+            {"flag egypt", "🇪🇬"}, {"flag saudi", "🇸🇦"},
+            {"flag palestine", "🇵🇸"}, {"flag usa america", "🇺🇸"},
+            {"flag uk britain", "🇬🇧"}, {"flag france", "🇫🇷"},
+            {"flag germany", "🇩🇪"}, {"flag italy", "🇮🇹"},
+            {"flag spain", "🇪🇸"}, {"flag russia", "🇷🇺"},
+            {"flag ukraine", "🇺🇦"}, {"flag turkey", "🇹🇷"},
+            {"flag india", "🇮🇳"}, {"flag japan", "🇯🇵"},
+            {"flag china", "🇨🇳"}, {"flag korea", "🇰🇷"},
+            {"flag brazil", "🇧🇷"}, {"flag canada", "🇨🇦"},
+            {"flag australia", "🇦🇺"}, {"flag uae emirates", "🇦🇪"},
+            {"flag kuwait", "🇰🇼"}, {"flag qatar", "🇶🇦"},
+            {"flag morocco", "🇲🇦"}, {"flag algeria", "🇩🇿"},
+            {"flag tunisia", "🇹🇳"}, {"flag iraq", "🇮🇶"},
+            {"flag syria", "🇸🇾"}, {"flag lebanon", "🇱🇧"},
+            {"flag jordan", "🇯🇴"}, {"flag yemen", "🇾🇪"},
+            {"flag sudan", "🇸🇩"}, {"flag libya", "🇱🇾"},
+        };
+        for (String[] pair : pairs) {
+            for (String word : pair[0].split(" ")) {
+                TLRPC.TL_emojiKeyword keyword =
+                        new TLRPC.TL_emojiKeyword();
+                keyword.keyword = word;
+                keyword.emoticons.add(pair[1]);
+                res.keywords.add(keyword);
+            }
+        }
+        return res;
+    }
+
+    private static void setDirectMessages(String chatId, boolean enabled,
+                                          long stars,
+                                          RequestDelegate cb) {
+        if (chatId == null) {
+            FlashBridge.err(cb, 400, "CHAT_ID_INVALID");
+            return;
+        }
+        try {
+            FlashBridge.client().rpc("flash_set_direct_messages",
+                    new JSONObject().put("p_chat", chatId)
+                            .put("p_enabled", enabled)
+                            .put("p_stars", enabled ? stars : 0),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject row = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            JSONObject result = row == null ? null
+                                    : row.optJSONObject(
+                                            "flash_set_direct_messages");
+                            if (result == null && row != null
+                                    && row.has("channel")) {
+                                result = row;
+                            }
+                            TLRPC.TL_updates res = new TLRPC.TL_updates();
+                            if (result != null) {
+                                JSONObject channel = result
+                                        .optJSONObject("channel");
+                                JSONObject mono = result
+                                        .optJSONObject("monoforum");
+                                if (channel != null) {
+                                    res.chats.add(FlashBridge
+                                            .toChat(channel, 0));
+                                }
+                                if (mono != null) {
+                                    res.chats.add(FlashBridge
+                                            .toChat(mono, 0));
+                                }
+                            }
+                            FlashBridge.ok(cb, res);
+                            FlashBridge.loadDialogs(null);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            settingsError(cb, code, msg);
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static TL_stats.TL_statsAbsValueAndPrev absValue(double v) {
+        TL_stats.TL_statsAbsValueAndPrev value =
+                new TL_stats.TL_statsAbsValueAndPrev();
+        value.current = v;
+        value.previous = v;
+        return value;
+    }
+
+    private static TL_stats.StatsGraph emptyGraph() {
+        TL_stats.TL_statsGraph graph = new TL_stats.TL_statsGraph();
+        graph.json = new TLRPC.TL_dataJSON();
+        graph.json.data = "{\"columns\":[[\"x\"]],\"types\":{\"x\":\"x\"},"
+                + "\"names\":{},\"colors\":{}}";
+        return graph;
+    }
+
+    private static void chatStats(String chatId, boolean broadcast,
+                                  RequestDelegate cb) {
+        if (chatId == null) {
+            FlashBridge.err(cb, 400, "CHAT_ID_INVALID");
+            return;
+        }
+        FlashBridge.client().select("chat_members",
+                "chat_id=eq." + chatId + "&select=user_id,is_muted",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray members) {
+                        FlashBridge.client().select("messages",
+                                "chat_id=eq." + chatId
+                                        + "&select=id,views_count,"
+                                        + "forwards_count,sender_id"
+                                        + "&order=created_at.desc&limit=50",
+                                new FlashSupabaseClient.Callback<JSONArray>() {
+                                    @Override public void onSuccess(
+                                            JSONArray messages) {
+                                        buildStats(chatId, broadcast,
+                                                members, messages, cb);
+                                    }
+                                    @Override public void onError(
+                                            int c, String m) {
+                                        buildStats(chatId, broadcast,
+                                                members, new JSONArray(),
+                                                cb);
+                                    }
+                                });
+                    }
+                    @Override public void onError(int c, String m) {
+                        FlashBridge.errSilent(cb, "FLASH_ERROR");
+                    }
+                });
+    }
+
+    private static void buildStats(String chatId, boolean broadcast,
+                                   JSONArray members, JSONArray messages,
+                                   RequestDelegate cb) {
+        int now = (int) (System.currentTimeMillis() / 1000);
+        TL_stats.TL_statsDateRangeDays period =
+                new TL_stats.TL_statsDateRangeDays();
+        period.min_date = now - 7 * 86400;
+        period.max_date = now;
+        long views = 0, forwards = 0;
+        HashSet<String> posters = new HashSet<>();
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject msg = messages.optJSONObject(i);
+            if (msg == null) continue;
+            views += msg.optLong("views_count", 0);
+            forwards += msg.optLong("forwards_count", 0);
+            String sender = msg.optString("sender_id", "");
+            if (!sender.isEmpty()) posters.add(sender);
+        }
+        int posts = Math.max(1, messages.length());
+        if (broadcast) {
+            TL_stats.TL_broadcastStats stats =
+                    new TL_stats.TL_broadcastStats();
+            stats.period = period;
+            stats.followers = absValue(members.length());
+            stats.views_per_post = absValue((double) views / posts);
+            stats.shares_per_post = absValue((double) forwards / posts);
+            stats.reactions_per_post = absValue(0);
+            stats.views_per_story = absValue(0);
+            stats.shares_per_story = absValue(0);
+            stats.reactions_per_story = absValue(0);
+            TL_stats.TL_statsPercentValue notifications =
+                    new TL_stats.TL_statsPercentValue();
+            int muted = 0;
+            for (int i = 0; i < members.length(); i++) {
+                JSONObject member = members.optJSONObject(i);
+                if (member != null
+                        && member.optBoolean("is_muted", false)) muted++;
+            }
+            notifications.part = members.length() - muted;
+            notifications.total = members.length();
+            stats.enabled_notifications = notifications;
+            stats.growth_graph = emptyGraph();
+            stats.followers_graph = emptyGraph();
+            stats.mute_graph = emptyGraph();
+            stats.top_hours_graph = emptyGraph();
+            stats.interactions_graph = emptyGraph();
+            stats.iv_interactions_graph = emptyGraph();
+            stats.views_by_source_graph = emptyGraph();
+            stats.new_followers_by_source_graph = emptyGraph();
+            stats.languages_graph = emptyGraph();
+            stats.reactions_by_emotion_graph = emptyGraph();
+            stats.story_interactions_graph = emptyGraph();
+            stats.story_reactions_by_emotion_graph = emptyGraph();
+            for (int i = 0; i < messages.length(); i++) {
+                JSONObject msg = messages.optJSONObject(i);
+                if (msg == null) continue;
+                TL_stats.TL_postInteractionCountersMessage counter =
+                        new TL_stats.TL_postInteractionCountersMessage();
+                counter.msg_id = FlashBridge.intId(
+                        msg.optString("id", ""));
+                counter.views = (int) msg.optLong("views_count", 0);
+                counter.forwards =
+                        (int) msg.optLong("forwards_count", 0);
+                stats.recent_posts_interactions.add(counter);
+            }
+            FlashBridge.ok(cb, stats);
+        } else {
+            TL_stats.TL_megagroupStats stats =
+                    new TL_stats.TL_megagroupStats();
+            stats.period = period;
+            stats.members = absValue(members.length());
+            stats.messages = absValue(messages.length());
+            stats.viewers = absValue(members.length());
+            stats.posters = absValue(posters.size());
+            stats.growth_graph = emptyGraph();
+            stats.members_graph = emptyGraph();
+            stats.new_members_by_source_graph = emptyGraph();
+            stats.languages_graph = emptyGraph();
+            stats.messages_graph = emptyGraph();
+            stats.actions_graph = emptyGraph();
+            stats.top_hours_graph = emptyGraph();
+            stats.weekdays_graph = emptyGraph();
+            FlashBridge.ok(cb, stats);
+        }
+    }
+
+    private static void channelRecommendations(String chatId,
+                                               RequestDelegate cb) {
+        // Similar channels: other public channels on our server.
+        FlashBridge.client().select("chats",
+                "type=eq.channel&is_public=eq.true&select=*&limit=20",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        TLRPC.TL_messages_chats res =
+                                new TLRPC.TL_messages_chats();
+                        for (int i = 0; i < rows.length(); i++) {
+                            JSONObject row = rows.optJSONObject(i);
+                            if (row == null || (chatId != null
+                                    && chatId.equals(
+                                            row.optString("id")))) {
+                                continue;
+                            }
+                            res.chats.add(FlashBridge.toChat(row, 0));
+                        }
+                        res.count = res.chats.size();
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int c, String m) {
+                        FlashBridge.ok(cb, new TLRPC.TL_messages_chats());
+                    }
+                });
+    }
+
     private static void availableReactions(RequestDelegate cb) {
         TLRPC.TL_messages_availableReactions res =
                 new TLRPC.TL_messages_availableReactions();
-        res.hash = 1;
+        // Hash bumped: caches written with id=0 icons (below) must be
+        // replaced, not kept as not-modified.
+        res.hash = 47;
         String[] emojis = {"❤", "👍", "👎", "🔥", "🥰", "👏", "😁", "🤔", "🤯",
                 "😱", "🤬", "😢", "🎉", "🤩", "🤮", "💩", "🙏", "👌", "🕊", "🤡",
                 "🥱", "🥴", "😍", "🐳", "❤‍🔥", "🌚", "🌭", "💯", "🤣", "⚡",
@@ -5637,17 +6001,27 @@ final class FlashChats {
                 "🤝", "✍", "🤗", "🫡", "🎅", "🎄", "☃", "💅", "🤪", "🗿",
                 "🆒", "💘", "🙉", "🦄", "😘", "💊", "🙊", "😎", "👾", "🤷‍♂",
                 "🤷", "🤷‍♀", "😡"};
-        for (String emoji : emojis) {
+        for (int i = 0; i < emojis.length; i++) {
+            String emoji = emojis[i];
             TLRPC.TL_availableReaction reaction = new TLRPC.TL_availableReaction();
             reaction.reaction = emoji;
             reaction.title = emoji;
-            reaction.static_icon = emptyDocument();
-            reaction.select_animation = emptyDocument();
-            reaction.appear_animation = emptyDocument();
-            reaction.activate_animation = emptyDocument();
-            reaction.effect_animation = emptyDocument();
-            reaction.around_animation = emptyDocument();
-            reaction.center_icon = emptyDocument();
+            // ROOT CAUSE: every icon was TL_documentEmpty id=0. The
+            // original edit screen keys selected reactions by
+            // activate_animation.id (ReactionsUtils.addReactionToEditText
+            // / grabReactions), so all 73 collapsed onto key 0: the
+            // available set rendered as one/blank span and saving kept
+            // a single reaction. Stable unique id per standard emoji;
+            // still TL_documentEmpty, so hasAnimation()=false and the
+            // bundled standard-emoji drawable renders (light/dark).
+            long docId = 0x464C0000L + i + 1;
+            reaction.static_icon = emptyDocument(docId);
+            reaction.select_animation = emptyDocument(docId);
+            reaction.appear_animation = emptyDocument(docId);
+            reaction.activate_animation = emptyDocument(docId);
+            reaction.effect_animation = emptyDocument(docId);
+            reaction.around_animation = emptyDocument(docId);
+            reaction.center_icon = emptyDocument(docId);
             reaction.flags |= 1 << 1; // around_animation + center_icon
             res.reactions.add(reaction);
         }
@@ -5655,20 +6029,27 @@ final class FlashChats {
     }
 
     private static TLRPC.TL_documentEmpty emptyDocument() {
+        return emptyDocument(0);
+    }
+
+    private static TLRPC.TL_documentEmpty emptyDocument(long id) {
         TLRPC.TL_documentEmpty document = new TLRPC.TL_documentEmpty();
-        document.id = 0;
+        document.id = id;
         return document;
     }
 
     private static void allStickers(boolean emojiOnly, RequestDelegate cb) {
-        String filter = "select=*" + (emojiOnly ? "&kind=eq.emoji" : "");
+        // Flash packs store kind=custom_emoji; filtering kind=emoji
+        // returned zero rows, so custom sets never joined the picker
+        // alongside the standard set.
+        String filter = "select=*" + (emojiOnly ? "&kind=in.(emoji,custom_emoji)" : "");
         FlashBridge.client().select("sticker_packs", filter,
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         if (emojiOnly) {
                             TLRPC.TL_messages_allStickers res =
                                     new TLRPC.TL_messages_allStickers();
-                            res.hash = "1";
+                            res.hash = "47";
                             for (int i = 0; i < rows.length(); i++) {
                                 JSONObject row = rows.optJSONObject(i);
                                 if (row != null) res.sets.add(toStickerSet(row));
@@ -5677,7 +6058,7 @@ final class FlashChats {
                         } else {
                             TLRPC.TL_messages_allStickers res =
                                     new TLRPC.TL_messages_allStickers();
-                            res.hash = "1";
+                            res.hash = "47";
                             for (int i = 0; i < rows.length(); i++) {
                                 JSONObject row = rows.optJSONObject(i);
                                 if (row != null) res.sets.add(toStickerSet(row));
@@ -5688,7 +6069,7 @@ final class FlashChats {
                     @Override public void onError(int code, String msg) {
                         TLRPC.TL_messages_allStickers res =
                                 new TLRPC.TL_messages_allStickers();
-                        res.hash = "1";
+                        res.hash = "47";
                         FlashBridge.ok(cb, res);
                     }
                 });
@@ -5703,7 +6084,8 @@ final class FlashChats {
         set.count = row.optInt("count", 0);
         set.hash = row.optInt("hash", 1);
         set.official = row.optBoolean("is_official", false);
-        set.emojis = "emoji".equals(row.optString("kind", ""));
+        String kind = row.optString("kind", "");
+        set.emojis = "emoji".equals(kind) || "custom_emoji".equals(kind);
         set.installed = true;
         return set;
     }
@@ -6091,4 +6473,5 @@ final class FlashChats {
     }
 
 }
+
 

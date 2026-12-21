@@ -352,6 +352,16 @@ public class MainActivity extends Activity {
             {"not authorized", "ليس لديك صلاحية تنفيذ هذا الإجراء."},
             {"owner_protected", "حساب المالك محمي ولا يمكن تنفيذ هذا الإجراء عليه."},
             {"botfather_protected", "BotFather محمي ولا يمكن إيقافه أو تعليقه من هنا."},
+            {"freeze_forbidden", "صلاحية التجميد هذه غير ممنوحة لك. يمنحها المالك من صفحة المسؤول."},
+            {"freeze_too_long", "مدة التجميد أطول من الحد الممنوح لك."},
+            {"freeze_not_found", "لا يوجد تجميد نشط على هذا الهدف."},
+            {"freeze_permanent", "هذا التجميد دائم؛ حدّد مدة متبقية أو فكّ التجميد."},
+            {"bad_freeze_scope", "نوع التجميد غير صحيح."},
+            {"freeze_permission_target_invalid", "صلاحيات التجميد تُمنح للمسؤولين المعيّنين فقط."},
+            {"account_frozen", "الحساب مجمّد حاليًا."},
+            {"chat_frozen", "هذه المحادثة مجمّدة حاليًا."},
+            {"bot_frozen", "هذا البوت مجمّد حاليًا."},
+            {"economy_frozen", "النجوم والهدايا مجمّدة حاليًا."},
             {"user_not_found", "لم يُعثر على المستخدم."},
             {"target_user_invalid", "المستخدم المستلم غير صالح أو محظور."},
             {"confirm_mismatch", "نص التأكيد غير مطابق لليوزرنيم."},
@@ -1222,6 +1232,7 @@ public class MainActivity extends Activity {
         iconRow("حالة السيرفر والإيرادات والتخزين", R.drawable.msg_recent, true, v -> showStatus());
         iconRow("أسعار البريميوم وحزم النجوم", R.drawable.msg_premium_liststar, true, v -> showPricing());
         iconRow("مزادات اليوزرات", R.drawable.msg_link, true, v -> showAuctions());
+        iconRow("التجميد (حساب / مجموعة / قناة / مجتمع / بوت / اقتصاد)", R.drawable.msg_archive, true, v -> showFreezes());
         iconRow("سجل التدقيق", R.drawable.msg_archive, false, v -> showAudit());
         shadow();
         TextSettingsCell logout = row("تسجيل الخروج", null, false, v ->
@@ -1743,6 +1754,24 @@ public class MainActivity extends Activity {
         if (!u.optBoolean("is_banned"))
             ban.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         shadow();
+        header("التجميد");
+        if ("owner".equals(u.optString("role"))) {
+            info("حساب المالك محمي: لا يمكن تجميده ولا تجميد اقتصاده.");
+        } else {
+            row("تجميد الحساب (للقراءة فقط)", null, true,
+                    v -> freezeForm("account", u.optString("id"),
+                            u.optString("display_name", "")));
+            row("حالة تجميد الحساب والعدّاد", null, true,
+                    v -> freezeStatus("account", u.optString("id"),
+                            u.optString("display_name", "")));
+            row("تجميد الاقتصاد (نجوم وهدايا وسوق)", null, true,
+                    v -> freezeForm("economy", u.optString("id"),
+                            u.optString("display_name", "")));
+            row("حالة تجميد الاقتصاد والعدّاد", null, false,
+                    v -> freezeStatus("economy", u.optString("id"),
+                            u.optString("display_name", "")));
+        }
+        shadow();
         header("الصلاحيات والتقييد");
         row("admin".equals(u.optString("role"))
                         ? "إلغاء صلاحية المسؤول" : "تعيين مسؤول (المالك فقط)", null, true,
@@ -1754,6 +1783,9 @@ public class MainActivity extends Activity {
                         () -> rpcDone("admin_set_role", obj("p_user", u.optString("id"),
                                 "p_role", "admin".equals(u.optString("role"))
                                         ? "user" : "admin"))));
+        if ("admin".equals(u.optString("role")))
+            row("صلاحيات التجميد لهذا المسؤول (المالك فقط)", null, true,
+                    v -> freezePermissionForm(u));
         row("تقييد مؤقت (منع إرسال/إنشاء)", null, true, v -> restrictUser(u));
         row("رفع التقييد", null, true, v -> confirmSummary("رفع التقييد",
                 new String[]{"المستخدم", "الإجراء"},
@@ -2265,6 +2297,15 @@ public class MainActivity extends Activity {
                         () -> flag("admin_set_chat_flag", c.optString("id"),
                                 "is_official", !c.optBoolean("is_official"))));
         shadow();
+        header("التجميد");
+        row("channel".equals(c.optString("type"))
+                        ? "تجميد القناة" : "تجميد المجموعة", null, true,
+                v -> freezeForm("chat", c.optString("id"),
+                        c.optString("title", "")));
+        row("حالة التجميد والعدّاد", null, false,
+                v -> freezeStatus("chat", c.optString("id"),
+                        c.optString("title", "")));
+        shadow();
     }
 
     // Communities moderation (v45): same original components as
@@ -2364,6 +2405,12 @@ public class MainActivity extends Activity {
                         Theme.getColor(Theme.key_text_RedRegular));
             }
         }
+        row("تجميد المجتمع", null, true,
+                v -> freezeForm("chat", c.optString("id"),
+                        c.optString("title", "")));
+        row("حالة تجميد المجتمع والعدّاد", null, true,
+                v -> freezeStatus("chat", c.optString("id"),
+                        c.optString("title", "")));
         TextSettingsCell unlink = row("فك ربط جميع المحادثات", null, true,
                 v -> confirmSummary("فك ربط جميع المحادثات",
                         new String[]{"المجتمع", "المحادثات المرتبطة"},
@@ -2470,6 +2517,12 @@ public class MainActivity extends Activity {
                 "رفع التعليق", false,
                 () -> rpcDone("admin_suspend_bot", obj("p_bot", b.optString("id"),
                         "p_hours", 0, "p_reason", JSONObject.NULL))));
+        row("تجميد البوت", null, true,
+                v -> freezeForm("bot", b.optString("id"),
+                        b.optString("display_name", "")));
+        row("حالة تجميد البوت والعدّاد", null, true,
+                v -> freezeStatus("bot", b.optString("id"),
+                        b.optString("display_name", "")));
         TextSettingsCell revoke = row("إلغاء توكن البوت فورًا", null, false,
                 v -> confirmPreview("إلغاء التوكن", botPreview(b), null,
                         "إلغاء التوكن فورًا", true,
@@ -3669,14 +3722,15 @@ public class MainActivity extends Activity {
 
     private void showAudit() {
         listScreen("سجل التدقيق", "admin_audit_log",
-                "select=id,action,target_type,target_id,created_at&order=created_at.desc&limit=50",
+                "select=id,action,target_type,target_id,details,created_at&order=created_at.desc&limit=50",
                 a -> a.optString("action") + " | " + a.optString("target_type")
                         + " | " + a.optString("created_at"),
                 a -> new AlertDialog.Builder(this)
                         .setTitle(a.optString("action"))
                         .setMessage(a.optString("target_type") + " • "
                                 + a.optString("target_id") + "\n"
-                                + a.optString("created_at"))
+                                + a.optString("created_at") + "\n"
+                                + String.valueOf(a.optJSONObject("details")))
                         .setPositiveButton("حسنًا", null).show());
     }
 
@@ -4041,6 +4095,324 @@ public class MainActivity extends Activity {
         shadow();
     }
 
+    // ---------- freeze ban (v46): Admin-only controls, original cells.
+    // Server enforces behind original main screens; no main-app screen
+    // or design is added. Distinct from ban/restrict/SCAM/FAKE/closed.
+    private String freezeScopeLabel(String scope) {
+        switch (scope == null ? "" : scope) {
+            case "account": return "تجميد الحساب";
+            case "chat": return "تجميد المجموعة/القناة/المجتمع";
+            case "bot": return "تجميد البوت";
+            case "economy": return "تجميد الاقتصاد (نجوم وهدايا وسوق)";
+            case "economy_global": return "تجميد الاقتصاد كله";
+            default: return scope;
+        }
+    }
+
+    private String freezeDurationLabel(int hours) {
+        if (hours <= 0) return "دائم";
+        if (hours < 24) return hours + " ساعة";
+        if (hours % (24 * 30) == 0) return (hours / (24 * 30)) + " شهر";
+        if (hours % (24 * 7) == 0) return (hours / (24 * 7)) + " أسبوع";
+        if (hours % 24 == 0) return (hours / 24) + " يوم";
+        return hours + " ساعة";
+    }
+
+    private String freezeCountdown(long seconds) {
+        if (seconds < 0) return "دائم";
+        long d = seconds / 86400, h = (seconds % 86400) / 3600,
+                m = (seconds % 3600) / 60, sec = seconds % 60;
+        return d + " يوم و" + h + " ساعة و" + m + " دقيقة و" + sec + " ثانية";
+    }
+
+    private void showFreezes() {
+        screen("التجميد", true);
+        header("الاقتصاد كله (المالك فقط)");
+        row("تجميد الاقتصاد كله", null, true,
+                v -> freezeForm("economy_global", null, "الاقتصاد كله"));
+        row("حالة تجميد الاقتصاد كله والعدّاد", null, false,
+                v -> freezeStatus("economy_global", null, "الاقتصاد كله"));
+        shadow();
+        header("التجميدات النشطة");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        root.addView(box, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        shadow();
+        row("سجل التدقيق (يشمل التجميد وفكّه)", null, false,
+                v -> showAudit());
+        shadow();
+        rpc("admin_list_freezes", obj("p_scope", JSONObject.NULL,
+                "p_only_active", true), (rows, error) -> ui(() -> {
+            box.removeAllViews();
+            JSONArray list = rows != null && rows.length() > 0
+                    && rows.optJSONArray(0) != null ? rows.optJSONArray(0)
+                    : rows;
+            if (list == null || list.length() == 0) {
+                TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
+                empty.setText(error != null
+                        ? "تعذّر التحميل — تأكد من تطبيق تحديث الخادم"
+                        : "لا توجد تجميدات نشطة");
+                addTo(box, empty);
+                return;
+            }
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject f = list.optJSONObject(i);
+                if (f == null) continue;
+                final JSONObject freeze = f;
+                String target = !f.isNull("target_user")
+                        ? f.optString("target_user")
+                        : !f.isNull("target_chat")
+                        ? f.optString("target_chat")
+                        : !f.isNull("target_bot")
+                        ? f.optString("target_bot") : null;
+                String label = freezeScopeLabel(f.optString("scope"))
+                        + " • " + f.optString("target_label", "")
+                        + " • " + (f.optBoolean("permanent") ? "دائم"
+                        : "متبقٍ " + freezeCountdown(
+                                f.optLong("remaining_seconds", -1)));
+                TextDetailSettingsCell cell = new TextDetailSettingsCell(this);
+                cell.setBackgroundColor(
+                        Theme.getColor(Theme.key_windowBackgroundWhite));
+                cell.setTextAndValue(label,
+                        f.optString("reason", ""), i < list.length() - 1);
+                cell.setOnClickListener(v -> freezeStatus(
+                        freeze.optString("scope"), target,
+                        freeze.optString("target_label", "")));
+                cell.setBackground(Theme.getSelectorDrawable(false));
+                addTo(box, cell);
+            }
+        }));
+    }
+
+    private void freezeForm(String scope, String targetId, String label) {
+        screen(freezeScopeLabel(scope), true);
+        header(label == null || label.isEmpty() ? freezeScopeLabel(scope)
+                : label);
+        info("التجميد منفصل عن الحظر والتقييد وSCAM/FAKE والإغلاق، "
+                + "ولا يحذف أي بيانات. فكّ التجميد أو انتهاؤه يعيد "
+                + "الحالة السابقة كما هي. لا يمكن تجميد المالك.");
+        EditTextBoldCursor reason = field("سبب التجميد", false);
+        int[] presets = {1, 24, 24 * 7, 24 * 30, 0};
+        for (int i = 0; i < presets.length; i++) {
+            final int hours = presets[i];
+            TextSettingsCell cell = row("تجميد: "
+                            + freezeDurationLabel(hours), null, true,
+                    v -> confirmFreeze(scope, targetId, label, hours,
+                            reason.getText().toString().trim()));
+            if (hours == 0)
+                cell.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
+        }
+        EditTextBoldCursor custom = field("مدة مخصصة بالساعات", false);
+        custom.setInputType(InputType.TYPE_CLASS_NUMBER);
+        row("تجميد بالمدة المخصصة", null, false, v -> {
+            try {
+                int hours = Integer.parseInt(
+                        custom.getText().toString().trim());
+                if (hours < 1) { toast("راجع المدة بالساعات"); return; }
+                confirmFreeze(scope, targetId, label, hours,
+                        reason.getText().toString().trim());
+            } catch (Exception e) { toast("راجع المدة بالساعات"); }
+        });
+        shadow();
+    }
+
+    private void confirmFreeze(String scope, String targetId, String label,
+                               int hours, String reason) {
+        confirmSummary(freezeScopeLabel(scope),
+                new String[]{"الهدف", "النوع", "المدة", "السبب"},
+                new String[]{label == null ? "" : label,
+                        freezeScopeLabel(scope),
+                        freezeDurationLabel(hours),
+                        reason.isEmpty() ? "—" : reason},
+                "تنفيذ التجميد", true,
+                () -> rpc("admin_freeze", obj("p_scope", scope,
+                        "p_target", targetId == null
+                                ? JSONObject.NULL : targetId,
+                        "p_hours", hours, "p_reason", reason),
+                        (rows, error) -> ui(() -> {
+                            if (error != null) toast(friendlyError(error));
+                            else {
+                                toast("تم التجميد على السيرفر");
+                                freezeStatus(scope, targetId, label);
+                            }
+                        })));
+    }
+
+    private int freezeGen;
+
+    private void freezeStatus(String scope, String targetId, String label) {
+        screen("حالة التجميد", true);
+        info("جارٍ التحميل…");
+        final int gen = ++freezeGen;
+        rpc("admin_freeze_status_for", obj("p_scope", scope,
+                "p_target", targetId == null ? JSONObject.NULL : targetId),
+                (rows, error) -> ui(() -> {
+                    if (gen != freezeGen) return;
+                    JSONObject f = rows != null && rows.length() > 0
+                            ? rows.optJSONObject(0) : null;
+                    screen("حالة التجميد", true);
+                    header(label == null || label.isEmpty()
+                            ? freezeScopeLabel(scope) : label);
+                    if (f == null || !f.optBoolean("active")) {
+                        info(error != null ? "تعذّر التحميل"
+                                : "لا يوجد تجميد نشط على هذا الهدف.");
+                        row(freezeScopeLabel(scope), null, false,
+                                v -> freezeForm(scope, targetId, label));
+                        shadow();
+                        return;
+                    }
+                    final String freezeId = f.optString("id");
+                    detailRow("النوع", freezeScopeLabel(scope), true, null);
+                    detailRow("السبب", f.optString("reason", "—"), true,
+                            null);
+                    detailRow("البدء", f.optString("starts_at", ""), true,
+                            null);
+                    detailRow("الانتهاء", f.optBoolean("permanent")
+                            ? "دائم" : f.optString("ends_at", ""), true,
+                            null);
+                    TextDetailSettingsCell countdown =
+                            new TextDetailSettingsCell(this);
+                    countdown.setBackgroundColor(Theme.getColor(
+                            Theme.key_windowBackgroundWhite));
+                    final long[] remaining = {f.optBoolean("permanent")
+                            ? -1 : f.optLong("remaining_seconds", -1)};
+                    countdown.setTextAndValue("المتبقي",
+                            freezeCountdown(remaining[0]), false);
+                    root.addView(countdown, LayoutHelper.createLinear(
+                            LayoutHelper.MATCH_PARENT,
+                            LayoutHelper.WRAP_CONTENT));
+                    if (remaining[0] > 0) {
+                        android.os.Handler handler =
+                                new android.os.Handler(
+                                        android.os.Looper.getMainLooper());
+                        Runnable tick = new Runnable() {
+                            @Override public void run() {
+                                if (gen != freezeGen
+                                        || countdown.getParent() == null)
+                                    return;
+                                remaining[0] = Math.max(0, remaining[0] - 1);
+                                countdown.setTextAndValue("المتبقي",
+                                        freezeCountdown(remaining[0]),
+                                        false);
+                                if (remaining[0] > 0)
+                                    handler.postDelayed(this, 1000);
+                            }
+                        };
+                        handler.postDelayed(tick, 1000);
+                    }
+                    shadow();
+                    header("التمديد والتقصير");
+                    row("تمديد يوم", null, true, v -> adjustFreeze(
+                            freezeId, scope, targetId, label, 24, null,
+                            false));
+                    row("تمديد أسبوع", null, true, v -> adjustFreeze(
+                            freezeId, scope, targetId, label, 24 * 7, null,
+                            false));
+                    row("تقصير يوم", null, true, v -> adjustFreeze(
+                            freezeId, scope, targetId, label, -24, null,
+                            false));
+                    row("تعيين المتبقي (ساعات مخصصة)", null, true,
+                            v -> customAmount("المتبقي بالساعات", hours -> {
+                                if (hours < 1) {
+                                    toast("راجع المدة بالساعات"); return;
+                                }
+                                adjustFreeze(freezeId, scope, targetId,
+                                        label, null, (int) hours, false);
+                            }));
+                    row("جعله دائمًا", null, false, v -> adjustFreeze(
+                            freezeId, scope, targetId, label, null, null,
+                            true));
+                    shadow();
+                    TextSettingsCell unfreeze = row("فكّ التجميد", null,
+                            false, v -> confirmSummary("فكّ التجميد",
+                                    new String[]{"الهدف", "النوع"},
+                                    new String[]{label == null ? "" : label,
+                                            freezeScopeLabel(scope)},
+                                    "فكّ التجميد", false,
+                                    () -> rpc("admin_unfreeze",
+                                            obj("p_freeze", freezeId,
+                                                    "p_reason",
+                                                    "admin unfreeze"),
+                                            (r2, e2) -> ui(() -> {
+                                                if (e2 != null)
+                                                    toast(friendlyError(e2));
+                                                else {
+                                                    toast("تم فكّ التجميد");
+                                                    freezeStatus(scope,
+                                                            targetId, label);
+                                                }
+                                            }))));
+                    unfreeze.setTextColor(
+                            Theme.getColor(Theme.key_text_RedRegular));
+                    shadow();
+                    row("سجل التدقيق", null, false, v -> showAudit());
+                    shadow();
+                }));
+    }
+
+    private void adjustFreeze(String freezeId, String scope, String targetId,
+                              String label, Integer deltaHours,
+                              Integer setHours, boolean permanent) {
+        confirmSummary("تعديل التجميد",
+                new String[]{"الهدف", "التعديل"},
+                new String[]{label == null ? "" : label,
+                        permanent ? "دائم"
+                                : setHours != null
+                                ? "المتبقي " + freezeDurationLabel(setHours)
+                                : (deltaHours > 0 ? "تمديد " : "تقصير ")
+                                + freezeDurationLabel(Math.abs(deltaHours))},
+                "تنفيذ", permanent,
+                () -> rpc("admin_adjust_freeze", obj("p_freeze", freezeId,
+                        "p_delta_hours", deltaHours == null
+                                ? JSONObject.NULL : deltaHours,
+                        "p_set_hours", setHours == null
+                                ? JSONObject.NULL : setHours,
+                        "p_make_permanent", permanent,
+                        "p_reason", JSONObject.NULL),
+                        (rows, error) -> ui(() -> {
+                            if (error != null) toast(friendlyError(error));
+                            else {
+                                toast("تم تعديل التجميد");
+                                freezeStatus(scope, targetId, label);
+                            }
+                        })));
+    }
+
+    private void freezePermissionForm(JSONObject u) {
+        screen("صلاحيات التجميد", true);
+        header(u.optString("display_name", ""));
+        info("المالك فقط يمنحها. بلا منح صريح: المسؤول المعيّن يجمّد "
+                + "حسابًا/مجموعة/بوتًا مؤقتًا حتى أسبوع فقط، ولا اقتصاد "
+                + "ولا دائم. المنح الصريح هنا هو الحد الدقيق.");
+        String[] labels = {
+                "حساب + مجموعة/قناة/مجتمع + بوت — حتى أسبوع",
+                "الكل عدا الاقتصاد العام — حتى شهر، بلا دائم",
+                "الكل عدا الاقتصاد العام — مع الدائم",
+                "إلغاء كل صلاحيات التجميد"};
+        for (int i = 0; i < labels.length; i++) {
+            final int w = i;
+            row(labels[i], null, i < labels.length - 1,
+                    v -> confirmSummary("صلاحيات التجميد",
+                            new String[]{"المسؤول", "الصلاحية"},
+                            new String[]{u.optString("display_name", ""),
+                                    labels[w]},
+                            "تنفيذ", w == 3,
+                            () -> rpcDone("admin_set_freeze_permission",
+                                    obj("p_user", u.optString("id"),
+                                            "p_account", w != 3,
+                                            "p_chat", w != 3,
+                                            "p_bot", w != 3,
+                                            "p_economy", w == 1 || w == 2,
+                                            "p_permanent", w == 2,
+                                            "p_max_hours", w == 0 ? 168
+                                                    : w == 1 ? 720
+                                                    : JSONObject.NULL))));
+        }
+        shadow();
+    }
+
+
     private void restrictUser(JSONObject u) {
         screen("تقييد مؤقت: " + u.optString("display_name"), true);
         addTo(root, userPreview(u));
@@ -4181,4 +4553,5 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
