@@ -168,15 +168,18 @@ $function$;
 update public.bots set
   commands = public.botfather_commands_json(),
   commands_text = public.botfather_help_text(),
-  description = 'Use /newbot to create a new bot. '
-    || 'If you''re new to the Bot API, please see the manual.',
-  about_text = 'BotFather is the one bot to rule them all. '
-    || 'Use it to create new bot accounts and manage your existing bots.',
-  welcome_message = 'I can help you create and manage Telegram bots. '
-    || 'If you''re new to the Bot API, please see the manual.',
-  is_active = true, is_verified = true, is_official = true,
+  description = coalesce(nullif(description, ''),
+    'Use /newbot to create a new bot. '
+    || 'If you''re new to the Bot API, please see the manual.'),
+  about_text = coalesce(nullif(about_text, ''),
+    'BotFather is the one bot to rule them all. '
+    || 'Use it to create new bot accounts and manage your existing bots.'),
+  welcome_message = coalesce(nullif(welcome_message, ''),
+    'I can help you create and manage Telegram bots. '
+    || 'If you''re new to the Bot API, please see the manual.'),
+  is_verified = true, is_official = true,
   updated_at = now()
- where username = 'botfather';
+ where is_system;
 
 -- Existing user bots: commands are never ephemeral unless the owner
 -- explicitly set that flag through the Bot API.
@@ -184,7 +187,7 @@ update public.bots b set commands = coalesce((
   select jsonb_agg(case when e ? 'ephemeral' then e
                         else e || '{"ephemeral":false}'::jsonb end)
     from jsonb_array_elements(b.commands) e), '[]'::jsonb)
- where b.commands <> '[]'::jsonb and b.username <> 'botfather';
+ where b.commands <> '[]'::jsonb and not coalesce(b.is_system, false);
 
 -- ---------- reply plumbing (entities + keyboards) ----------
 create or replace function public.botfather_entities(p_text text)
@@ -643,7 +646,7 @@ declare
     'newgame','mygames','listgames','editgame','deletegame',
     'newapp','myapps','listapps','editapp','deleteapp'];
 begin
-  select * into v_bf from public.bots where username = 'botfather';
+  select * into v_bf from public.bots where is_system;
   if v_bf.id is null then raise exception 'botfather_missing'; end if;
   if not exists (select 1 from public.chats c
                    join public.chat_members m on m.chat_id = c.id
@@ -662,6 +665,10 @@ begin
   perform set_config('request.jwt.claims',
     jsonb_build_object('sub', p_user, 'role', 'authenticated')::text, true);
 
+  if exists (select 1 from public.bot_blocks
+              where user_id = p_user and bot_id = v_bf.id) then
+    return jsonb_build_object('ok', true, 'blocked', true);
+  end if;
   if not v_bf.is_active then
     v_msg := public.botfather_send(p_chat, v_bf.id,
       coalesce(nullif(v_bf.maintenance_message, ''),
@@ -686,7 +693,8 @@ begin
   if left(v_first, 1) = '/' then
     v_cmd := lower(split_part(substr(v_first, 2), '@', 1));
     if position('@' in v_first) > 0
-       and lower(split_part(v_first, '@', 2)) <> 'botfather' then
+       and lower(split_part(v_first, '@', 2)) not in
+           ('botfather', lower(coalesce(v_bf.username, ''))) then
       v_cmd := '__other_bot__';
     end if;
     v_arg := trim(substr(v_text, length(v_first) + 1));
@@ -1123,6 +1131,10 @@ begin
     end if;
 
   -- ----- commands -----
+  elsif v_cmd = 'privacy' then
+    v_reply := coalesce(nullif(v_bf.privacy_text, ''),
+      'This bot only uses your account to create and manage '
+      || 'your bots. Bot tokens are stored hashed and shown once.');
   elsif v_cmd in ('start','help') then
     if v_cmd = 'start' and v_arg <> '' then
       -- Deep-link payloads: <bot>, <bot>-intro, <bot>-commands,
@@ -1247,7 +1259,7 @@ declare
   v_app public.bot_apps%rowtype;
 begin
   if v_user is null then raise exception 'auth_required'; end if;
-  select * into v_bf from public.bots where username = 'botfather';
+  select * into v_bf from public.bots where is_system;
   if not exists (select 1 from public.chats c
                    join public.chat_members m on m.chat_id = c.id
                    where c.id = p_chat and c.bot_id = v_bf.id
@@ -1416,7 +1428,7 @@ begin
   end if;
   select b.id into v_bf_id from public.bots b
     join public.chats c on c.bot_id = b.id
-   where c.id = new.chat_id and b.username = 'botfather';
+   where c.id = new.chat_id and b.is_system;
   if v_bf_id is null then return new; end if;
   begin
     perform public.botfather_handle_for(new.sender_id, new.chat_id, new.id,
@@ -1480,3 +1492,7 @@ grant execute on function public.botfather_callback(uuid, uuid, text)
   to authenticated;
 grant execute on function public.botfather_handle(uuid, text)
   to authenticated;
+
+-- Provider token hash must never reach clients either.
+revoke select (payments_token_hash), insert (payments_token_hash),
+       update (payments_token_hash) on public.bots from anon, authenticated;

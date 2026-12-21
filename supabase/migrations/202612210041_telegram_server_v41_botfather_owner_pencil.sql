@@ -377,8 +377,8 @@ end $do$;
 
 -- Token hashes must never reach clients: bots_read RLS + realtime
 -- would otherwise expose webhook_secret_hash to any signed-in user.
-revoke select, insert, update on public.bots (webhook_secret_hash)
-  from anon, authenticated;
+revoke select (webhook_secret_hash), insert (webhook_secret_hash),
+       update (webhook_secret_hash) on public.bots from anon, authenticated;
 
 -- Realtime already publishes bots; bot_blocks joins for Stop sync.
 do $do$
