@@ -43,7 +43,8 @@ public final class FlashRealtimeTransport {
             "gift_transfers", "username_auctions", "username_bids",
             "app_config", "blocks", "contacts", "pinned_messages",
             "user_settings", "feed_hidden_channels", "feed_post_reactions",
-            "stars_ledger"
+            "stars_ledger", "chat_invites", "chat_join_requests",
+            "forum_topics"
     };
 
     private static FlashRealtimeTransport instance;

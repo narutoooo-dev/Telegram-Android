@@ -68,8 +68,8 @@ final class FlashThemes {
     // Bump when a catalog changes; clients holding this hash get
     // NotModified, everyone else (incl. the broken empty caches) gets
     // the full list.
-    private static final long CHAT_THEMES_HASH = 2026122101L;
-    private static final long WALLPAPERS_HASH = 2026122102L;
+    private static final long CHAT_THEMES_HASH = 2026122103L;
+    private static final long WALLPAPERS_HASH = 2026122104L;
     private static final int PEER_COLORS_HASH = 2026122103;
     private static final int PROFILE_COLORS_HASH = 2026122104;
 
@@ -120,6 +120,10 @@ final class FlashThemes {
             String emoticon = null;
             if (req.theme instanceof TLRPC.Tl_inputChatTheme) {
                 emoticon = ((TLRPC.Tl_inputChatTheme) req.theme).emoticon;
+            } else if (req.theme
+                    instanceof TLRPC.Tl_inputChatThemeUniqueGift) {
+                emoticon = "gift:" + ((TLRPC.Tl_inputChatThemeUniqueGift)
+                        req.theme).slug;
             }
             setChatTheme(req.peer, emoticon, cb);
             return true;
@@ -338,7 +342,7 @@ final class FlashThemes {
                 color.flags |= 2;
             }
             updatePeerColor("chats", chatId, req.for_profile, color, () ->
-                    FlashBridge.ok(cb, new TLRPC.TL_updates()), cb);
+                    chatUpdates(chatId, cb), cb);
             return true;
         }
         // ---- emoji status / reply / avatar-constructor icons ----
@@ -356,7 +360,7 @@ final class FlashThemes {
             String chatId = req.channel == null ? null
                     : FlashBridge.uuidForLong(req.channel.channel_id);
             updateEmojiStatus("chats", chatId, req.emoji_status, () ->
-                    FlashBridge.ok(cb, new TLRPC.TL_updates()), cb);
+                    chatUpdates(chatId, cb), cb);
             return true;
         }
         if (request instanceof TL_account.getDefaultEmojiStatuses
@@ -655,10 +659,6 @@ final class FlashThemes {
             FlashBridge.ok(cb, new TLRPC.TL_updates());
             return true;
         }
-        if (request instanceof TLRPC.TL_channels_setEmojiStickers) {
-            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
-            return true;
-        }
         return false;
     }
 
@@ -743,10 +743,28 @@ final class FlashThemes {
         theme.emoticon = (String) row[1];
         theme.for_chat = forChat;
         theme.creator = true;
-        theme.settings.add(themeSettings(false, (Integer) row[2],
-                (int[]) row[3], (int[]) row[4], theme.id));
-        theme.settings.add(themeSettings(true, (Integer) row[5],
-                (int[]) row[6], (int[]) row[7], theme.id + 1));
+        String emoticon = (String) row[1];
+        if (forChat) {
+            // ChatTheme constructor reads settings 0=light, 1=dark.
+            theme.settings.add(themeSettings(0, (Integer) row[2],
+                    (int[]) row[3], (int[]) row[4], theme.id, emoticon));
+            theme.settings.add(themeSettings(3, (Integer) row[5],
+                    (int[]) row[6], (int[]) row[7], theme.id + 1, emoticon));
+        } else {
+            // DefaultThemesPreviewCell/MediaDataController require the
+            // original four settings in this exact order:
+            // 0 Blue(classic), 1 Day, 2 Night, 3 Dark Blue(tinted).
+            // Two settings were filtered out (items<4) leaving the
+            // Color theme tiles blank/dark placeholders.
+            theme.settings.add(themeSettings(0, (Integer) row[2],
+                    (int[]) row[3], (int[]) row[4], theme.id, emoticon));
+            theme.settings.add(themeSettings(1, (Integer) row[2],
+                    (int[]) row[3], (int[]) row[4], theme.id + 2, emoticon));
+            theme.settings.add(themeSettings(2, (Integer) row[5],
+                    (int[]) row[6], (int[]) row[7], theme.id + 3, emoticon));
+            theme.settings.add(themeSettings(3, (Integer) row[5],
+                    (int[]) row[6], (int[]) row[7], theme.id + 1, emoticon));
+        }
         theme.flags |= 1;          // creator
         if (forChat) theme.flags |= 1 << 5;
         theme.flags |= 1 << 3;     // settings
@@ -756,15 +774,32 @@ final class FlashThemes {
 
     private static TLRPC.TL_themeSettings themeSettings(boolean dark, int accent,
             int[] messageColors, int[] wallpaperColors, long wallpaperId) {
+        return themeSettings(dark ? 3 : 0, accent, messageColors,
+                wallpaperColors, wallpaperId, null);
+    }
+
+    private static TLRPC.TL_themeSettings themeSettings(int base, int accent,
+            int[] messageColors, int[] wallpaperColors, long wallpaperId,
+            String emoticon) {
+        boolean dark = base >= 2;
         TLRPC.TL_themeSettings settings = new TLRPC.TL_themeSettings();
-        settings.base_theme = dark
-                ? new TLRPC.TL_baseThemeTinted() : new TLRPC.TL_baseThemeClassic();
+        settings.base_theme = base == 1 ? new TLRPC.TL_baseThemeDay()
+                : base == 2 ? new TLRPC.TL_baseThemeNight()
+                : base == 3 ? new TLRPC.TL_baseThemeTinted()
+                : new TLRPC.TL_baseThemeClassic();
         settings.accent_color = accent;
         settings.outbox_accent_color = accent;
         settings.message_colors_animated = true;
         for (int color : messageColors) settings.message_colors.add(color);
         settings.wallpaper = gradientWallpaper(wallpaperId, null, dark,
                 wallpaperColors, 45);
+        if (emoticon != null && !emoticon.isEmpty()) {
+            settings.wallpaper.pattern = true;
+            settings.wallpaper.flags |= 1 << 3;
+            settings.wallpaper.settings.emoticon = emoticon;
+            settings.wallpaper.settings.intensity = dark ? -50 : 50;
+            settings.wallpaper.settings.flags |= (1 << 7) | (1 << 3);
+        }
         settings.flags |= 1;       // message_colors
         settings.flags |= 1 << 1;  // wallpaper
         settings.flags |= 1 << 2;  // message_colors_animated
@@ -986,6 +1021,37 @@ final class FlashThemes {
                 full.flags2 |= 1 << 7;
             }
         } catch (Exception ignored) {}
+    }
+
+
+    // Viewer's personal theme/background for a group/channel dialog.
+    // A member's choice is personal (original behaviour); an admin's
+    // shared choice lives on the chats row. Personal wins on read so
+    // reopening never clears what the user just applied.
+    static void applyStoredPersonalTheme(TLRPC.ChatFull full, String key,
+                                         boolean channel, Runnable done) {
+        getSettings(settings -> {
+            try {
+                JSONObject themes = settings.optJSONObject("chat_themes");
+                String emoticon = themes == null ? null
+                        : themes.optString(key, null);
+                if (emoticon != null && !emoticon.isEmpty()
+                        && !"null".equals(emoticon)
+                        && !emoticon.startsWith("gift:")) {
+                    full.theme_emoticon = emoticon;
+                    if (channel) full.flags |= 1 << 27;
+                }
+                JSONObject wallpapers =
+                        settings.optJSONObject("chat_wallpapers");
+                JSONObject stored = wallpapers == null ? null
+                        : wallpapers.optJSONObject(key);
+                if (stored != null && channel) {
+                    full.wallpaper = wallpaperFromJson(stored);
+                    full.flags2 |= 1 << 7;
+                }
+            } catch (Exception ignored) {}
+            done.run();
+        });
     }
 
     // ---- QR share-theme backdrop palette (original QrShare screen) ----
@@ -1617,14 +1683,24 @@ final class FlashThemes {
                                 emoticon == null || emoticon.isEmpty()
                                         || "❌".equals(emoticon)
                                         ? JSONObject.NULL : emoticon);
-                        FlashBridge.client().update("chats", "id=eq." + chatUuid,
-                                patch, new FlashSupabaseClient.Callback<JSONArray>() {
+                        if (emoticon != null
+                                && emoticon.startsWith("gift:")) {
+                            FlashBridge.ok(cb, new TLRPC.TL_updates());
+                            return;
+                        }
+                        // Shared theme: admin change_info checked by
+                        // the v38 RPC. A member's refusal is not an
+                        // error - their personal copy above is the
+                        // applied theme for them.
+                        FlashBridge.client().rpc("flash_chat_settings",
+                                new JSONObject().put("p_chat", chatUuid)
+                                        .put("p_patch", patch),
+                                new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray rows) {
                                         FlashBridge.ok(cb, new TLRPC.TL_updates());
+                                        FlashBridge.loadDialogs(null);
                                     }
                                     @Override public void onError(int code, String msg) {
-                                        // Pre-v28: settings copy above is
-                                        // the durable record.
                                         FlashBridge.ok(cb, new TLRPC.TL_updates());
                                     }
                                 });
@@ -1639,9 +1715,38 @@ final class FlashThemes {
         }, cb);
     }
 
+
+    private static TLRPC.WallPaper wallpaperFromInput(
+            TLRPC.InputWallPaper input, TLRPC.WallPaperSettings settings) {
+        long id = 0;
+        String slug = "";
+        if (input instanceof TLRPC.TL_inputWallPaper) {
+            id = ((TLRPC.TL_inputWallPaper) input).id;
+        } else if (input instanceof TLRPC.TL_inputWallPaperNoFile) {
+            id = ((TLRPC.TL_inputWallPaperNoFile) input).id;
+        } else if (input instanceof TLRPC.TL_inputWallPaperSlug) {
+            slug = ((TLRPC.TL_inputWallPaperSlug) input).slug;
+            id = FlashFiles.stableId("flash-wallpaper/" + slug);
+        }
+        if (id == 0) return null;
+        TLRPC.TL_wallPaperNoFile wallpaper = new TLRPC.TL_wallPaperNoFile();
+        wallpaper.id = id;
+        wallpaper.access_hash = id;
+        wallpaper.slug = slug;
+        wallpaper.settings = settings != null ? settings
+                : wallpaperSettings(new int[]{0xDBDDBB, 0x6BA587}, 45, null);
+        wallpaper.flags |= 1 << 2;
+        return wallpaper;
+    }
+
     private static void setChatWallPaper(TLRPC.TL_messages_setChatWallPaper req,
                                          RequestDelegate cb) {
         TLRPC.WallPaper wallpaper = req.revert ? null : findWallpaper(req.wallpaper);
+        if (wallpaper == null && !req.revert && req.wallpaper != null) {
+            // Uploaded/custom wallpaper (not in the catalog): rebuild it
+            // from the input instead of treating it as "clear".
+            wallpaper = wallpaperFromInput(req.wallpaper, req.settings);
+        }
         JSONObject json = wallpaper == null ? null
                 : wallpaperToJson(wallpaper, req.settings);
         mutateSettings(settings -> {
@@ -1668,12 +1773,17 @@ final class FlashThemes {
                     try {
                         JSONObject patch = new JSONObject().put("wallpaper",
                                 json == null ? JSONObject.NULL : json);
-                        FlashBridge.client().update("chats", "id=eq." + chatUuid,
-                                patch, new FlashSupabaseClient.Callback<JSONArray>() {
+                        FlashBridge.client().rpc("flash_chat_settings",
+                                new JSONObject().put("p_chat", chatUuid)
+                                        .put("p_patch", patch),
+                                new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray rows) {
                                         FlashBridge.ok(cb, updates);
+                                        FlashBridge.loadDialogs(null);
                                     }
                                     @Override public void onError(int code, String msg) {
+                                        // Member: personal background
+                                        // above still applies for them.
                                         FlashBridge.ok(cb, updates);
                                     }
                                 });
@@ -1687,6 +1797,67 @@ final class FlashThemes {
     }
 
     // ---------- colors / emoji status writes ----------
+
+
+    private static void chatUpdates(String chatId, RequestDelegate cb) {
+        ArrayList<String> ids = new ArrayList<>();
+        if (chatId != null) ids.add(chatId);
+        FlashBridge.loadChats(ids, chats -> {
+            TLRPC.TL_updates res = new TLRPC.TL_updates();
+            res.chats.addAll(chats);
+            FlashBridge.ok(cb, res);
+            FlashBridge.loadDialogs(null);
+        });
+    }
+
+    // One write path for profile/chat color+icon+status fields. Chats go
+    // through the guarded v38 RPC (admin change_info checked server-side,
+    // refusal is a real error); profiles update directly but an empty
+    // representation is a refusal, never a fake success.
+    private static void writeRow(String table, String id, JSONObject patch,
+                                 Runnable done, RequestDelegate cb) {
+        try {
+            if ("chats".equals(table)) {
+                FlashBridge.client().rpc("flash_chat_settings",
+                        new JSONObject().put("p_chat", id)
+                                .put("p_patch", patch),
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                if (rows.length() == 0) {
+                                    FlashBridge.err(cb, 403,
+                                            "CHAT_ADMIN_REQUIRED");
+                                } else {
+                                    done.run();
+                                }
+                            }
+                            @Override public void onError(int code, String msg) {
+                                FlashBridge.err(cb, 403,
+                                        "CHAT_ADMIN_REQUIRED");
+                            }
+                        });
+                return;
+            }
+            FlashBridge.client().update(table, "id=eq." + id, patch,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            if (rows.length() == 0) {
+                                FlashBridge.err(cb, 403, "PEER_ID_INVALID");
+                                return;
+                            }
+                            if ("profiles".equals(table)
+                                    && rows.optJSONObject(0) != null) {
+                                FlashBridge.selfProfile = rows.optJSONObject(0);
+                            }
+                            done.run();
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
 
     private static void updatePeerColor(String table, String id, boolean forProfile,
             TLRPC.PeerColor color, Runnable done, RequestDelegate cb) {
@@ -1734,37 +1905,11 @@ final class FlashThemes {
                         backgroundEmoji == 0 ? JSONObject.NULL
                                 : String.valueOf(backgroundEmoji));
             }
-            final JSONObject basePatch = patch;
             // A plain color/icon choice replaces any applied collectible
             // style for that page; mergeCollectibleStyle with a null
             // style clears just that key.
             mergeCollectibleStyle(table, id, styleKey, null, () ->
-            FlashBridge.client().update(table, "id=eq." + id, withBackground,
-                    new FlashSupabaseClient.Callback<JSONArray>() {
-                        @Override public void onSuccess(JSONArray rows) {
-                            if ("profiles".equals(table) && rows.length() > 0
-                                    && rows.optJSONObject(0) != null) {
-                                FlashBridge.selfProfile = rows.optJSONObject(0);
-                            }
-                            done.run();
-                        }
-                        @Override public void onError(int code, String msg) {
-                            if (basePatch.length() == 0) {
-                                done.run();
-                                return;
-                            }
-                            FlashBridge.client().update(table, "id=eq." + id,
-                                    basePatch,
-                                    new FlashSupabaseClient.Callback<JSONArray>() {
-                                        @Override public void onSuccess(JSONArray rows) {
-                                            done.run();
-                                        }
-                                        @Override public void onError(int c, String m) {
-                                            FlashBridge.err(cb, 500, "FLASH_ERROR");
-                                        }
-                                    });
-                        }
-                    }), cb);
+                    writeRow(table, id, withBackground, done, cb), cb);
         } catch (Exception e) {
             FlashBridge.err(cb, 500, "FLASH_ERROR");
         }
@@ -1870,21 +2015,7 @@ final class FlashThemes {
                                     .put("collectible_style",
                                             all.length() == 0
                                                     ? JSONObject.NULL : all);
-                            FlashBridge.client().update(table, "id=eq." + id,
-                                    patch,
-                                    new FlashSupabaseClient.Callback<JSONArray>() {
-                                        @Override public void onSuccess(JSONArray r) {
-                                            done.run();
-                                        }
-                                        @Override public void onError(int c, String m) {
-                                            // Pre-v36 column: plain flows
-                                            // still work, collectible
-                                            // apply reports honestly.
-                                            if (style == null) done.run();
-                                            else FlashBridge.err(cb, 500,
-                                                    "FLASH_ERROR");
-                                        }
-                                    });
+                            writeRow(table, id, patch, done, cb);
                         } catch (Exception e) {
                             FlashBridge.err(cb, 500, "FLASH_ERROR");
                         }
@@ -1925,15 +2056,7 @@ final class FlashThemes {
                                                 "document_id", 0)))
                                 .put("emoji_status_until",
                                         until > 0 ? until : JSONObject.NULL);
-                        FlashBridge.client().update(table, "id=eq." + id, patch,
-                                new FlashSupabaseClient.Callback<JSONArray>() {
-                                    @Override public void onSuccess(JSONArray r) {
-                                        done.run();
-                                    }
-                                    @Override public void onError(int c, String m) {
-                                        done.run();
-                                    }
-                                });
+                        writeRow(table, id, patch, done, cb);
                     } catch (Exception e) {
                         done.run();
                     }
@@ -1954,36 +2077,30 @@ final class FlashThemes {
                     chosen == 0 ? JSONObject.NULL : String.valueOf(chosen))
                     .put("emoji_status_until",
                             chosen != 0 && until > 0 ? until : JSONObject.NULL);
-            FlashBridge.client().update(table, "id=eq." + id, patch,
-                    new FlashSupabaseClient.Callback<JSONArray>() {
-                        @Override public void onSuccess(JSONArray rows) {
-                            if (chosen == 0 || !"profiles".equals(table)) {
-                                done.run();
-                                return;
+            writeRow(table, id, patch, () -> {
+                if (chosen == 0 || !"profiles".equals(table)) {
+                    done.run();
+                    return;
+                }
+                mutateSettings(settings -> {
+                    try {
+                        JSONArray recent = settings
+                                .optJSONArray("recent_emoji_statuses");
+                        JSONArray next = new JSONArray();
+                        next.put(chosen);
+                        if (recent != null) {
+                            for (int i = 0; i < recent.length()
+                                    && next.length() < 50; i++) {
+                                long value = recent.optLong(i, 0);
+                                if (value != 0 && value != chosen) {
+                                    next.put(value);
+                                }
                             }
-                            mutateSettings(settings -> {
-                                try {
-                                    JSONArray recent = settings
-                                            .optJSONArray("recent_emoji_statuses");
-                                    JSONArray next = new JSONArray();
-                                    next.put(chosen);
-                                    if (recent != null) {
-                                        for (int i = 0; i < recent.length()
-                                                && next.length() < 50; i++) {
-                                            long value = recent.optLong(i, 0);
-                                            if (value != 0 && value != chosen) {
-                                                next.put(value);
-                                            }
-                                        }
-                                    }
-                                    settings.put("recent_emoji_statuses", next);
-                                } catch (Exception ignored) {}
-                            }, done, cb);
                         }
-                        @Override public void onError(int code, String msg) {
-                            FlashBridge.err(cb, 400, "EMOJI_STATUS_INVALID");
-                        }
-                    });
+                        settings.put("recent_emoji_statuses", next);
+                    } catch (Exception ignored) {}
+                }, done, cb);
+            }, cb);
         } catch (Exception e) {
             FlashBridge.err(cb, 500, "FLASH_ERROR");
         }
@@ -2211,7 +2328,7 @@ final class FlashThemes {
         return json;
     }
 
-    private static TLRPC.WallPaper wallpaperFromJson(JSONObject json) {
+    static TLRPC.WallPaper wallpaperFromJson(JSONObject json) {
         JSONObject media = json.optJSONObject("media");
         TLRPC.WallPaper wallpaper;
         if (media != null) {

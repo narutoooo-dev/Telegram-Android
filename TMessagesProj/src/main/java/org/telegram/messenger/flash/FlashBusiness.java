@@ -1258,20 +1258,18 @@ final class FlashBusiness {
             FlashBridge.ok(cb, new TLRPC.TL_photos_photo());
             return true;
         }
-        // Channels location/usernames (Settings-adjacent)
+        // Channels location/usernames/discussion (Settings): real
+        // handlers in FlashChats (v38). This branch used to answer a
+        // bare success/empty list, so the setting silently reverted.
         if (request instanceof TLRPC.TL_channels_editLocation
                 || request instanceof TLRPC.TL_channels_toggleUsername
                 || request instanceof TLRPC.TL_channels_reorderUsernames
                 || request instanceof TLRPC
-                        .TL_channels_deactivateAllUsernames) {
-            FlashBridge.ok(cb, new TLRPC.TL_updates());
-            return true;
-        }
-        if (request instanceof TLRPC.TL_channels_getAdminedPublicChannels
+                        .TL_channels_deactivateAllUsernames
+                || request instanceof TLRPC.TL_channels_getAdminedPublicChannels
                 || request instanceof TLRPC
                         .TL_channels_getGroupsForDiscussion) {
-            FlashBridge.ok(cb, new TLRPC.TL_messages_chats());
-            return true;
+            return FlashChats.handle(0, request, cb);
         }
         // Help / promo / attach menu
         if (request instanceof TLRPC.TL_help_acceptTermsOfService

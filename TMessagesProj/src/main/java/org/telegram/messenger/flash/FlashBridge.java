@@ -487,7 +487,64 @@ public final class FlashBridge {
                 FlashStories.realtime(table, event, record, oldRecord);
             } else if ("polls".equals(table) || "poll_votes".equals(table)) {
                 loadDialogs(null);
-            } else if ("chat_members".equals(table) || "chats".equals(table)
+            } else if ("chats".equals(table) && record != null) {
+                // Settings/theme/background changed on another device or
+                // by another admin: push the chat object + the original
+                // wallpaper/theme updates so an OPEN chat repaints now,
+                // not only after a dialog reload. (Dialog reload alone
+                // never touched chatFull theme/wallpaper, so the other
+                // side kept the old theme until re-entry - and re-entry
+                // then cleared it, see FlashChats.buildFullChat.)
+                TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                TLRPC.Chat chat = toChat(record, 0);
+                updates.chats.add(chat);
+                String type = record.optString("type", "group");
+                if ("channel".equals(type) || "megagroup".equals(type)
+                        || "forum".equals(type)) {
+                    TL_update.TL_updateChannel update =
+                            new TL_update.TL_updateChannel();
+                    update.channel_id = chat.id;
+                    updates.updates.add(update);
+                } else if (!"direct".equals(type)) {
+                    TL_update.TL_updateChat update =
+                            new TL_update.TL_updateChat();
+                    update.chat_id = chat.id;
+                    updates.updates.add(update);
+                }
+                JSONObject storedWallpaper = record.optJSONObject("wallpaper");
+                TL_update.TL_updatePeerWallpaper wallpaperUpdate =
+                        new TL_update.TL_updatePeerWallpaper();
+                wallpaperUpdate.peer = peerFor(type,
+                        record.optString("id"), null);
+                if (storedWallpaper != null) {
+                    wallpaperUpdate.wallpaper =
+                            FlashThemes.wallpaperFromJson(storedWallpaper);
+                    wallpaperUpdate.flags |= 1;
+                    wallpaperUpdate.wallpaper_overridden = true;
+                }
+                updates.updates.add(wallpaperUpdate);
+                pushUpdates(updates);
+                String emoticon = record.optString("chat_theme_emoticon", "");
+                String oldEmoticon = oldRecord == null ? null
+                        : oldRecord.optString("chat_theme_emoticon", "");
+                if (!emoticon.equals(oldEmoticon == null ? "" : oldEmoticon)) {
+                    final long dialogId = -chat.id;
+                    final TLRPC.ChatTheme theme = emoticon.isEmpty()
+                            || "null".equals(emoticon) ? null
+                            : FlashThemes.themeForEmoticon(emoticon);
+                    AndroidUtilitiesRun(() -> {
+                        try {
+                            org.telegram.messenger.ChatThemeController
+                                    .getInstance(UserConfig.selectedAccount)
+                                    .setDialogTheme(dialogId, theme, false);
+                        } catch (Exception e) { FileLog.e(e); }
+                    });
+                }
+                loadDialogs(null);
+            } else if ("chat_members".equals(table)
+                    || "chat_invites".equals(table)
+                    || "chat_join_requests".equals(table)
+                    || "forum_topics".equals(table)
                     || "message_receipts".equals(table) || "contacts".equals(table)
                     || "blocks".equals(table) || "chat_folders".equals(table)
                     || "pinned_messages".equals(table)) {
@@ -1768,12 +1825,13 @@ public final class FlashBridge {
         result.scam = chat.optBoolean("is_scam", false);
         result.fake = chat.optBoolean("is_fake", false);
         result.access_hash = result.id;
+        String viewerRole = chat.optString("_role", "");
+        if (viewerRole.isEmpty()) viewerRole = chat.optString("_my_role", "");
         result.creator = (client().getUserId() != null
                 && client().getUserId().equals(chat.optString("owner_id", "")))
-                || "owner".equals(chat.optString("_my_role", ""));
-        result.moderator = chat.optBoolean("_is_admin", false)
-                || "admin".equals(chat.optString("_my_role", ""))
-                || result.creator;
+                || "owner".equals(viewerRole);
+        result.moderator = chat.optBoolean("_is_admin", false) || result.creator
+                || "admin".equals(viewerRole);
         result.left = chat.optBoolean("_left", false);
         result.in_news = chat.optBoolean("_in_news", false);
         result.join_to_send = chat.optBoolean("join_to_send", false);
@@ -1796,15 +1854,41 @@ public final class FlashBridge {
         result.profile_color = peerColor(chat, "profile_color_index",
                 "profile_background_emoji_id", "profile");
         result.emoji_status = emojiStatusOf(chat);
-        result.admin_rights = adminRights(result.creator || result.moderator);
+        // Real stored rights: an admin holds exactly what was granted
+        // (empty jsonb = historical full set), a restricted member
+        // carries their banned rights. All-or-nothing here made the
+        // original edit screens offer settings the server then refused
+        // (or hide settings the admin actually holds).
+        JSONObject viewerAdmin = chat.optJSONObject("_admin_rights");
+        result.admin_rights = result.creator ? adminRights(true)
+                : result.moderator ? adminRightsFromJson(viewerAdmin)
+                : adminRights(false);
         result.admin_rights.anonymous =
-                chat.optBoolean("_my_anonymous", false);
-        result.banned_rights = bannedRights(false);
+                chat.optBoolean("_my_anonymous", false)
+                || (viewerAdmin != null && viewerAdmin.optBoolean("anonymous", false));
+        result.banned_rights = bannedRightsFromJson(
+                chat.optJSONObject("_banned_rights"));
+        if ("banned".equals(viewerRole)) {
+            result.banned_rights.view_messages = true;
+            result.kicked = true;
+        }
+        result.has_link = chat.optBoolean("is_public", false)
+                || (result.username != null && !result.username.isEmpty());
+        result.has_geo = chat.optJSONObject("location") != null;
+        result.signature_profiles =
+                chat.optBoolean("signature_profiles", false);
+        result.autotranslation =
+                !chat.optBoolean("translations_disabled", false);
+        result.forum_tabs = chat.optBoolean("forum_tabs", false);
+        result.forum_sidebar = chat.optBoolean("forum_sidebar", false);
         result.default_banned_rights =
                 bannedRightsFromJson(chat.optJSONObject("permissions"));
         if (result instanceof TLRPC.TL_channel) {
             ((TLRPC.TL_channel) result).signatures =
                     chat.optBoolean("signatures", false);
+            JSONObject perms = chat.optJSONObject("permissions");
+            ((TLRPC.TL_channel) result).gigagroup = perms != null
+                    && perms.optBoolean("gigagroup", false);
         }
         if (result.photo == null) result.photo = new TLRPC.TL_chatPhotoEmpty();
         // Optional TL_chat/TL_channel fields serialize only with their
@@ -1851,6 +1935,29 @@ public final class FlashBridge {
         rights.edit_stories = all;
         rights.delete_stories = all;
         rights.manage_direct_messages = all;
+        return rights;
+    }
+
+    static TLRPC.TL_chatAdminRights adminRightsFromJson(JSONObject json) {
+        if (json == null || json.length() == 0) return adminRights(true);
+        TLRPC.TL_chatAdminRights rights = adminRights(false);
+        rights.change_info = json.optBoolean("change_info", false);
+        rights.post_messages = json.optBoolean("post_messages", false);
+        rights.edit_messages = json.optBoolean("edit_messages", false);
+        rights.delete_messages = json.optBoolean("delete_messages", false);
+        rights.ban_users = json.optBoolean("ban_users", false);
+        rights.invite_users = json.optBoolean("invite_users", false);
+        rights.pin_messages = json.optBoolean("pin_messages", false);
+        rights.add_admins = json.optBoolean("add_admins", false);
+        rights.anonymous = json.optBoolean("anonymous", false);
+        rights.manage_call = json.optBoolean("manage_call", false);
+        rights.other = json.optBoolean("other", false);
+        rights.manage_topics = json.optBoolean("manage_topics", false);
+        rights.post_stories = json.optBoolean("post_stories", false);
+        rights.edit_stories = json.optBoolean("edit_stories", false);
+        rights.delete_stories = json.optBoolean("delete_stories", false);
+        rights.manage_direct_messages =
+                json.optBoolean("manage_direct_messages", false);
         return rights;
     }
 
@@ -2529,6 +2636,23 @@ public final class FlashBridge {
                                     try {
                                         chat.put("_in_news",
                                                 entry.optBoolean("in_news", false));
+                                        if (members != null) {
+                                            for (int j = 0; j < members.length(); j++) {
+                                                JSONObject m = members.optJSONObject(j);
+                                                if (m != null && me != null
+                                                        && me.equals(m.optString("user_id"))) {
+                                                    chat.put("_role", m.optString("role", ""));
+                                                    if (m.optJSONObject("admin_rights") != null) {
+                                                        chat.put("_admin_rights",
+                                                                m.optJSONObject("admin_rights"));
+                                                    }
+                                                    if (m.optJSONObject("banned_rights") != null) {
+                                                        chat.put("_banned_rights",
+                                                                m.optJSONObject("banned_rights"));
+                                                    }
+                                                }
+                                            }
+                                        }
                                     } catch (Exception ignored) {}
                                     res.chats.add(toChat(chat,
                                             members == null ? 0 : members.length()));
@@ -2905,6 +3029,62 @@ public final class FlashBridge {
                                         String beforeIso,
                                         String excludeUuid,
                                         RequestDelegate cb) {
+        // History visibility: with history_hidden on, a non-admin only
+        // sees messages from when they joined (original prehistory).
+        client().select("chats",
+                "id=eq." + chatUuid + "&select=history_hidden,type",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject chat = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        if (chat == null
+                                || !chat.optBoolean("history_hidden", false)) {
+                            loadHistoryPageFiltered(chatUuid, peer, limit,
+                                    beforeIso, excludeUuid, null, cb);
+                            return;
+                        }
+                        client().select("chat_members",
+                                "chat_id=eq." + chatUuid + "&user_id=eq."
+                                        + client().getUserId()
+                                        + "&select=role,joined_at",
+                                new FlashSupabaseClient.Callback<JSONArray>() {
+                                    @Override public void onSuccess(
+                                            JSONArray members) {
+                                        JSONObject member = members.length() > 0
+                                                ? members.optJSONObject(0)
+                                                : null;
+                                        String role = member == null ? ""
+                                                : member.optString("role", "");
+                                        String joined = member == null
+                                                || "owner".equals(role)
+                                                || "admin".equals(role)
+                                                ? null : member.optString(
+                                                        "joined_at", null);
+                                        loadHistoryPageFiltered(chatUuid, peer,
+                                                limit, beforeIso, excludeUuid,
+                                                joined, cb);
+                                    }
+                                    @Override public void onError(
+                                            int code, String msg) {
+                                        loadHistoryPageFiltered(chatUuid, peer,
+                                                limit, beforeIso, excludeUuid,
+                                                null, cb);
+                                    }
+                                });
+                    }
+                    @Override public void onError(int code, String msg) {
+                        loadHistoryPageFiltered(chatUuid, peer, limit,
+                                beforeIso, excludeUuid, null, cb);
+                    }
+                });
+    }
+
+    private static void loadHistoryPageFiltered(String chatUuid,
+                                                TLRPC.Peer peer, int limit,
+                                                String beforeIso,
+                                                String excludeUuid,
+                                                String joinedIso,
+                                                RequestDelegate cb) {
         FlashChatRepository repo = new FlashChatRepository(client());
         repo.loadHistory(chatUuid, beforeSeq, beforeIso, limit,
                 new FlashSupabaseClient.Callback<JSONArray>() {
