@@ -134,7 +134,14 @@ public final class FlashSupabaseClient {
     }
 
     public static synchronized FlashSupabaseClient get(Context context) {
-        if (instance == null) instance = new FlashSupabaseClient(context.getApplicationContext());
+        if (instance == null) {
+            Context ctx = context != null ? context
+                    : org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (ctx == null) {
+                throw new IllegalStateException("no application context yet");
+            }
+            instance = new FlashSupabaseClient(ctx.getApplicationContext());
+        }
         return instance;
     }
 
@@ -539,6 +546,7 @@ public final class FlashSupabaseClient {
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, false, callback);
     }
 }
+
 
 
 

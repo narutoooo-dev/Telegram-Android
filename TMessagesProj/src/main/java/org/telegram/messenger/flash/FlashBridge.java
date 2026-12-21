@@ -329,16 +329,38 @@ public final class FlashBridge {
                 needReceipts = false;
             }
             if (needLabels || needSeq || needReceipts) {
-                MessagesStorage.getInstance(UserConfig.selectedAccount)
+                // If the storage reset never calls back (corrupt DB /
+                // process death mid-delete), the flag never commits and
+                // every reopen cleared the dialog cache again (skeleton
+                // flash, possible storage crash loop). Cap attempts:
+                // after 3 cold starts without completion, stop clearing
+                // and let the server dialogs resync overwrite rows.
+                int attempts = idMapInt("heal_attempts_v1", 0);
+                if (attempts >= 3) {
+                    FileLog.e("healIdentityCache: giving up after "
+                            + attempts + " attempts");
+                    SharedPreferences.Editor editor = prefs.edit();
+                    editor.putBoolean("heal_labels_v2", true);
+                    editor.putBoolean("heal_seq_v2", true);
+                    editor.putBoolean("heal_receipts_v1", true);
+                    editor.remove("heal_attempts_v1");
+                    editor.commit();
+                    return;
+                }
+                prefs.edit().putInt("heal_attempts_v1", attempts + 1).commit();
+                MessagesStorage.getInstance(
+                        UserConfig.clampAccount(UserConfig.selectedAccount))
                         .flashResetMessageIdentityCache(() -> {
                             SharedPreferences.Editor editor = prefs.edit();
                             if (needLabels) editor.putBoolean("heal_labels_v2", true);
                             if (needSeq) editor.putBoolean("heal_seq_v2", true);
                             if (needReceipts) editor.putBoolean("heal_receipts_v1", true);
+                            editor.remove("heal_attempts_v1");
                             editor.commit();
                         });
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
         }
     }
@@ -1050,8 +1072,11 @@ public final class FlashBridge {
     }
 
     private static SharedPreferences idMap() {
-        return ApplicationLoader.applicationContext
-                .getSharedPreferences("flash_id_map", Context.MODE_PRIVATE);
+        Context ctx = ApplicationLoader.applicationContext;
+        if (ctx == null) {
+            throw new IllegalStateException("no application context yet");
+        }
+        return ctx.getSharedPreferences("flash_id_map", Context.MODE_PRIVATE);
     }
 
     // flash_id_map accumulated keys across builds; a type-drifted value
@@ -1100,7 +1125,8 @@ public final class FlashBridge {
         // bits (0x60000000 mask) that made ordinary messages render
         // "Only visible to @" with a blank recipient.
         long id = 0x10000000L | (longId(uuid) & 0x0fffffffL);
-        idMap().edit().putString("i" + id, uuid).apply();
+        try { idMap().edit().putString("i" + id, uuid).apply(); }
+        catch (Exception e) { FileLog.e(e); }
         return (int) id;
     }
 
@@ -9288,5 +9314,6 @@ public final class FlashBridge {
         }
     }
 }
+
 
 

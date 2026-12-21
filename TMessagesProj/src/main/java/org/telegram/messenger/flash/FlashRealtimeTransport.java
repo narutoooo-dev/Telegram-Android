@@ -126,12 +126,18 @@ public final class FlashRealtimeTransport {
                 ws.addListener(new WebSocketAdapter() {
                     @Override public void onConnected(WebSocket websocket,
                             Map<String, List<String>> headers) {
-                        FlashConnection.onRealtimeOpen();
-                        backoffSeconds = 2;
-                        sendJoinInbox();
-                        for (String chatId : joinedChats) sendJoinChat(chatId);
-                        if (everConnected) listener.onReconnectResync();
-                        everConnected = true;
+                        // WebSocket thread: an uncaught throw here kills
+                        // the process right after reopen/reconnect.
+                        try {
+                            FlashConnection.onRealtimeOpen();
+                            backoffSeconds = 2;
+                            sendJoinInbox();
+                            for (String chatId : joinedChats) sendJoinChat(chatId);
+                            if (everConnected) listener.onReconnectResync();
+                            everConnected = true;
+                        } catch (Exception e) {
+                            org.telegram.messenger.FileLog.e(e);
+                        }
                     }
 
                     @Override public void onTextMessage(WebSocket websocket, String text) {
@@ -201,7 +207,15 @@ public final class FlashRealtimeTransport {
                             new JSONObject().put("access_token", token)));
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        } catch (Error e) {
+            // scheduleWithFixedDelay cancels ALL future runs if the task
+            // throws: an Error here silently killed heartbeat/token
+            // push for the process. Log and keep the schedule alive;
+            // VirtualMachineError still propagates.
+            if (e instanceof VirtualMachineError) throw e;
+            FileLog.e(e);
+        }
     }
 
     /** A rejected join / channel error must reconnect, not sit silent:
@@ -302,6 +316,12 @@ public final class FlashRealtimeTransport {
             }
         } catch (Exception e) {
             FileLog.e(e);
+        } catch (Error e) {
+            // Listener/storage Errors on the socket thread must not
+            // exit the app; VirtualMachineError still propagates.
+            if (e instanceof VirtualMachineError) throw e;
+            FileLog.e(e);
         }
     }
 }
+

@@ -1218,6 +1218,10 @@ public class Theme {
                 }
             } catch (Throwable e) {
                 FileLog.e(e);
+                // Quarantine only this corrupt wallpaper key so it is
+                // not re-parsed (and cannot re-fail) every cold start.
+                try { sharedPreferences.edit().remove(key).apply(); }
+                catch (Throwable ignored) {}
             }
         }
 
@@ -3811,14 +3815,40 @@ public class Theme {
         themes.add(themeInfo);
         themesDict.put("Night", themeInfo);
 
-        String themesString = themeConfig.getString("themes2", null);
-
-        int remoteVersion = themeConfig.getInt("remote_version", 0);
+        // This whole block runs in Theme's static initializer BEFORE the
+        // guarded section below: a type-drifted themes2/remote_version
+        // pref threw ClassCastException here, poisoning the class so
+        // every cold start died with ExceptionInInitializerError at
+        // splash. Guard it and quarantine only the corrupt theme keys;
+        // built-in themes above are already registered and stay.
+        String themesString = null;
+        try {
+        try { themesString = themeConfig.getString("themes2", null); }
+        catch (Exception e) {
+            FileLog.e(e);
+            themeConfig.edit().remove("themes2").apply();
+        }
+        int remoteVersion = 0;
+        try { remoteVersion = themeConfig.getInt("remote_version", 0); }
+        catch (Exception e) {
+            FileLog.e(e);
+            themeConfig.edit().remove("remote_version").apply();
+        }
         int appRemoteThemesVersion = 1;
         if (remoteVersion == appRemoteThemesVersion) {
             for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                remoteThemesHash[a] = themeConfig.getLong("2remoteThemesHash" + (a != 0 ? a : ""), 0);
-                lastLoadingThemesTime[a] = themeConfig.getInt("lastLoadingThemesTime" + (a != 0 ? a : ""), 0);
+                try {
+                    remoteThemesHash[a] = themeConfig.getLong("2remoteThemesHash" + (a != 0 ? a : ""), 0);
+                } catch (Exception e) {
+                    FileLog.e(e);
+                    themeConfig.edit().remove("2remoteThemesHash" + (a != 0 ? a : "")).apply();
+                }
+                try {
+                    lastLoadingThemesTime[a] = themeConfig.getInt("lastLoadingThemesTime" + (a != 0 ? a : ""), 0);
+                } catch (Exception e) {
+                    FileLog.e(e);
+                    themeConfig.edit().remove("lastLoadingThemesTime" + (a != 0 ? a : "")).apply();
+                }
             }
         }
         themeConfig.edit().putInt("remote_version", appRemoteThemesVersion).apply();
@@ -3836,9 +3866,19 @@ public class Theme {
                 }
             } catch (Exception e) {
                 FileLog.e(e);
+                // Quarantine the unreadable custom-themes blob only;
+                // built-in themes/session/chats are untouched and the
+                // server theme list re-syncs on next load.
+                try { themeConfig.edit().remove("themes2").apply(); }
+                catch (Throwable ignored) {}
             }
         } else {
-            themesString = themeConfig.getString("themes", null);
+            try { themesString = themeConfig.getString("themes", null); }
+            catch (Exception e) {
+                FileLog.e(e);
+                themeConfig.edit().remove("themes").apply();
+                themesString = null;
+            }
             if (!TextUtils.isEmpty(themesString)) {
                 String[] themesArr = themesString.split("&");
                 for (int a = 0; a < themesArr.length; a++) {
@@ -3855,6 +3895,9 @@ public class Theme {
         }
 
         sortThemes();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
 
         ThemeInfo applyingTheme = null;
         SharedPreferences preferences = MessagesController.getGlobalMainSettings();
@@ -4117,8 +4160,15 @@ public class Theme {
         } else {
             currentDayTheme = applyingTheme;
         }
+        if (currentDayTheme == null) currentDayTheme = defaultTheme;
+        if (currentNightTheme == null) {
+            currentNightTheme = themesDict.get("Dark Blue");
+            if (currentNightTheme == null) currentNightTheme = defaultTheme;
+        }
+        if (applyingTheme == null) applyingTheme = currentDayTheme;
 
-        if (preferences.contains("overrideThemeWallpaper") || preferences.contains("selectedBackground2")) {
+        try {
+        if (preferences != null && (preferences.contains("overrideThemeWallpaper") || preferences.contains("selectedBackground2"))) {
             boolean override = preferences.getBoolean("overrideThemeWallpaper", false);
             long id = preferences.getLong("selectedBackground2", 1000001);
             if (id == -1 || override && id != -2 && id != 1000001) {
@@ -4147,12 +4197,37 @@ public class Theme {
             }
             preferences.edit().remove("overrideThemeWallpaper").remove("selectedBackground2").commit();
         }
+        } catch (Throwable e) {
+            // Static initializer tail: a drifted wallpaper pref must
+            // not poison Theme class init for every cold start.
+            FileLog.e(e);
+            try {
+                if (preferences != null) {
+                    preferences.edit().remove("overrideThemeWallpaper")
+                            .remove("selectedBackground2").apply();
+                }
+            } catch (Throwable ignored) {}
+        }
 
-        int switchToTheme = needSwitchToTheme();
-        if (switchToTheme == 2) {
+        int switchToTheme = 0;
+        try {
+            switchToTheme = needSwitchToTheme();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        if (switchToTheme == 2 && currentNightTheme != null) {
             applyingTheme = currentNightTheme;
         }
-        applyTheme(applyingTheme, false, false, switchToTheme == 2);
+        if (applyingTheme == null) applyingTheme = defaultTheme;
+        try {
+            applyTheme(applyingTheme, false, false, switchToTheme == 2);
+        } catch (Throwable e) {
+            FileLog.e(e);
+            // Last resort inside class init: built-in default theme,
+            // so currentTheme/paints are never left null for frame 1.
+            try { applyTheme(defaultTheme, false, false, false); }
+            catch (Throwable ignored) {}
+        }
         AndroidUtilities.runOnUIThread(Theme::checkAutoNightThemeConditions);
     }
 
@@ -10008,3 +10083,4 @@ public class Theme {
         DEBUG_GREEN_STROKE.setStyle(Paint.Style.STROKE);
     }
 }
+

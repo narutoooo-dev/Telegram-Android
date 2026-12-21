@@ -86,7 +86,19 @@ public class UserConfig extends BaseController {
 
 
     private static volatile UserConfig[] Instance = new UserConfig[UserConfig.MAX_ACCOUNT_COUNT];
+
+    // Poisoned/out-of-range account index (selectedAccount persisted by
+    // a build with a different MAX_ACCOUNT_COUNT, e.g. premium 5 vs
+    // array 4) threw ArrayIndexOutOfBoundsException on frame 1 of
+    // every cold start. Clamp to a real slot; session untouched.
+    public static int clampAccount(int num) {
+        if (num < 0) return 0;
+        if (num >= MAX_ACCOUNT_COUNT) return MAX_ACCOUNT_COUNT - 1;
+        return num;
+    }
+
     public static UserConfig getInstance(int num) {
+        num = clampAccount(num);
         UserConfig localInstance = Instance[num];
         if (localInstance == null) {
             synchronized (UserConfig.class) {
@@ -300,13 +312,34 @@ public class UserConfig extends BaseController {
                 getMediaDataController().loadReactions(false, null);
                 getMessagesController().getStoriesController().invalidateStoryLimit();
             });
-        } else if (oldUser == null) {
+        } else if (oldUser == null && newUser != null) {
             AndroidUtilities.runOnUIThread(() -> {
                 getMessagesController().updatePremium(newUser.premium);
                 NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.currentUserPremiumStatusChanged);
                 getMediaDataController().loadPremiumPromo(true);
             });
         }
+    }
+
+    // Typed getters throw ClassCastException on type-drifted keys;
+    // in loadConfig that left configLoaded=false and every cold start
+    // retried the poisoned read (splash -> exit). Quarantine only the
+    // wrong-typed key; session/chats/other settings untouched.
+    private static int prefInt(SharedPreferences p, String k, int d) {
+        try { return p.getInt(k, d); }
+        catch (Exception e) { FileLog.e(e); p.edit().remove(k).apply(); return d; }
+    }
+    private static long prefLong(SharedPreferences p, String k, long d) {
+        try { return p.getLong(k, d); }
+        catch (Exception e) { FileLog.e(e); p.edit().remove(k).apply(); return d; }
+    }
+    private static boolean prefBool(SharedPreferences p, String k, boolean d) {
+        try { return p.getBoolean(k, d); }
+        catch (Exception e) { FileLog.e(e); p.edit().remove(k).apply(); return d; }
+    }
+    private static String prefString(SharedPreferences p, String k, String d) {
+        try { return p.getString(k, d); }
+        catch (Exception e) { FileLog.e(e); p.edit().remove(k).apply(); return d; }
     }
 
     public void
@@ -317,42 +350,42 @@ public class UserConfig extends BaseController {
             }
             SharedPreferences preferences = getPreferences();
             if (currentAccount == 0) {
-                selectedAccount = preferences.getInt("selectedAccount", 0);
+                selectedAccount = clampAccount(prefInt(preferences, "selectedAccount", 0));
             }
-            registeredForPush = preferences.getBoolean("registeredForPush", false);
-            lastSendMessageId = preferences.getInt("lastSendMessageId", -210000);
-            contactsSavedCount = preferences.getInt("contactsSavedCount", 0);
-            lastBroadcastId = preferences.getInt("lastBroadcastId", -1);
-            lastContactsSyncTime = preferences.getInt("lastContactsSyncTime", (int) (System.currentTimeMillis() / 1000) - 23 * 60 * 60);
-            lastHintsSyncTime = preferences.getInt("lastHintsSyncTime", (int) (System.currentTimeMillis() / 1000) - 25 * 60 * 60);
-            draftsLoaded = preferences.getBoolean("draftsLoaded", false);
-            unreadDialogsLoaded = preferences.getBoolean("unreadDialogsLoaded", false);
-            contactsReimported = preferences.getBoolean("contactsReimported", false);
-            ratingLoadTime = preferences.getInt("ratingLoadTime", 0);
-            botRatingLoadTime = preferences.getInt("botRatingLoadTime", 0);
-            botGuestRatingLoadTime = preferences.getInt("botGuestRatingLoadTime", 0);
-            webappRatingLoadTime = preferences.getInt("webappRatingLoadTime", 0);
-            loginTime = preferences.getInt("loginTime", currentAccount);
-            syncContacts = preferences.getBoolean("syncContacts", true);
-            showCallsTab = preferences.getBoolean("showCallsTab", false);
-            suggestContacts = preferences.getBoolean("suggestContacts", true);
-            hasSecureData = preferences.getBoolean("hasSecureData", false);
-            notificationsSettingsLoaded = preferences.getBoolean("notificationsSettingsLoaded4", false);
-            notificationsSignUpSettingsLoaded = preferences.getBoolean("notificationsSignUpSettingsLoaded", false);
-            autoDownloadConfigLoadTime = preferences.getLong("autoDownloadConfigLoadTime", 0);
-            hasValidDialogLoadIds = preferences.contains("2dialogsLoadOffsetId") || preferences.getBoolean("hasValidDialogLoadIds", false);
-            sharingMyLocationUntil = preferences.getInt("sharingMyLocationUntil", 0);
-            lastMyLocationShareTime = preferences.getInt("lastMyLocationShareTime", 0);
-            filtersLoaded = preferences.getBoolean("filtersLoaded", false);
-            premiumGiftsStickerPack = preferences.getString("premiumGiftsStickerPack", null);
-            lastUpdatedPremiumGiftsStickerPack = preferences.getLong("lastUpdatedPremiumGiftsStickerPack", 0);
+            registeredForPush = prefBool(preferences, "registeredForPush", false);
+            lastSendMessageId = prefInt(preferences, "lastSendMessageId", -210000);
+            contactsSavedCount = prefInt(preferences, "contactsSavedCount", 0);
+            lastBroadcastId = prefInt(preferences, "lastBroadcastId", -1);
+            lastContactsSyncTime = prefInt(preferences, "lastContactsSyncTime", (int) (System.currentTimeMillis() / 1000) - 23 * 60 * 60);
+            lastHintsSyncTime = prefInt(preferences, "lastHintsSyncTime", (int) (System.currentTimeMillis() / 1000) - 25 * 60 * 60);
+            draftsLoaded = prefBool(preferences, "draftsLoaded", false);
+            unreadDialogsLoaded = prefBool(preferences, "unreadDialogsLoaded", false);
+            contactsReimported = prefBool(preferences, "contactsReimported", false);
+            ratingLoadTime = prefInt(preferences, "ratingLoadTime", 0);
+            botRatingLoadTime = prefInt(preferences, "botRatingLoadTime", 0);
+            botGuestRatingLoadTime = prefInt(preferences, "botGuestRatingLoadTime", 0);
+            webappRatingLoadTime = prefInt(preferences, "webappRatingLoadTime", 0);
+            loginTime = prefInt(preferences, "loginTime", currentAccount);
+            syncContacts = prefBool(preferences, "syncContacts", true);
+            showCallsTab = prefBool(preferences, "showCallsTab", false);
+            suggestContacts = prefBool(preferences, "suggestContacts", true);
+            hasSecureData = prefBool(preferences, "hasSecureData", false);
+            notificationsSettingsLoaded = prefBool(preferences, "notificationsSettingsLoaded4", false);
+            notificationsSignUpSettingsLoaded = prefBool(preferences, "notificationsSignUpSettingsLoaded", false);
+            autoDownloadConfigLoadTime = prefLong(preferences, "autoDownloadConfigLoadTime", 0);
+            hasValidDialogLoadIds = preferences.contains("2dialogsLoadOffsetId") || prefBool(preferences, "hasValidDialogLoadIds", false);
+            sharingMyLocationUntil = prefInt(preferences, "sharingMyLocationUntil", 0);
+            lastMyLocationShareTime = prefInt(preferences, "lastMyLocationShareTime", 0);
+            filtersLoaded = prefBool(preferences, "filtersLoaded", false);
+            premiumGiftsStickerPack = prefString(preferences, "premiumGiftsStickerPack", null);
+            lastUpdatedPremiumGiftsStickerPack = prefLong(preferences, "lastUpdatedPremiumGiftsStickerPack", 0);
 
-            genericAnimationsStickerPack = preferences.getString("genericAnimationsStickerPack", null);
-            lastUpdatedGenericAnimations = preferences.getLong("lastUpdatedGenericAnimations", 0);
+            genericAnimationsStickerPack = prefString(preferences, "genericAnimationsStickerPack", null);
+            lastUpdatedGenericAnimations = prefLong(preferences, "lastUpdatedGenericAnimations", 0);
 
 
             try {
-                String terms = preferences.getString("terms", null);
+                String terms = prefString(preferences, "terms", null);
                 if (terms != null) {
                     byte[] arr = Base64.decode(terms, Base64.DEFAULT);
                     if (arr != null) {
@@ -363,15 +396,22 @@ public class UserConfig extends BaseController {
                 }
             } catch (Exception e) {
                 FileLog.e(e);
+                unacceptedTermsOfService = null;
+                preferences.edit().remove("terms").apply();
             }
 
-            migrateOffsetId = preferences.getInt("6migrateOffsetId", 0);
+            migrateOffsetId = prefInt(preferences, "6migrateOffsetId", 0);
+            try {
             if (migrateOffsetId != -1) {
-                migrateOffsetDate = preferences.getInt("6migrateOffsetDate", 0);
+                migrateOffsetDate = prefInt(preferences, "6migrateOffsetDate", 0);
                 migrateOffsetUserId = AndroidUtilities.getPrefIntOrLong(preferences, "6migrateOffsetUserId", 0);
                 migrateOffsetChatId = AndroidUtilities.getPrefIntOrLong(preferences, "6migrateOffsetChatId", 0);
                 migrateOffsetChannelId = AndroidUtilities.getPrefIntOrLong(preferences, "6migrateOffsetChannelId", 0);
-                migrateOffsetAccess = preferences.getLong("6migrateOffsetAccess", 0);
+                migrateOffsetAccess = prefLong(preferences, "6migrateOffsetAccess", 0);
+            }
+            } catch (Exception e) {
+                FileLog.e(e);
+                migrateOffsetId = -1;
             }
 
             // A corrupt/desynced saved blob must never crash cold
@@ -383,7 +423,7 @@ public class UserConfig extends BaseController {
             // a logout and no chat/setting data is touched.
             String string = null;
             try {
-                string = preferences.getString("tmpPassword", null);
+                string = prefString(preferences, "tmpPassword", null);
             } catch (Exception e) {
                 FileLog.e(e);
             }
@@ -404,7 +444,7 @@ public class UserConfig extends BaseController {
 
             string = null;
             try {
-                string = preferences.getString("user", null);
+                string = prefString(preferences, "user", null);
             } catch (Exception e) {
                 FileLog.e(e);
             }
@@ -451,10 +491,13 @@ public class UserConfig extends BaseController {
                 }
             }
             if (currentUser != null) {
-                checkPremiumSelf(null, currentUser);
                 clientUserId = currentUser.id;
             }
             configLoaded = true;
+            if (currentUser != null) {
+                try { checkPremiumSelf(null, currentUser); }
+                catch (Exception e) { FileLog.e(e); }
+            }
         }
     }
 
@@ -588,7 +631,7 @@ public class UserConfig extends BaseController {
     }
 
     public boolean isPinnedDialogsLoaded(int folderId) {
-        return getPreferences().getBoolean("2pinnedDialogsLoaded" + folderId, false);
+        return prefBool(getPreferences(), "2pinnedDialogsLoaded" + folderId, false);
     }
 
     public void setPinnedDialogsLoaded(int folderId, boolean loaded) {
@@ -613,7 +656,7 @@ public class UserConfig extends BaseController {
     public static final int i_dialogsLoadOffsetAccess = 5;
 
     public int getTotalDialogsCount(int folderId) {
-        return getPreferences().getInt("2totalDialogsLoadCount" + (folderId == 0 ? "" : folderId), 0);
+        return prefInt(getPreferences(), "2totalDialogsLoadCount" + (folderId == 0 ? "" : folderId), 0);
     }
 
     public void setTotalDialogsCount(int folderId, int totalDialogsLoadCount) {
@@ -622,12 +665,12 @@ public class UserConfig extends BaseController {
 
     public long[] getDialogLoadOffsets(int folderId) {
         SharedPreferences preferences = getPreferences();
-        int dialogsLoadOffsetId = preferences.getInt("2dialogsLoadOffsetId" + (folderId == 0 ? "" : folderId), hasValidDialogLoadIds ? 0 : -1);
-        int dialogsLoadOffsetDate = preferences.getInt("2dialogsLoadOffsetDate" + (folderId == 0 ? "" : folderId), hasValidDialogLoadIds ? 0 : -1);
+        int dialogsLoadOffsetId = prefInt(preferences, "2dialogsLoadOffsetId" + (folderId == 0 ? "" : folderId), hasValidDialogLoadIds ? 0 : -1);
+        int dialogsLoadOffsetDate = prefInt(preferences, "2dialogsLoadOffsetDate" + (folderId == 0 ? "" : folderId), hasValidDialogLoadIds ? 0 : -1);
         long dialogsLoadOffsetUserId = AndroidUtilities.getPrefIntOrLong(preferences, "2dialogsLoadOffsetUserId" + (folderId == 0 ? "" : folderId), hasValidDialogLoadIds ? 0 : -1);
         long dialogsLoadOffsetChatId = AndroidUtilities.getPrefIntOrLong(preferences, "2dialogsLoadOffsetChatId" + (folderId == 0 ? "" : folderId), hasValidDialogLoadIds ? 0 : -1);
         long dialogsLoadOffsetChannelId = AndroidUtilities.getPrefIntOrLong(preferences, "2dialogsLoadOffsetChannelId" + (folderId == 0 ? "" : folderId), hasValidDialogLoadIds ? 0 : -1);
-        long dialogsLoadOffsetAccess = preferences.getLong("2dialogsLoadOffsetAccess" + (folderId == 0 ? "" : folderId), hasValidDialogLoadIds ? 0 : -1);
+        long dialogsLoadOffsetAccess = prefLong(preferences, "2dialogsLoadOffsetAccess" + (folderId == 0 ? "" : folderId), hasValidDialogLoadIds ? 0 : -1);
         return new long[]{dialogsLoadOffsetId, dialogsLoadOffsetDate, dialogsLoadOffsetUserId, dialogsLoadOffsetChatId, dialogsLoadOffsetChannelId, dialogsLoadOffsetAccess};
     }
 
@@ -717,4 +760,5 @@ public class UserConfig extends BaseController {
         return selectedAccount;
     }
 }
+
 

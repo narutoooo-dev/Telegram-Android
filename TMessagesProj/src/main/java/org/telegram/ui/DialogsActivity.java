@@ -2892,19 +2892,36 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     }
 
     public static void loadDialogs(AccountInstance accountInstance) {
-        int currentAccount = accountInstance.getCurrentAccount();
+        int currentAccount = UserConfig.clampAccount(accountInstance.getCurrentAccount());
         if (!dialogsLoaded[currentAccount]) {
+            // Cold-start dialogs entry: dialogsLoaded was only set at
+            // the end, so one throw here (corrupt cache row, null
+            // currentUser into loadUserInfo) re-ran and re-crashed on
+            // every reopen. Isolate each loader, log, and mark loaded
+            // so the server resync (Flash startupSync) rebuilds the
+            // list instead of a crash loop; session/chats untouched.
             MessagesController messagesController = accountInstance.getMessagesController();
-            messagesController.loadGlobalNotificationsSettings();
-            messagesController.loadDialogs(0, 0, 100, true);
-            messagesController.loadHintDialogs();
-            messagesController.loadUserInfo(accountInstance.getUserConfig().getCurrentUser(), false, 0);
-            accountInstance.getContactsController().checkInviteText();
-            accountInstance.getMediaDataController().checkAllMedia(false);
-            AndroidUtilities.runOnUIThread(() -> accountInstance.getDownloadController().loadDownloadingFiles(), 200);
-            for (String emoji : messagesController.diceEmojies) {
-                accountInstance.getMediaDataController().loadStickersByEmojiOrName(emoji, true, true);
+            try { messagesController.loadGlobalNotificationsSettings(); }
+            catch (Throwable e) { FileLog.e(e); }
+            try { messagesController.loadDialogs(0, 0, 100, true); }
+            catch (Throwable e) { FileLog.e(e); }
+            try { messagesController.loadHintDialogs(); }
+            catch (Throwable e) { FileLog.e(e); }
+            TLRPC.User self = accountInstance.getUserConfig().getCurrentUser();
+            if (self != null) {
+                try { messagesController.loadUserInfo(self, false, 0); }
+                catch (Throwable e) { FileLog.e(e); }
             }
+            try { accountInstance.getContactsController().checkInviteText(); }
+            catch (Throwable e) { FileLog.e(e); }
+            try { accountInstance.getMediaDataController().checkAllMedia(false); }
+            catch (Throwable e) { FileLog.e(e); }
+            AndroidUtilities.runOnUIThread(() -> accountInstance.getDownloadController().loadDownloadingFiles(), 200);
+            try {
+                for (String emoji : messagesController.diceEmojies) {
+                    accountInstance.getMediaDataController().loadStickersByEmojiOrName(emoji, true, true);
+                }
+            } catch (Throwable e) { FileLog.e(e); }
             dialogsLoaded[currentAccount] = true;
         }
     }

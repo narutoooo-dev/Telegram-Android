@@ -159,7 +159,7 @@ public class ApplicationLoader extends Application {
     }
 
     public static File getFilesDirFixed() {
-        for (int a = 0; a < 10; a++) {
+        for (int a = 0; a < 10 && ApplicationLoader.applicationContext != null; a++) {
             File path = ApplicationLoader.applicationContext.getFilesDir();
             if (path != null) {
                 return path;
@@ -193,8 +193,17 @@ public class ApplicationLoader extends Application {
         if (applicationInited || applicationContext == null) {
             return;
         }
-        applicationInited = true;
-        NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
+        // NOT applicationInited=true up front: if any subsystem below
+        // threw, the flag stayed set for a half-initialised process and
+        // a later LaunchActivity (Recents reopen in the same process)
+        // skipped init entirely and crashed on null controllers. Each
+        // subsystem is isolated below; the flag is set only at the end,
+        // so a failed pass can be retried by the next entry point.
+        try {
+            NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
 
         try {
             LocaleController.getInstance(); //TODO improve
@@ -247,36 +256,70 @@ public class ApplicationLoader extends Application {
             e.printStackTrace();
         }
 
-        SharedConfig.loadConfig();
-        SharedPrefsHelper.init(applicationContext);
+        // Each cold-start subsystem is isolated: one corrupt account
+        // cache / controller must not take the whole process (and the
+        // signed-in session) down at splash on every reopen. Failures
+        // are logged, never silent; the original screens still open
+        // and the Flash layer rebuilds dialogs/self from the server.
+        try {
+            SharedConfig.loadConfig();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        try {
+            SharedPrefsHelper.init(applicationContext);
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
         for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) { //TODO improve account
-            UserConfig.getInstance(a).loadConfig();
-            MessagesController.getInstance(a);
-            if (a == 0) {
-                SharedConfig.pushStringStatus = "__FIREBASE_GENERATING_SINCE_" + ConnectionsManager.getInstance(a).getCurrentTime() + "__";
-            } else {
-                ConnectionsManager.getInstance(a);
-            }
-            TLRPC.User user = UserConfig.getInstance(a).getCurrentUser();
-            if (user != null) {
-                MessagesController.getInstance(a).putUser(user, true);
-                SendMessagesHelper.getInstance(a).checkUnsentMessages();
-                FeedReports.resume(a);
+            try {
+                UserConfig.getInstance(a).loadConfig();
+                MessagesController.getInstance(a);
+                if (a == 0) {
+                    SharedConfig.pushStringStatus = "__FIREBASE_GENERATING_SINCE_" + ConnectionsManager.getInstance(a).getCurrentTime() + "__";
+                } else {
+                    ConnectionsManager.getInstance(a);
+                }
+                TLRPC.User user = UserConfig.getInstance(a).getCurrentUser();
+                if (user != null) {
+                    MessagesController.getInstance(a).putUser(user, true);
+                    SendMessagesHelper.getInstance(a).checkUnsentMessages();
+                    FeedReports.resume(a);
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
             }
         }
 
-        ApplicationLoader app = (ApplicationLoader) ApplicationLoader.applicationContext;
-        app.initPushServices();
+        try {
+            ApplicationLoader app = (ApplicationLoader) ApplicationLoader.applicationContext;
+            app.initPushServices();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("app initied");
         }
 
-        MediaController.getInstance();
-        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) { //TODO improve account
-            ContactsController.getInstance(a).checkAppAccount();
-            DownloadController.getInstance(a);
+        try {
+            MediaController.getInstance();
+        } catch (Throwable e) {
+            FileLog.e(e);
         }
-        BillingController.getInstance().startConnection();
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) { //TODO improve account
+            try {
+                ContactsController.getInstance(a).checkAppAccount();
+                DownloadController.getInstance(a);
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        }
+        try {
+            BillingController.getInstance().startConnection();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        applicationInited = true;
         // HTML widgets: the isolated engine's process up front, after the app's own start, so that a widget's first
         // frame does not wait for it.
         AndroidUtilities.runOnUIThread(() -> Utilities.globalQueue.postRunnable(() -> {
@@ -377,8 +420,18 @@ public class ApplicationLoader extends Application {
 
         AndroidUtilities.runOnUIThread(ApplicationLoader::startPushService);
 
-        LauncherIconController.tryFixLauncherIconIfNeeded();
-        ProxyRotationController.init();
+        // Optional startup fixups: a corrupt launcher-icon/proxy pref
+        // must never kill Application.onCreate (splash -> exit loop).
+        try {
+            LauncherIconController.tryFixLauncherIconIfNeeded();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        try {
+            ProxyRotationController.init();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
 
         //if (BuildConfig.DEBUG_PRIVATE_VERSION) {
         //    Choreographer60FpsContent.getInstance().addFrameCallback(debugEverySecondChecks, 1);
@@ -390,12 +443,30 @@ public class ApplicationLoader extends Application {
     });
 
     public static void startPushService() {
-        SharedPreferences preferences = MessagesController.getGlobalNotificationsSettings();
         boolean enabled;
-        if (preferences.contains("pushService")) {
-            enabled = preferences.getBoolean("pushService", true);
-        } else {
-            enabled = MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("keepAliveService", false);
+        try {
+            SharedPreferences preferences = MessagesController.getGlobalNotificationsSettings();
+            if (preferences.contains("pushService")) {
+                try {
+                    enabled = preferences.getBoolean("pushService", true);
+                } catch (Exception e) {
+                    FileLog.e(e);
+                    preferences.edit().remove("pushService").apply();
+                    enabled = true;
+                }
+            } else {
+                try {
+                    enabled = MessagesController.getMainSettings(
+                            UserConfig.clampAccount(UserConfig.selectedAccount))
+                            .getBoolean("keepAliveService", false);
+                } catch (Exception e) {
+                    FileLog.e(e);
+                    enabled = false;
+                }
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return;
         }
         if (enabled) {
             try {
@@ -751,3 +822,4 @@ public class ApplicationLoader extends Application {
         return null;
     }
 }
+

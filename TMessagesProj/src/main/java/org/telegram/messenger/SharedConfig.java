@@ -509,6 +509,37 @@ public class SharedConfig {
         return value;
     }
 
+    // Same cold-start poison as UserConfig: a type-drifted pref threw
+    // ClassCastException out of loadConfig (called unguarded from
+    // ApplicationLoader.postInitApplication), configLoaded stayed false,
+    // and every reopen died at splash. Quarantine only the wrong-typed
+    // key, keep every other setting/session/chat untouched.
+    private static int prefInt(SharedPreferences p, String k, int d) {
+        try { return p.getInt(k, d); }
+        catch (Exception e) { FileLog.e(e); p.edit().remove(k).apply(); return d; }
+    }
+    private static long prefLong(SharedPreferences p, String k, long d) {
+        try { return p.getLong(k, d); }
+        catch (Exception e) { FileLog.e(e); p.edit().remove(k).apply(); return d; }
+    }
+    private static boolean prefBool(SharedPreferences p, String k, boolean d) {
+        try { return p.getBoolean(k, d); }
+        catch (Exception e) { FileLog.e(e); p.edit().remove(k).apply(); return d; }
+    }
+    private static String prefString(SharedPreferences p, String k, String d) {
+        try { return p.getString(k, d); }
+        catch (Exception e) { FileLog.e(e); p.edit().remove(k).apply(); return d; }
+    }
+    private static byte[] prefBase64(SharedPreferences p, String k) {
+        String v = prefString(p, k, null);
+        if (TextUtils.isEmpty(v)) return null;
+        try { return Base64.decode(v, Base64.DEFAULT); }
+        catch (Exception e) {
+            // Corrupt blob: quarantine only this key, never crash-loop.
+            FileLog.e(e); p.edit().remove(k).apply(); return null;
+        }
+    }
+
     public static void loadConfig() {
         synchronized (sync) {
             if (configLoaded || ApplicationLoader.applicationContext == null) {
@@ -518,47 +549,43 @@ public class SharedConfig {
             BackgroundActivityPrefs.prefs = ApplicationLoader.applicationContext.getSharedPreferences("background_activity", Context.MODE_PRIVATE);
 
             SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences("userconfing", Context.MODE_PRIVATE);
-            saveIncomingPhotos = preferences.getBoolean("saveIncomingPhotos", false);
-            passcodeHash = preferences.getString("passcodeHash1", "");
-            appLocked = preferences.getBoolean("appLocked", false);
-            passcodeType = preferences.getInt("passcodeType", 0);
-            passcodeRetryInMs = preferences.getLong("passcodeRetryInMs", 0);
-            lastUptimeMillis = preferences.getLong("lastUptimeMillis", 0);
-            badPasscodeTries = preferences.getInt("badPasscodeTries", 0);
-            autoLockIn = preferences.getInt("autoLockIn", 60 * 60);
-            lastPauseTime = preferences.getInt("lastPauseTime", 0);
-            useFingerprintLock = preferences.getBoolean("useFingerprint", true);
-            walletUseFingerprintLock = preferences.getBoolean("walletUseFingerprintLock", true);
-            allowScreenCapture = preferences.getBoolean("allowScreenCapture", false);
-            lastLocalId = preferences.getInt("lastLocalId", -210000);
-            pushString = preferences.getString("pushString2", "");
-            pushType = preferences.getInt("pushType", PushListenerController.PUSH_TYPE_FIREBASE);
-            pushStatSent = preferences.getBoolean("pushStatSent", false);
-            passportConfigJson = preferences.getString("passportConfigJson", "");
-            passportConfigHash = preferences.getInt("passportConfigHash", 0);
-            storageCacheDir = preferences.getString("storageCacheDir", null);
-            proxyRotationEnabled = preferences.getBoolean("proxyRotationEnabled", false);
-            proxyRotationTimeout = preferences.getInt("proxyRotationTimeout", ProxyRotationController.DEFAULT_TIMEOUT_INDEX);
-            String authKeyString = preferences.getString("pushAuthKey", null);
-            if (!TextUtils.isEmpty(authKeyString)) {
-                pushAuthKey = Base64.decode(authKeyString, Base64.DEFAULT);
-            }
+            saveIncomingPhotos = prefBool(preferences, "saveIncomingPhotos", false);
+            passcodeHash = prefString(preferences, "passcodeHash1", "");
+            appLocked = prefBool(preferences, "appLocked", false);
+            passcodeType = prefInt(preferences, "passcodeType", 0);
+            passcodeRetryInMs = prefLong(preferences, "passcodeRetryInMs", 0);
+            lastUptimeMillis = prefLong(preferences, "lastUptimeMillis", 0);
+            badPasscodeTries = prefInt(preferences, "badPasscodeTries", 0);
+            autoLockIn = prefInt(preferences, "autoLockIn", 60 * 60);
+            lastPauseTime = prefInt(preferences, "lastPauseTime", 0);
+            useFingerprintLock = prefBool(preferences, "useFingerprint", true);
+            walletUseFingerprintLock = prefBool(preferences, "walletUseFingerprintLock", true);
+            allowScreenCapture = prefBool(preferences, "allowScreenCapture", false);
+            lastLocalId = prefInt(preferences, "lastLocalId", -210000);
+            pushString = prefString(preferences, "pushString2", "");
+            pushType = prefInt(preferences, "pushType", PushListenerController.PUSH_TYPE_FIREBASE);
+            pushStatSent = prefBool(preferences, "pushStatSent", false);
+            passportConfigJson = prefString(preferences, "passportConfigJson", "");
+            passportConfigHash = prefInt(preferences, "passportConfigHash", 0);
+            storageCacheDir = prefString(preferences, "storageCacheDir", null);
+            proxyRotationEnabled = prefBool(preferences, "proxyRotationEnabled", false);
+            proxyRotationTimeout = prefInt(preferences, "proxyRotationTimeout", ProxyRotationController.DEFAULT_TIMEOUT_INDEX);
+            pushAuthKey = prefBase64(preferences, "pushAuthKey");
 
+            if (passcodeHash == null) passcodeHash = "";
+            if (pushString == null) pushString = "";
+            if (passportConfigJson == null) passportConfigJson = "";
             if (passcodeHash.length() > 0 && lastPauseTime == 0) {
                 lastPauseTime = (int) (SystemClock.elapsedRealtime() / 1000 - 60 * 10);
             }
 
-            String passcodeSaltString = preferences.getString("passcodeSalt", "");
-            if (passcodeSaltString.length() > 0) {
-                passcodeSalt = Base64.decode(passcodeSaltString, Base64.DEFAULT);
-            } else {
-                passcodeSalt = new byte[0];
-            }
-            lastUpdateCheckTime = preferences.getLong("appUpdateCheckTime", System.currentTimeMillis());
+            byte[] salt = prefBase64(preferences, "passcodeSalt");
+            passcodeSalt = salt != null ? salt : new byte[0];
+            lastUpdateCheckTime = prefLong(preferences, "appUpdateCheckTime", System.currentTimeMillis());
             try {
-                String update = preferences.getString("appUpdate", null);
+                String update = prefString(preferences, "appUpdate", null);
                 if (update != null) {
-                    pendingAppUpdateBuildVersion = preferences.getInt("appUpdateBuild", buildVersion());
+                    pendingAppUpdateBuildVersion = prefInt(preferences, "appUpdateBuild", buildVersion());
                     byte[] arr = Base64.decode(update, Base64.DEFAULT);
                     if (arr != null) {
                         SerializedData data = new SerializedData(arr);
@@ -590,104 +617,117 @@ public class SharedConfig {
                 }
             } catch (Exception e) {
                 FileLog.e(e);
+                pendingAppUpdate = null;
+                preferences.edit().remove("appUpdate").remove("appUpdateBuild").apply();
             }
 
             preferences = ApplicationLoader.applicationContext.getSharedPreferences("mainconfig", Activity.MODE_PRIVATE);
-            SaveToGallerySettingsHelper.load(preferences);
-            mapPreviewType = preferences.getInt("mapPreviewType", 2);
-            searchEngineType = preferences.getInt("searchEngineType", 0);
-            raiseToListen = preferences.getBoolean("raise_to_listen", true);
-            raiseToSpeak = preferences.getBoolean("raise_to_speak", false);
-            nextMediaTap = preferences.getBoolean("next_media_on_tap", true);
-            recordViaSco = preferences.getBoolean("record_via_sco", false);
-            adaptableColorInBrowser = preferences.getBoolean("adaptableBrowser", false);
-            onlyLocalInstantView = preferences.getBoolean("onlyLocalInstantView", BuildVars.DEBUG_PRIVATE_VERSION);
-            directShare = preferences.getBoolean("direct_share", true);
-            shuffleMusic = preferences.getBoolean("shuffleMusic", false);
-            playOrderReversed = !shuffleMusic && preferences.getBoolean("playOrderReversed", false);
-            inappCamera = preferences.getBoolean("inappCamera", true);
+            try { SaveToGallerySettingsHelper.load(preferences); }
+            catch (Exception e) { FileLog.e(e); }
+            mapPreviewType = prefInt(preferences, "mapPreviewType", 2);
+            searchEngineType = prefInt(preferences, "searchEngineType", 0);
+            raiseToListen = prefBool(preferences, "raise_to_listen", true);
+            raiseToSpeak = prefBool(preferences, "raise_to_speak", false);
+            nextMediaTap = prefBool(preferences, "next_media_on_tap", true);
+            recordViaSco = prefBool(preferences, "record_via_sco", false);
+            adaptableColorInBrowser = prefBool(preferences, "adaptableBrowser", false);
+            onlyLocalInstantView = prefBool(preferences, "onlyLocalInstantView", BuildVars.DEBUG_PRIVATE_VERSION);
+            directShare = prefBool(preferences, "direct_share", true);
+            shuffleMusic = prefBool(preferences, "shuffleMusic", false);
+            playOrderReversed = !shuffleMusic && prefBool(preferences, "playOrderReversed", false);
+            inappCamera = prefBool(preferences, "inappCamera", true);
             hasCameraCache = preferences.contains("cameraCache");
-            repeatMode = preferences.getInt("repeatMode", 0);
-            fontSize = preferences.getInt("fons_size", AndroidUtilities.isTablet() && !AndroidUtilities.isFold() ? 18 : 16);
+            repeatMode = prefInt(preferences, "repeatMode", 0);
+            fontSize = prefInt(preferences, "fons_size", AndroidUtilities.isTablet() && !AndroidUtilities.isFold() ? 18 : 16);
             fontSizeIsDefault = !preferences.contains("fons_size");
-            bubbleRadius = preferences.getInt("bubbleRadius", 17);
-            ivFontSize = preferences.getInt("iv_font_size", fontSize);
-            allowBigEmoji = preferences.getBoolean("allowBigEmoji", true);
-            useSystemEmoji = preferences.getBoolean("useSystemEmoji", false);
-            useSystemBoldFont = preferences.getBoolean("useSystemBoldFont", false);
-            forceForumTabs = preferences.getBoolean("forceForumTabs", false);
-            profileNewDesign = preferences.getBoolean("profileNewDesign", false);
-            frameMetricsEnabled = preferences.getBoolean("frameMetricsEnabled", false);
+            bubbleRadius = prefInt(preferences, "bubbleRadius", 17);
+            ivFontSize = prefInt(preferences, "iv_font_size", fontSize);
+            allowBigEmoji = prefBool(preferences, "allowBigEmoji", true);
+            useSystemEmoji = prefBool(preferences, "useSystemEmoji", false);
+            useSystemBoldFont = prefBool(preferences, "useSystemBoldFont", false);
+            forceForumTabs = prefBool(preferences, "forceForumTabs", false);
+            profileNewDesign = prefBool(preferences, "profileNewDesign", false);
+            frameMetricsEnabled = prefBool(preferences, "frameMetricsEnabled", false);
             if (useSystemBoldFont) {
                 AndroidUtilities.mediumTypeface = null;
             }
-            streamMedia = preferences.getBoolean("streamMedia", true);
-            saveStreamMedia = preferences.getBoolean("saveStreamMedia", true);
-            pauseMusicOnRecord = preferences.getBoolean("pauseMusicOnRecord", true);
-            pauseMusicOnMedia = preferences.getBoolean("pauseMusicOnMedia", false);
+            streamMedia = prefBool(preferences, "streamMedia", true);
+            saveStreamMedia = prefBool(preferences, "saveStreamMedia", true);
+            pauseMusicOnRecord = prefBool(preferences, "pauseMusicOnRecord", true);
+            pauseMusicOnMedia = prefBool(preferences, "pauseMusicOnMedia", false);
             // compact mode is still in development: private beta only
-            compactMode = preferences.getBoolean("compactMode", false);
-            forceDisableTabletMode = preferences.getBoolean("forceDisableTabletMode", false);
-            streamAllVideo = preferences.getBoolean("streamAllVideo", BuildVars.DEBUG_VERSION);
-            streamMkv = preferences.getBoolean("streamMkv", false);
-            suggestStickers = preferences.getInt("suggestStickers", 0);
-            suggestAnimatedEmoji = preferences.getBoolean("suggestAnimatedEmoji", true);
-            overrideDevicePerformanceClass = preferences.getInt("overrideDevicePerformanceClass", -1);
-            devicePerformanceClass = preferences.getInt("devicePerformanceClass", -1);
-            sortContactsByName = preferences.getBoolean("sortContactsByName", false);
-            sortFilesByName = preferences.getBoolean("sortFilesByName", false);
-            noSoundHintShowed = preferences.getBoolean("noSoundHintShowed", false);
-            directShareHash = preferences.getString("directShareHash2", null);
-            useThreeLinesLayout = preferences.getBoolean("useThreeLinesLayout", false);
-            archiveHidden = preferences.getBoolean("archiveHidden", false);
-            distanceSystemType = preferences.getInt("distanceSystemType", 0);
-            keepMedia = preferences.getInt("keep_media", CacheByChatsController.KEEP_MEDIA_ONE_MONTH);
-            debugWebView = preferences.getBoolean("debugWebView", false);
-            widgetStaticLayers = preferences.getBoolean("widgetStaticLayers", true);
-            lastKeepMediaCheckTime = preferences.getInt("lastKeepMediaCheckTime", 0);
-            lastLogsCheckTime = preferences.getInt("lastLogsCheckTime", 0);
-            searchMessagesAsListUsed = preferences.getBoolean("searchMessagesAsListUsed", false);
-            stickersReorderingHintUsed = preferences.getBoolean("stickersReorderingHintUsed", false);
-            storyReactionsLongPressHint = preferences.getBoolean("storyReactionsLongPressHint", false);
-            storiesIntroShown = preferences.getBoolean("storiesIntroShown", false);
-            textSelectionHintShows = preferences.getInt("textSelectionHintShows", 0);
-            scheduledOrNoSoundHintShows = preferences.getInt("scheduledOrNoSoundHintShows", 0);
-            scheduledOrNoSoundHintSeenAt = preferences.getLong("scheduledOrNoSoundHintSeenAt", 0);
-            scheduledHintShows = preferences.getInt("scheduledHintShows", 0);
-            scheduledHintSeenAt = preferences.getLong("scheduledHintSeenAt", 0);
-            forwardingOptionsHintShown = preferences.getBoolean("forwardingOptionsHintShown", false);
-            replyingOptionsHintShown = preferences.getBoolean("replyingOptionsHintShown", false);
-            lockRecordAudioVideoHint = preferences.getInt("lockRecordAudioVideoHint", 0);
-            disableVoiceAudioEffects = preferences.getBoolean("disableVoiceAudioEffects", false);
-            noiseSupression = preferences.getBoolean("noiseSupression", false);
-            chatSwipeAction = preferences.getInt("ChatSwipeAction", -1);
-            messageSeenHintCount = preferences.getInt("messageSeenCount", 3);
-            emojiInteractionsHintCount = preferences.getInt("emojiInteractionsHintCount", 3);
-            dayNightThemeSwitchHintCount = preferences.getInt("dayNightThemeSwitchHintCount", 3);
-            stealthModeSendMessageConfirm = preferences.getInt("stealthModeSendMessageConfirm", 2);
-            mediaColumnsCount = preferences.getInt("mediaColumnsCount", 3);
-            storiesColumnsCount = preferences.getInt("storiesColumnsCount", 3);
-            fastScrollHintCount = preferences.getInt("fastScrollHintCount", 3);
-            dontAskManageStorage = preferences.getBoolean("dontAskManageStorage", false);
-            hasEmailLogin = preferences.getBoolean("hasEmailLogin", false);
-            isFloatingDebugActive = preferences.getBoolean("floatingDebugActive", false);
-            updateStickersOrderOnSend = preferences.getBoolean("updateStickersOrderOnSend", true);
-            dayNightWallpaperSwitchHint = preferences.getInt("dayNightWallpaperSwitchHint", 0);
-            useSurfaceInStories = preferences.getBoolean("useSurfaceInStories", Build.VERSION.SDK_INT >= 30);
-            payByInvoice = preferences.getBoolean("payByInvoice", false);
-            photoViewerBlur = preferences.getBoolean("photoViewerBlur", true);
-            multipleReactionsPromoShowed = preferences.getBoolean("multipleReactionsPromoShowed", false);
-            callEncryptionHintDisplayedCount = preferences.getInt("callEncryptionHintDisplayedCount", 0);
-            debugVideoQualities = preferences.getBoolean("debugVideoQualities", false);
-            debugViewMetrics = preferences.getBoolean("debugViewMetrics", false);
-            photoHighQualityDefault = preferences.getBoolean("photoHighQualityDefault", false);
-            photoLiveDefault = preferences.getBoolean("photoLiveDefault", false);
+            compactMode = prefBool(preferences, "compactMode", false);
+            forceDisableTabletMode = prefBool(preferences, "forceDisableTabletMode", false);
+            streamAllVideo = prefBool(preferences, "streamAllVideo", BuildVars.DEBUG_VERSION);
+            streamMkv = prefBool(preferences, "streamMkv", false);
+            suggestStickers = prefInt(preferences, "suggestStickers", 0);
+            suggestAnimatedEmoji = prefBool(preferences, "suggestAnimatedEmoji", true);
+            overrideDevicePerformanceClass = prefInt(preferences, "overrideDevicePerformanceClass", -1);
+            devicePerformanceClass = prefInt(preferences, "devicePerformanceClass", -1);
+            sortContactsByName = prefBool(preferences, "sortContactsByName", false);
+            sortFilesByName = prefBool(preferences, "sortFilesByName", false);
+            noSoundHintShowed = prefBool(preferences, "noSoundHintShowed", false);
+            directShareHash = prefString(preferences, "directShareHash2", null);
+            useThreeLinesLayout = prefBool(preferences, "useThreeLinesLayout", false);
+            archiveHidden = prefBool(preferences, "archiveHidden", false);
+            distanceSystemType = prefInt(preferences, "distanceSystemType", 0);
+            keepMedia = prefInt(preferences, "keep_media", CacheByChatsController.KEEP_MEDIA_ONE_MONTH);
+            debugWebView = prefBool(preferences, "debugWebView", false);
+            widgetStaticLayers = prefBool(preferences, "widgetStaticLayers", true);
+            lastKeepMediaCheckTime = prefInt(preferences, "lastKeepMediaCheckTime", 0);
+            lastLogsCheckTime = prefInt(preferences, "lastLogsCheckTime", 0);
+            searchMessagesAsListUsed = prefBool(preferences, "searchMessagesAsListUsed", false);
+            stickersReorderingHintUsed = prefBool(preferences, "stickersReorderingHintUsed", false);
+            storyReactionsLongPressHint = prefBool(preferences, "storyReactionsLongPressHint", false);
+            storiesIntroShown = prefBool(preferences, "storiesIntroShown", false);
+            textSelectionHintShows = prefInt(preferences, "textSelectionHintShows", 0);
+            scheduledOrNoSoundHintShows = prefInt(preferences, "scheduledOrNoSoundHintShows", 0);
+            scheduledOrNoSoundHintSeenAt = prefLong(preferences, "scheduledOrNoSoundHintSeenAt", 0);
+            scheduledHintShows = prefInt(preferences, "scheduledHintShows", 0);
+            scheduledHintSeenAt = prefLong(preferences, "scheduledHintSeenAt", 0);
+            forwardingOptionsHintShown = prefBool(preferences, "forwardingOptionsHintShown", false);
+            replyingOptionsHintShown = prefBool(preferences, "replyingOptionsHintShown", false);
+            lockRecordAudioVideoHint = prefInt(preferences, "lockRecordAudioVideoHint", 0);
+            disableVoiceAudioEffects = prefBool(preferences, "disableVoiceAudioEffects", false);
+            noiseSupression = prefBool(preferences, "noiseSupression", false);
+            chatSwipeAction = prefInt(preferences, "ChatSwipeAction", -1);
+            messageSeenHintCount = prefInt(preferences, "messageSeenCount", 3);
+            emojiInteractionsHintCount = prefInt(preferences, "emojiInteractionsHintCount", 3);
+            dayNightThemeSwitchHintCount = prefInt(preferences, "dayNightThemeSwitchHintCount", 3);
+            stealthModeSendMessageConfirm = prefInt(preferences, "stealthModeSendMessageConfirm", 2);
+            mediaColumnsCount = prefInt(preferences, "mediaColumnsCount", 3);
+            storiesColumnsCount = prefInt(preferences, "storiesColumnsCount", 3);
+            fastScrollHintCount = prefInt(preferences, "fastScrollHintCount", 3);
+            dontAskManageStorage = prefBool(preferences, "dontAskManageStorage", false);
+            hasEmailLogin = prefBool(preferences, "hasEmailLogin", false);
+            isFloatingDebugActive = prefBool(preferences, "floatingDebugActive", false);
+            updateStickersOrderOnSend = prefBool(preferences, "updateStickersOrderOnSend", true);
+            dayNightWallpaperSwitchHint = prefInt(preferences, "dayNightWallpaperSwitchHint", 0);
+            useSurfaceInStories = prefBool(preferences, "useSurfaceInStories", Build.VERSION.SDK_INT >= 30);
+            payByInvoice = prefBool(preferences, "payByInvoice", false);
+            photoViewerBlur = prefBool(preferences, "photoViewerBlur", true);
+            multipleReactionsPromoShowed = prefBool(preferences, "multipleReactionsPromoShowed", false);
+            callEncryptionHintDisplayedCount = prefInt(preferences, "callEncryptionHintDisplayedCount", 0);
+            debugVideoQualities = prefBool(preferences, "debugVideoQualities", false);
+            debugViewMetrics = prefBool(preferences, "debugViewMetrics", false);
+            photoHighQualityDefault = prefBool(preferences, "photoHighQualityDefault", false);
+            photoLiveDefault = prefBool(preferences, "photoLiveDefault", false);
 
             loadDebugConfig(preferences);
 
             preferences = ApplicationLoader.applicationContext.getSharedPreferences("Notifications", Activity.MODE_PRIVATE);
-            showNotificationsForAllAccounts = preferences.getBoolean("AllAccounts", true);
+            showNotificationsForAllAccounts = prefBool(preferences, "AllAccounts", true);
 
+            // Poisoned numeric settings (0/huge from a desynced write)
+            // crash first-frame layout/division; clamp to the ranges
+            // the original settings screens themselves allow.
+            if (fontSize < 12 || fontSize > 30) fontSize = 16;
+            if (ivFontSize < 12 || ivFontSize > 30) ivFontSize = fontSize;
+            if (bubbleRadius < 0 || bubbleRadius > 30) bubbleRadius = 17;
+            if (mediaColumnsCount < 1 || mediaColumnsCount > 8) mediaColumnsCount = 3;
+            if (storiesColumnsCount < 1 || storiesColumnsCount > 8) storiesColumnsCount = 3;
+            if (passcodeType < 0 || passcodeType > 2) passcodeType = 0;
+            if (autoLockIn < 0) autoLockIn = 60 * 60;
             configLoaded = true;
         }
     }
@@ -704,8 +744,8 @@ public class SharedConfig {
     public static void updateTabletConfig() {
         if (fontSizeIsDefault) {
             SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences("mainconfig", Activity.MODE_PRIVATE);
-            fontSize = preferences.getInt("fons_size", AndroidUtilities.isTablet() && !AndroidUtilities.isFold() ? 18 : 16);
-            ivFontSize = preferences.getInt("iv_font_size", fontSize);
+            fontSize = prefInt(preferences, "fons_size", AndroidUtilities.isTablet() && !AndroidUtilities.isFold() ? 18 : 16);
+            ivFontSize = prefInt(preferences, "iv_font_size", fontSize);
         }
     }
 
@@ -1424,10 +1464,10 @@ public class SharedConfig {
         final SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences("mainconfig", Activity.MODE_PRIVATE);
         final ProxySettings proxySettings = ProxySettings.fromSharedPreferences(preferences);
 
-        proxyListLoaded = true;
         proxyList.clear();
         currentProxy = null;
-        String list = preferences.getString("proxy_list", null);
+        String list = prefString(preferences, "proxy_list", null);
+        try {
         if (!TextUtils.isEmpty(list)) {
             byte[] bytes = Base64.decode(list, Base64.DEFAULT);
             SerializedData data = new SerializedData(bytes);
@@ -1463,6 +1503,16 @@ public class SharedConfig {
             }
             data.cleanup();
         }
+        } catch (Exception e) {
+            // Corrupt proxy blob must not crash every cold start
+            // (ProxyRotationController.init runs in Application.onCreate).
+            // Quarantine only proxy_list; account/session/chats untouched.
+            FileLog.e(e);
+            preferences.edit().remove("proxy_list").apply();
+            proxyList.clear();
+            currentProxy = null;
+        }
+        proxyListLoaded = true;
         if (currentProxy == null && proxySettings.isValid()) {
             ProxyInfo info = currentProxy = new ProxyInfo(proxySettings);
             proxyList.add(0, info);
@@ -1511,7 +1561,7 @@ public class SharedConfig {
     }
 
     public static boolean isProxyEnabled() {
-        return MessagesController.getGlobalMainSettings().getBoolean("proxy_enabled", false) && currentProxy != null;
+        return prefBool(MessagesController.getGlobalMainSettings(), "proxy_enabled", false) && currentProxy != null;
     }
 
     public static void deleteProxy(ProxyInfo proxyInfo) {
@@ -1832,7 +1882,7 @@ public class SharedConfig {
     public static boolean drawActionBarShadow = true;
 
     private static void loadDebugConfig(SharedPreferences preferences) {
-        drawActionBarShadow = preferences.getBoolean("drawActionBarShadow", true);
+        drawActionBarShadow = prefBool(preferences, "drawActionBarShadow", true);
     }
 
     public static void saveDebugConfig() {
@@ -1843,3 +1893,4 @@ public class SharedConfig {
 
 
 }
+

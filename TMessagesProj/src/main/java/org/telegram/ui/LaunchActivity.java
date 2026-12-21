@@ -416,9 +416,19 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
 
         instance = this;
-        ApplicationLoader.postInitApplication();
+        // Cold start/Recents/process-death all enter here: one corrupt
+        // cache in post-init must not exit at splash every reopen.
+        // Subsystems are isolated inside postInitApplication; logged
+        // here, original UI still opens (session never wiped here).
+        try {
+            ApplicationLoader.postInitApplication();
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
         AndroidUtilities.checkDisplaySize(this, getResources().getConfiguration());
-        currentAccount = UserConfig.selectedAccount;
+        currentAccount = UserConfig.clampAccount(UserConfig.selectedAccount);
+        UserConfig.selectedAccount = currentAccount;
         if (BuildVars.DEBUG_VERSION || BuildVars.DEBUG_PRIVATE_VERSION) {
             registerDebugThemeReceiver();
         }
@@ -458,8 +468,13 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         if (Build.VERSION.SDK_INT >= 24) {
             AndroidUtilities.isInMultiwindow = isInMultiWindowMode();
         }
-        Theme.createCommonChatResources();
-        Theme.createDialogsResources(this);
+        try {
+            Theme.createCommonChatResources();
+            Theme.createDialogsResources(this);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
         if (SharedConfig.passcodeHash.length() != 0 && SharedConfig.appLocked) {
             SharedConfig.lastPauseTime = (int) (SystemClock.elapsedRealtime() / 1000);
         }
@@ -539,7 +554,11 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             }
         });
         actionBarLayout.setDelegate(this);
-        Theme.loadWallpaper(true);
+        try { Theme.loadWallpaper(true); }
+        catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
 
         checkCurrentAccount();
         updateCurrentConnectionState(currentAccount);
@@ -607,6 +626,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                                 }
                                 break;
                             case "settings": {
+                                if (args == null) args = new Bundle();
                                 args.putLong("user_id", UserConfig.getInstance(currentAccount).clientUserId);
                                 ProfileActivity settings = new ProfileActivity(args);
                                 actionBarLayout.addFragmentToStack(settings);
@@ -650,13 +670,23 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                         }
                     }
                 }
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                // Saved fragment/chat restore: drop only the restore,
+                // keep the main fragment already on the stack.
+                if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
                 FileLog.e(e);
             }
         }
         checkLayout();
         checkSystemBarColors();
-        handleIntent(getIntent(), false, savedInstanceState != null, false, null, true, true);
+        try {
+            handleIntent(getIntent(), false, savedInstanceState != null, false, null, true, true);
+        } catch (Throwable e) {
+            // Notification/deep-link entry: malformed intent lands on
+            // the main screen, never exits at splash.
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
         try {
             String os1 = Build.DISPLAY;
             String os2 = Build.USER;
@@ -1352,7 +1382,8 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             observersGroup = null;
         }
 
-        currentAccount = UserConfig.selectedAccount;
+        currentAccount = UserConfig.clampAccount(UserConfig.selectedAccount);
+        UserConfig.selectedAccount = currentAccount;
         observersGroup = NotificationCenter.getInstance(currentAccount)
             .createObserversGroup(this)
             .add(NotificationCenter.openBoostForUsersDialog)
@@ -6332,14 +6363,22 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         // configuration first) while this activity's layouts are still the old ones: switch them before opening anything
         invalidateTabletMode();
         checkLayout();
-        handleIntent(intent, true, false, false, null, true, true);
+        try { handleIntent(intent, true, false, false, null, true, true); }
+        catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
     }
 
     public void onNewIntent(Intent intent, Browser.Progress progress) {
         super.onNewIntent(intent);
         invalidateTabletMode();
         checkLayout();
-        handleIntent(intent, true, false, false, progress, true, false);
+        try { handleIntent(intent, true, false, false, progress, true, false); }
+        catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
     }
 
     @Override
@@ -9588,5 +9627,6 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 }
+
 
 
