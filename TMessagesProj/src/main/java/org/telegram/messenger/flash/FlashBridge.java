@@ -1677,15 +1677,51 @@ public final class FlashBridge {
                             pendingSessionId = r.optString("session_id", "");
                             pendingCode = r.optString("code", "");
                             String bot = r.optString("bot_username", "");
+                            // Verification bot lives on ORIGINAL Telegram:
+                            // pin the intent to its package so Android
+                            // never shows a chooser (browser / this app /
+                            // Flash Admin also claimed t.me). Only when
+                            // original Telegram is absent fall back to a
+                            // plain https intent (browser/chooser then).
+                            // Polling below is untouched either way.
+                            String botUrl = "https://t.me/" + bot
+                                    + "?start=" + pendingCode;
+                            boolean opened = false;
                             try {
                                 android.content.Intent intent = new android.content.Intent(
                                         android.content.Intent.ACTION_VIEW,
-                                        android.net.Uri.parse("https://t.me/" + bot
-                                                + "?start=" + pendingCode));
+                                        android.net.Uri.parse("tg://resolve?domain=" + bot
+                                                + "&start=" + pendingCode));
+                                intent.setPackage("org.telegram.messenger");
                                 intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
                                 ApplicationLoader.applicationContext.startActivity(intent);
+                                opened = true;
                             } catch (Exception e) {
                                 FileLog.e(e);
+                            }
+                            if (!opened) {
+                                try {
+                                    android.content.Intent intent = new android.content.Intent(
+                                            android.content.Intent.ACTION_VIEW,
+                                            android.net.Uri.parse(botUrl));
+                                    intent.setPackage("org.telegram.messenger");
+                                    intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                    ApplicationLoader.applicationContext.startActivity(intent);
+                                    opened = true;
+                                } catch (Exception e) {
+                                    FileLog.e(e);
+                                }
+                            }
+                            if (!opened) {
+                                try {
+                                    android.content.Intent intent = new android.content.Intent(
+                                            android.content.Intent.ACTION_VIEW,
+                                            android.net.Uri.parse(botUrl));
+                                    intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                    ApplicationLoader.applicationContext.startActivity(intent);
+                                } catch (Exception e) {
+                                    FileLog.e(e);
+                                }
                             }
                             TLRPC.TL_auth_sentCode res = new TLRPC.TL_auth_sentCode();
                             res.phone_code_hash = pendingSessionId;
@@ -9105,3 +9141,4 @@ public final class FlashBridge {
         }
     }
 }
+

@@ -86,6 +86,8 @@
 
     <queries>
         <package android:name="com.google.android.apps.maps"/>
+        <!-- verification bot: detect/open original Telegram directly -->
+        <package android:name="org.telegram.messenger"/>
         <intent>
             <action android:name="android.intent.action.VIEW"/>
             <data android:scheme="ton"/>
@@ -264,12 +266,6 @@
                 <action android:name="android.intent.action.VIEW"/>
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:host="telegram.me" android:scheme="http" />
-                <data android:host="telegram.me" android:scheme="https" />
-                <data android:host="telegram.dog" android:scheme="http" />
-                <data android:host="telegram.dog" android:scheme="https" />
-                <data android:host="t.me" android:scheme="http" />
-                <data android:host="t.me" android:scheme="https" />
                 <data android:host="flash.deltadev.me" android:scheme="http" />
                 <data android:host="flash.deltadev.me" android:scheme="https" />
             </intent-filter>
@@ -748,4 +744,5 @@
     </application>
 
 </manifest>
+
 

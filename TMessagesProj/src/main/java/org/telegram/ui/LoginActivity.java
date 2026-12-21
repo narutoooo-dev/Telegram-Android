@@ -340,8 +340,12 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     private Dialog permissionsShowDialog;
     private ArrayList<String> permissionsItems = new ArrayList<>();
     private ArrayList<String> permissionsShowItems = new ArrayList<>();
-    private boolean checkPermissions = true;
-    private boolean checkShowPermissions = true;
+    // Bot verification only (no SMS/flashcall/missed-call code): do not
+    // prompt for READ_CALL_LOG/CALL_PHONE/READ_PHONE_STATE during login.
+    // Autofill still works if already granted; call permissions are
+    // requested at the original call-setup moment instead.
+    private boolean checkPermissions = false;
+    private boolean checkShowPermissions = false;
     private boolean newAccount;
     private boolean syncContacts = true;
     private boolean testBackend = false;
@@ -1542,8 +1546,9 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
 
         if (needFloatingButton) {
             if (page == VIEW_PHONE_INPUT) {
-                checkPermissions = true;
-                checkShowPermissions = true;
+                // See field comment: keep login free of call-log prompts.
+                checkPermissions = false;
+                checkShowPermissions = false;
             }
             currentDoneType = DONE_TYPE_ACTION;
             showDoneButton(false, animated);
@@ -10706,3 +10711,4 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         parentLayout = null;
     }
 }
+
