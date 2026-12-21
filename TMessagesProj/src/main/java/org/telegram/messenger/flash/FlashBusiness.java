@@ -365,6 +365,7 @@ final class FlashBusiness {
                         .put("date",
                                 (int) (System.currentTimeMillis() / 1000));
                 messages.put(stored);
+                final int messageCount = messages.length();
                 biz.put("quick_replies", replies);
                 String me = FlashBridge.client().getUserId();
                 saveBiz(biz, () -> {
@@ -376,7 +377,7 @@ final class FlashBusiness {
                     TLRPC.TL_quickReply tlReply = new TLRPC.TL_quickReply();
                     tlReply.shortcut_id = stored.optInt("shortcut_id");
                     tlReply.top_message = msgId;
-                    tlReply.count = messages.length();
+                    tlReply.count = messageCount;
                     update.quick_reply = tlReply;
                     updates.updates.add(update);
                     FlashBridge.ok(cb, updates);
