@@ -2210,6 +2210,19 @@ public class MessagesStorage extends BaseController {
      * contacts and settings are untouched.
      */
     public void flashResetMessageIdentityCache() {
+        flashResetMessageIdentityCache(null);
+    }
+
+    /**
+     * @param onDone run on the storage queue AFTER the deletes, so the
+     *               caller commits its one-time flag only once the
+     *               heal actually happened (a crash before this point
+     *               retries next launch instead of stranding poison).
+     *               scheduled_messages_v2/randoms_v2 are deliberately
+     *               NOT cleared: unsent/scheduled local messages are
+     *               user data, not rebuildable cache.
+     */
+    public void flashResetMessageIdentityCache(Runnable onDone) {
         storageQueue.postRunnable(() -> {
             try {
                 String[] tables = {
@@ -2222,8 +2235,8 @@ public class MessagesStorage extends BaseController {
                         "chat_settings_v2", "polls_v2",
                         "reaction_mentions", "reaction_mentions_topics",
                         "poll_votes_mentions", "poll_votes_mentions_topics",
-                        "ephemeral_messages", "scheduled_messages_v2",
-                        "randoms_v2", "bot_keyboard", "bot_keyboard_topics",
+                        "ephemeral_messages",
+                        "bot_keyboard", "bot_keyboard_topics",
                         "media_counts_v2", "media_counts_topics"
                 };
                 for (String table : tables) {
@@ -2236,6 +2249,14 @@ public class MessagesStorage extends BaseController {
                 }
             } catch (Exception e) {
                 checkSQLException(e);
+            } finally {
+                if (onDone != null) {
+                    try {
+                        onDone.run();
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                }
             }
         });
     }
@@ -17691,6 +17712,7 @@ public class MessagesStorage extends BaseController {
     }
 
     public static void addUsersAndChatsFromMessage(TLRPC.Message message, ArrayList<Long> usersToLoad, ArrayList<Long> chatsToLoad, ArrayList<Long> emojiToLoad) {
+        if (message == null) return;
         long fromId = MessageObject.getFromChatId(message);
         if (DialogObject.isUserDialog(fromId)) {
             if (!usersToLoad.contains(fromId)) {
@@ -17742,7 +17764,7 @@ public class MessagesStorage extends BaseController {
                     chatsToLoad.add(action.community_id);
                 }
             }
-            if (!message.action.users.isEmpty()) {
+            if (message.action.users != null && !message.action.users.isEmpty()) {
                 for (int a = 0; a < message.action.users.size(); a++) {
                     Long uid = message.action.users.get(a);
                     if (!usersToLoad.contains(uid)) {
@@ -17751,7 +17773,7 @@ public class MessagesStorage extends BaseController {
                 }
             }
         }
-        if (!message.entities.isEmpty()) {
+        if (message.entities != null && !message.entities.isEmpty()) {
             for (int a = 0; a < message.entities.size(); a++) {
                 final TLRPC.MessageEntity entity = message.entities.get(a);
                 if (entity instanceof TLRPC.TL_messageEntityMentionName) {
@@ -18035,7 +18057,32 @@ public class MessagesStorage extends BaseController {
 
                         NativeByteBuffer data = cursor.byteBufferValue(4);
                         if (data != null) {
-                            TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                            TLRPC.Message message = null;
+                            try {
+                                message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                            } catch (Exception e) {
+                                FileLog.e(e);
+                            }
+                            // A desynced/corrupt cached message (null
+                            // peer, null text/entities) used to NPE in
+                            // addUsersAndChatsFromMessage/UI on EVERY
+                            // cold start: dialogs load is the first
+                            // screen after process death. Quarantine
+                            // only that cache row; the dialog stays
+                            // and the server rebuilds the message.
+                            if (message != null && (message.peer_id == null
+                                    || message.message == null
+                                    || message.entities == null)) {
+                                try {
+                                    database.executeFast(String.format(Locale.US,
+                                            "DELETE FROM messages_v2 WHERE uid = %d AND mid = %d",
+                                            dialog.id, cursor.intValue(6)))
+                                            .stepThis().dispose();
+                                } catch (Exception e) {
+                                    FileLog.e(e);
+                                }
+                                message = null;
+                            }
                             if (message != null) {
                                 message.readAttachPath(data, getUserConfig().clientUserId);
                                 data.reuse();

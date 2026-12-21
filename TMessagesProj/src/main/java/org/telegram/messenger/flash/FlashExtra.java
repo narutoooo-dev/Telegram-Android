@@ -1161,6 +1161,15 @@ final class FlashExtra {
                             full.video_calls_available = true;
                             full.stories_pinned_available = true;
                             full.display_gifts_button = true;
+                            if (profile.optBoolean("is_official", false)) {
+                                // Original profile banner row: icon +
+                                // "verified as official by the
+                                // representatives of Flash Team"
+                                // (flags2.12 on TL_userFull).
+                                full.bot_verification = FlashBridge
+                                        .officialVerification("account");
+                                full.flags2 |= 1 << 12;
+                            }
                             full.notify_settings = new TLRPC.TL_peerNotifySettings();
                             // settings serializes unconditionally in
                             // TL_userFull; leaving it null NPE'd when
@@ -1311,6 +1320,11 @@ final class FlashExtra {
                         full.common_chats_count = 0;
                         full.phone_calls_available = false;
                         full.video_calls_available = false;
+                        if (bot.optBoolean("is_official", false)) {
+                            full.bot_verification = FlashBridge
+                                    .officialVerification("account");
+                            full.flags2 |= 1 << 12;
+                        }
                         full.notify_settings = new TLRPC.TL_peerNotifySettings();
                         full.settings = new TLRPC.TL_peerSettings();
                         TL_bots.TL_botInfo info = new TL_bots.TL_botInfo();
@@ -1675,7 +1689,10 @@ final class FlashExtra {
         String botId = req.bot == null ? null
                 : FlashBridge.uuidForLong(req.bot.user_id);
         String mime = FlashFiles.mime(req.file.name, "image/jpeg");
-        String path = FlashFiles.newPath(botId != null ? botId : me,
+        // avatars RLS requires first folder = uploader uid; bot photos
+        // under <botId>/ were denied like chat photos were.
+        String path = FlashFiles.newPath(
+                botId != null ? me + "/bot-" + botId : me,
                 req.file.name, mime);
         FlashFiles.upload("avatars", path, bytes, mime, () -> {
             FlashFiles.forget(req.file);

@@ -158,23 +158,72 @@ public final class FlashRealtimeTransport {
         }, "flash-realtime").start();
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean
+            reconnectScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     private void scheduleReconnect() {
-        if (!running) return;
+        if (!running || !reconnectScheduled.compareAndSet(false, true)) {
+            return;
+        }
         int delay = backoffSeconds;
         backoffSeconds = Math.min(backoffSeconds * 2, 60);
         try {
-            scheduler.schedule(this::connect, delay, TimeUnit.SECONDS);
-        } catch (Exception ignored) {}
+            scheduler.schedule(() -> {
+                reconnectScheduled.set(false);
+                connect();
+            }, delay, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+            reconnectScheduled.set(false);
+        }
     }
+
+    private volatile String lastSentToken;
 
     private void heartbeat() {
         try {
             send(frame("phoenix", "heartbeat", new JSONObject()));
+            // Access tokens expire (~1h): without pushing the refreshed
+            // token, Realtime silently drops the subscription and live
+            // messages/receipts stop until restart (BotFather replies
+            // then only appear on re-entry). Push on change.
+            client.ensureFreshSession();
+            String token = client.getAccessToken();
+            if (token != null && !token.equals(lastSentToken)) {
+                lastSentToken = token;
+                send(frame("realtime:inbox:" + client.getUserId(),
+                        "access_token",
+                        new JSONObject().put("access_token", token)));
+                for (String chatId : joinedChats) {
+                    send(frame("realtime:chat:" + chatId, "access_token",
+                            new JSONObject().put("access_token", token)));
+                }
+            }
         } catch (Exception ignored) {}
+    }
+
+    /** A rejected join / channel error must reconnect, not sit silent:
+     *  previously phx_reply errors were ignored, so one failed join
+     *  (expired token, table not published) killed all live delivery
+     *  for the session with the socket still "open". */
+    private void reconnectAfterChannelError(String what) {
+        FileLog.e("FlashRealtime channel error: " + what);
+        FlashConnection.onRealtimeClosed();
+        try {
+            WebSocket ws = socket;
+            if (ws != null) ws.disconnect();
+        } catch (Exception ignored) {}
+        // onDisconnected schedules the reconnect; if the socket was
+        // already closed, schedule directly.
+        if (socket == null || !socket.isOpen()) {
+            scheduleReconnect();
+        }
     }
 
     private void sendJoinInbox() {
         try {
+            client.ensureFreshSession();
+            lastSentToken = client.getAccessToken();
             JSONArray changes = new JSONArray();
             for (String table : TABLES) {
                 changes.put(new JSONObject().put("event", "*")
@@ -219,6 +268,17 @@ public final class FlashRealtimeTransport {
             String event = json.optString("event");
             JSONObject payload = json.optJSONObject("payload");
             if (payload == null) return;
+            if ("phx_reply".equals(event)) {
+                if ("error".equals(payload.optString("status"))) {
+                    reconnectAfterChannelError(topic + " "
+                            + payload.optJSONObject("response"));
+                }
+                return;
+            }
+            if ("phx_error".equals(event) || "phx_close".equals(event)) {
+                reconnectAfterChannelError(topic + " " + event);
+                return;
+            }
             if ("postgres_changes".equals(event)) {
                 JSONObject data = payload.optJSONObject("data");
                 if (data == null) return;

@@ -33,6 +33,7 @@ import org.telegram.ui.Cells.ProfileSearchCell;
 import org.telegram.ui.Cells.ShadowSectionCell;
 import org.telegram.ui.Cells.TextDetailSettingsCell;
 import org.telegram.ui.Cells.TextInfoPrivacyCell;
+import org.telegram.ui.Cells.TextCheckCell;
 import org.telegram.ui.Cells.TextSettingsCell;
 import org.telegram.ui.Components.AvatarDrawable;
 import org.telegram.ui.Components.BackupImageView;
@@ -119,8 +120,10 @@ public class MainActivity extends Activity {
         token = store.get("token");
         refreshToken = store.get("refresh");
         // Migrate legacy plaintext tokens to Keystore ciphertext so the
-        // update itself does not log the admin out.
-        if (token != null || refreshToken != null) saveSession(token, refreshToken);
+        // update itself does not log the admin out. Only on a complete
+        // read: saveSession writes null as removal, so a partial read
+        // must never delete the surviving token.
+        if (token != null && refreshToken != null) saveSession(token, refreshToken);
         if (token == null && refreshToken == null) showLogin();
         else verifyAdmin();
     }
@@ -465,7 +468,7 @@ public class MainActivity extends Activity {
         String username = u.optString("username", "");
         sb.append(username.isEmpty() || "null".equals(username)
                 ? "بدون يوزرنيم" : "@" + username);
-        if (u.optBoolean("is_official")) sb.append(" • حساب رسمي");
+        if (u.optBoolean("is_official")) sb.append(" • توثيق رسمي من ممثلي التطبيق");
         if ("owner".equals(u.optString("role"))) sb.append(" • المالك");
         else if ("admin".equals(u.optString("role"))) sb.append(" • مسؤول");
         if (u.optBoolean("is_premium")) sb.append(" • بريميوم");
@@ -475,6 +478,23 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
+    // Official-representative mark document id: same fixed UUID the
+    // main app maps (FlashBridge.OFFICIAL_ICON_UUID, seeded v43). The
+    // Admin preview also prefixes the name with the Flash mark so the
+    // before/after sheet is readable even before the animated custom
+    // emoji document resolves in this app.
+    private long officialIconId() {
+        try {
+            java.util.UUID u = java.util.UUID.fromString(
+                    "f1a50000-0000-4000-8000-000000000044");
+            long id = (u.getMostSignificantBits()
+                    ^ u.getLeastSignificantBits()) & ((1L << 53) - 1);
+            return id == 0 ? 1 : id;
+        } catch (Exception e) {
+            return 1;
+        }
+    }
+
     private TLRPC.User tlUser(JSONObject u, boolean bot) {
         TLRPC.TL_user user = new TLRPC.TL_user();
         user.id = peerId(u.optString("id"));
@@ -482,7 +502,10 @@ public class MainActivity extends Activity {
         if (name.isEmpty() || "null".equals(name)) name = u.optString("first_name", "");
         user.first_name = name;
         user.username = u.optString("username", "");
-        user.verified = u.optBoolean("is_verified") || u.optBoolean("is_official");
+        user.verified = u.optBoolean("is_verified");
+        if (u.optBoolean("is_official")) {
+            user.bot_verification_icon = officialIconId();
+        }
         user.premium = u.optBoolean("is_premium");
         user.scam = u.optBoolean("is_scam");
         user.fake = u.optBoolean("is_fake");
@@ -496,6 +519,9 @@ public class MainActivity extends Activity {
         chat.id = peerId(c.optString("id"));
         chat.title = c.optString("title", "");
         chat.verified = c.optBoolean("is_verified");
+        if (c.optBoolean("is_official")) {
+            chat.bot_verification_icon = officialIconId();
+        }
         chat.scam = c.optBoolean("is_scam");
         chat.fake = c.optBoolean("is_fake");
         chat.broadcast = "channel".equals(c.optString("type"));
@@ -582,10 +608,10 @@ public class MainActivity extends Activity {
         nameView.setTypeface(AndroidUtilities.bold());
         nameView.setGravity(Gravity.CENTER);
         nameView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
-        nameView.setText(name);
-        // Verified badge beside/left of the name, premium star after it,
-        // SCAM/FAKE original label — same artwork and placement as the app.
-        if (verified || official) nameView.setLeftDrawable(verifiedBadge());
+        // Representative mark sits BEFORE the name (original
+        // bot_verification_icon placement); blue badge beside it.
+        nameView.setText(official ? "⚡ " + name : name);
+        if (verified) nameView.setLeftDrawable(verifiedBadge());
         if (premium) nameView.setRightDrawable(premiumStar());
         if (scam) nameView.setRightDrawable2(Theme.dialogs_scamDrawable);
         else if (fake) nameView.setRightDrawable2(Theme.dialogs_fakeDrawable);
@@ -604,11 +630,14 @@ public class MainActivity extends Activity {
                 Gravity.CENTER_HORIZONTAL, 16, 4, 16, 0));
 
         if (official) {
-            ChatActionCell banner = new ChatActionCell(this);
-            banner.setCustomText("حساب رسمي — رسائل هذا الحساب من إدارة Flash، "
-                    + "ولا يمكن الرد عليها من المحادثة المباشرة.");
+            // Exact original profile banner row (info-section shadow
+            // text): representative icon + description, Flash Team
+            // wording — never Telegram representatives.
+            TextInfoPrivacyCell banner = new TextInfoPrivacyCell(this);
+            banner.setText("⚡ This account is verified as official by "
+                    + "the representatives of Flash Team.");
             box.addView(banner, LayoutHelper.createLinear(
-                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 16, 10, 16, 0));
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         }
         if (scam || fake) {
             ChatActionCell warn = new ChatActionCell(this);
@@ -641,13 +670,14 @@ public class MainActivity extends Activity {
                 + (c.optBoolean("is_fake") ? " • FAKE" : "");
         return profilePreview(c.optString("title", ""), c.optString("username", ""),
                 status, c.optString("avatar_url", ""), c.optString("id"),
-                c.optBoolean("is_verified"), false, false,
+                c.optBoolean("is_verified"), c.optBoolean("is_official"), false,
                 c.optBoolean("is_scam"), c.optBoolean("is_fake"));
     }
 
     private LinearLayout botPreview(JSONObject b) {
         String status = "بوت"
-                + (b.optBoolean("is_official") ? " • رسمي" : "")
+                + (b.optBoolean("is_official")
+                        ? " • توثيق رسمي من ممثلي التطبيق" : "")
                 + (b.optBoolean("is_active") ? "" : " • متوقف")
                 + (b.optBoolean("is_scam") ? " • SCAM" : "")
                 + (b.optBoolean("is_fake") ? " • FAKE" : "");
@@ -1645,13 +1675,13 @@ public class MainActivity extends Activity {
         header("كما يظهر في البحث والمحادثات");
         userRow(u, false, null);
         shadow();
-        header("التوثيق والرسمي والبريميوم");
-        row(u.optBoolean("is_verified") ? "إلغاء التوثيق" : "توثيق الحساب", null, true,
+        header("التوثيق والبريميوم");
+        row(u.optBoolean("is_verified") ? "إلغاء الشارة الزرقاء" : "الشارة الزرقاء (توثيق الحساب)", null, true,
                 v -> confirmUserFlag(u, "is_verified", !u.optBoolean("is_verified"),
-                        u.optBoolean("is_verified") ? "إلغاء التوثيق" : "توثيق الحساب"));
-        row(u.optBoolean("is_official") ? "إلغاء الحساب الرسمي" : "جعله حسابًا رسميًا", null, true,
+                        u.optBoolean("is_verified") ? "إلغاء الشارة الزرقاء" : "الشارة الزرقاء"));
+        officialToggleRow(u.optBoolean("is_official"), true,
                 v -> confirmUserFlag(u, "is_official", !u.optBoolean("is_official"),
-                        u.optBoolean("is_official") ? "إلغاء الرسمي" : "حساب رسمي"));
+                        "توثيق رسمي من ممثلي التطبيق"));
         row("منح بريميوم 30 يومًا", null, true, v -> confirmPreview(
                 "منح بريميوم", userPreview(u),
                 userPreview(cloneWith(u, "is_premium", true)),
@@ -1738,6 +1768,24 @@ public class MainActivity extends Activity {
                 v -> confirmDeleteAccount(u));
         del.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         shadow();
+    }
+
+    /** Original switch cell for the representative-verification toggle:
+     *  label is exactly «توثيق رسمي من ممثلي التطبيق», separate from the
+     *  blue badge / Premium / SCAM / FAKE / Admin-access rows. Tapping
+     *  opens the live before/after profile preview before anything runs. */
+    private void officialToggleRow(boolean official, boolean divider,
+                                   View.OnClickListener click) {
+        TextCheckCell cell = new TextCheckCell(this);
+        cell.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+        cell.setTextAndCheck("توثيق رسمي من ممثلي التطبيق", official, divider);
+        cell.setOnClickListener(click);
+        cell.setBackground(Theme.getSelectorDrawable(false));
+        root.addView(cell, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        info("علامة ⚡ قبل الاسم + سطر «This account is verified as "
+                + "official by the representatives of Flash Team.» في "
+                + "الملف الشخصي. مستقلة عن الشارة الزرقاء والبريميوم.");
     }
 
     private void confirmUserFlag(JSONObject u, String field, boolean value, String label) {
@@ -2068,7 +2116,7 @@ public class MainActivity extends Activity {
             labelList.add("SCAM على المستخدم"); actionList.add("scam_user");
             labelList.add("FAKE على المستخدم"); actionList.add("fake_user");
             labelList.add("توثيق المستخدم"); actionList.add("verify_user");
-            labelList.add("حساب رسمي"); actionList.add("official_user");
+            labelList.add("توثيق رسمي من ممثلي التطبيق"); actionList.add("official_user");
             labelList.add("منح بريميوم 30 يومًا"); actionList.add("premium_user");
             labelList.add("منح 100 نجمة"); actionList.add("stars_user");
         }
@@ -2149,7 +2197,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("chats", "select=id,type,title,username,description,avatar_url,is_public,is_verified,is_scam,is_fake,is_closed&type=in.(group,channel)&order=created_at.desc&limit=50",
+        select("chats", "select=id,type,title,username,description,avatar_url,is_public,is_verified,is_official,is_scam,is_fake,is_closed&type=in.(group,channel,megagroup,forum)&order=created_at.desc&limit=50",
                 (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -2166,6 +2214,8 @@ public class MainActivity extends Activity {
                                 ? "قناة" : "مجموعة")
                                 + (chat.optString("username", "").isEmpty()
                                         ? "" : " • @" + chat.optString("username"))
+                                + (chat.optBoolean("is_official")
+                                        ? " • توثيق رسمي من ممثلي التطبيق" : "")
                                 + (chat.optBoolean("is_scam") ? " • SCAM" : "")
                                 + (chat.optBoolean("is_fake") ? " • FAKE" : "")
                                 + (chat.optBoolean("is_closed") ? " • مغلقة" : "");
@@ -2185,7 +2235,7 @@ public class MainActivity extends Activity {
         shadow();
         String[] fields = {"is_verified", "is_scam", "is_fake", "is_closed"};
         String[] labels = {
-                c.optBoolean("is_verified") ? "إلغاء التوثيق" : "توثيق",
+                c.optBoolean("is_verified") ? "إلغاء الشارة الزرقاء" : "الشارة الزرقاء (توثيق)",
                 c.optBoolean("is_scam") ? "إزالة تحذير SCAM" : "وضع تحذير SCAM",
                 c.optBoolean("is_fake") ? "إزالة تحذير FAKE" : "وضع تحذير FAKE",
                 c.optBoolean("is_closed") ? "فتح" : "إغلاق"};
@@ -2194,7 +2244,7 @@ public class MainActivity extends Activity {
             final int w = i;
             boolean value = !c.optBoolean(fields[w]);
             boolean danger = value && w > 0;
-            TextSettingsCell cell = row(labels[i], null, i < fields.length - 1,
+            TextSettingsCell cell = row(labels[i], null, true,
                     v -> confirmPreview(labels[w], chatPreview(c),
                             chatPreview(cloneWith(c, fields[w], value)),
                             labels[w], danger,
@@ -2202,6 +2252,14 @@ public class MainActivity extends Activity {
                                     fields[w], value)));
             if (danger) cell.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         }
+        officialToggleRow(c.optBoolean("is_official"), false,
+                v -> confirmPreview("توثيق رسمي من ممثلي التطبيق",
+                        chatPreview(c),
+                        chatPreview(cloneWith(c, "is_official",
+                                !c.optBoolean("is_official"))),
+                        "توثيق رسمي من ممثلي التطبيق", false,
+                        () -> flag("admin_set_chat_flag", c.optString("id"),
+                                "is_official", !c.optBoolean("is_official"))));
         shadow();
     }
 
@@ -2227,7 +2285,8 @@ public class MainActivity extends Activity {
                         if (b == null) continue;
                         final JSONObject bot = b;
                         String status = "بوت • @" + bot.optString("username")
-                                + (bot.optBoolean("is_official") ? " • رسمي" : "")
+                                + (bot.optBoolean("is_official")
+                                        ? " • توثيق رسمي من ممثلي التطبيق" : "")
                                 + (bot.optBoolean("is_scam") ? " • SCAM" : "")
                                 + (bot.optBoolean("is_fake") ? " • FAKE" : "")
                                 + (bot.optBoolean("is_active") ? "" : " • متوقف");
@@ -2249,7 +2308,7 @@ public class MainActivity extends Activity {
         header("إجراءات");
         String[] fields = {"is_verified", "is_scam", "is_fake", "is_active"};
         String[] labels = {
-                b.optBoolean("is_verified") ? "إلغاء التوثيق" : "توثيق البوت",
+                b.optBoolean("is_verified") ? "إلغاء الشارة الزرقاء" : "الشارة الزرقاء (توثيق البوت)",
                 b.optBoolean("is_scam") ? "إزالة تحذير SCAM" : "وضع تحذير SCAM",
                 b.optBoolean("is_fake") ? "إزالة تحذير FAKE" : "وضع تحذير FAKE",
                 b.optBoolean("is_active") ? "إيقاف البوت" : "تفعيل البوت"};
@@ -2265,6 +2324,14 @@ public class MainActivity extends Activity {
                                     fields[w], value)));
             if (danger) cell.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         }
+        officialToggleRow(b.optBoolean("is_official"), true,
+                v -> confirmPreview("توثيق رسمي من ممثلي التطبيق",
+                        botPreview(b),
+                        botPreview(cloneWith(b, "is_official",
+                                !b.optBoolean("is_official"))),
+                        "توثيق رسمي من ممثلي التطبيق", false,
+                        () -> flag("admin_set_bot_flag", b.optString("id"),
+                                "is_official", !b.optBoolean("is_official"))));
         row("تعليق مؤقت 24 ساعة", null, true, v -> confirmPreview(
                 "تعليق البوت", botPreview(b),
                 botPreview(cloneWith(b, "is_active", false)),

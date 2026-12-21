@@ -165,6 +165,7 @@ public class SerializedData extends AbstractSerializedData {
     }
 
     public void writeBytes(byte[] b) {
+        if (b == null) return;
         try {
             if (!justCalc) {
                 out.write(b);
@@ -225,6 +226,7 @@ public class SerializedData extends AbstractSerializedData {
     }
 
     public void writeByteArray(byte[] b) {
+        if (b == null) b = new byte[0];
         try {
             if (b.length <= 253) {
                 if (!justCalc) {
@@ -265,6 +267,13 @@ public class SerializedData extends AbstractSerializedData {
     }
 
     public void writeString(String s) {
+        // Flash server objects can carry a null optional string (label,
+        // slug, title...). Writing NOTHING for it (the old NPE-swallow)
+        // desynced the whole local blob: every following field shifted,
+        // and the poisoned prefs/DB row then crashed every cold start
+        // until uninstall. NativeByteBuffer already writes "" here;
+        // local serialization must do exactly the same.
+        if (s == null) s = "";
         try {
             writeByteArray(s.getBytes("UTF-8"));
         } catch (Exception e) {
@@ -276,6 +285,7 @@ public class SerializedData extends AbstractSerializedData {
     }
 
     public void writeByteArray(byte[] b, int offset, int count) {
+        if (b == null) { b = new byte[0]; offset = 0; count = 0; }
         try {
             if (count <= 253) {
                 if (!justCalc) {

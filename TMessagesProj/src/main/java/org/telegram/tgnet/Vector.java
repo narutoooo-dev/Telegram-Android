@@ -33,6 +33,14 @@ public class Vector<T extends TLObject> extends TLObject {
     @Override
     public void readParams(InputSerializedData stream, boolean exception) {
         final int size = stream.readInt32(exception);
+        // A corrupt/desynced local blob can claim a huge count; looping
+        // on it OOMs/hangs every cold start. Each item carries at
+        // least its 4-byte constructor, so bound by remaining bytes
+        // (same rule deserialize() below already applies).
+        if (!validateSize(size, 4, stream.remaining())) {
+            TLParseException.doThrowOrLog(stream, "VectorWrongSize", size, exception);
+            return;
+        }
         for (int i = 0; i < size; ++i) {
             objects.add(itemDeserializer.deserialize(stream, stream.readInt32(exception), exception));
         }
@@ -134,6 +142,10 @@ public class Vector<T extends TLObject> extends TLObject {
         @Override
         public void readParams(InputSerializedData stream, boolean exception) {
             final int size = stream.readInt32(exception);
+            if (!validateSize(size, 4, stream.remaining())) {
+                TLParseException.doThrowOrLog(stream, "VectorWrongSize", size, exception);
+                return;
+            }
             for (int i = 0; i < size; ++i) {
                 values.add(stream.readString(exception));
             }
@@ -158,9 +170,17 @@ public class Vector<T extends TLObject> extends TLObject {
 
     public static <T extends TLObject> void serialize(OutputSerializedData stream, final ArrayList<T> objects) {
         stream.writeInt32(constructor);
-        stream.writeInt32(objects.size());
+        if (objects == null) {
+            stream.writeInt32(0);
+            return;
+        }
+        int count = 0;
         for (int i = 0; i < objects.size(); ++i) {
-            objects.get(i).serializeToStream(stream);
+            if (objects.get(i) != null) count++;
+        }
+        stream.writeInt32(count);
+        for (int i = 0; i < objects.size(); ++i) {
+            if (objects.get(i) != null) objects.get(i).serializeToStream(stream);
         }
     }
     public static <T> void serialize(OutputSerializedData stream, Utilities.Callback<T> write, final ArrayList<T> objects) {

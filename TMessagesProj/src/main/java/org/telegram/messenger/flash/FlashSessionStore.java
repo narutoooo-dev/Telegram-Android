@@ -57,11 +57,20 @@ public final class FlashSessionStore {
 
     /** Decrypted value, legacy plaintext value, or null. Never deletes. */
     public synchronized String get(String key) {
-        String raw = prefs.getString(key, null);
+        String raw;
+        try {
+            raw = prefs.getString(key, null);
+        } catch (Exception e) {
+            // Type drift across builds (ClassCastException) must read
+            // as "unavailable", never crash cold start in a loop.
+            // The stored value is left untouched.
+            return null;
+        }
         if (raw == null) return null;
         if (!raw.startsWith(PREFIX)) return raw; // legacy plaintext
         try {
             String[] parts = raw.substring(PREFIX.length()).split(":", 2);
+            if (parts.length != 2) return null;
             byte[] iv = Base64.decode(parts[0], Base64.NO_WRAP);
             byte[] cipherText = Base64.decode(parts[1], Base64.NO_WRAP);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
@@ -143,6 +152,7 @@ public final class FlashSessionStore {
      * expired access token is never even sent after a reopen.
      */
     public static long jwtSecondsLeft(String jwt) {
+        if (jwt == null) return Long.MAX_VALUE;
         try {
             String[] parts = jwt.split("\\.");
             if (parts.length < 2) return Long.MAX_VALUE;

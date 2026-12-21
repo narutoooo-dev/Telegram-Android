@@ -216,7 +216,10 @@ final class FlashEconomy {
             return true;
         }
         if (request instanceof TLRPC.TL_messages_sendInlineBotResult) {
-            FlashBridge.ok(cb, new TLRPC.TL_updates());
+            // Was a fake empty success: the chosen inline result was
+            // never sent and the pending bubble hung.
+            sendInlineBotResult(
+                    (TLRPC.TL_messages_sendInlineBotResult) request, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getBotCallbackAnswer) {
@@ -2300,6 +2303,74 @@ final class FlashEconomy {
     }
 
 
+    private static final java.util.Map<String, JSONObject> INLINE_RESULTS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static void sendInlineBotResult(
+            TLRPC.TL_messages_sendInlineBotResult req,
+            RequestDelegate cb) {
+        JSONObject item = INLINE_RESULTS.get(req.query_id + ":" + req.id);
+        if (item == null) {
+            FlashBridge.err(cb, 400, "INLINE_RESULT_INVALID");
+            return;
+        }
+        JSONObject content = item.optJSONObject("input_message_content");
+        String text = content == null ? ""
+                : content.optString("message_text", "");
+        String type = item.optString("type", "article");
+        FlashBridge.resolveChat(req.peer, new FlashBridge.ChatResolver() {
+            @Override public void onChat(String chatId, TLRPC.Peer peer) {
+                try {
+                    JSONObject media = new JSONObject()
+                            .put("kind", "text");
+                    String botId = FlashBridge.cleanText(
+                            item.optString("bot_id", null));
+                    if (botId != null && !req.hide_via) {
+                        media.put("via_bot_id", botId);
+                    }
+                    JSONObject markup = item.optJSONObject("reply_markup");
+                    if (markup != null) media.put("reply_markup", markup);
+                    String photoUrl = item.optString("photo_url", "");
+                    String gifUrl = item.optString("gif_url", "");
+                    String kind = "text";
+                    if (!gifUrl.isEmpty()) {
+                        kind = "gif";
+                        media = FlashFiles.mediaJson("external", gifUrl,
+                                "image/gif", 0, 0, 0, 0, "", "gif");
+                        media.put("external_url", gifUrl);
+                        if (botId != null && !req.hide_via) {
+                            media.put("via_bot_id", botId);
+                        }
+                        if (markup != null) {
+                            media.put("reply_markup", markup);
+                        }
+                    } else if (!photoUrl.isEmpty()
+                            && ("photo".equals(type)
+                                    || text.isEmpty())) {
+                        kind = "photo";
+                        media = FlashFiles.mediaJson("external", photoUrl,
+                                "image/jpeg", 0, 0, 0, 0, "", "photo");
+                        media.put("external_url", photoUrl);
+                        if (botId != null && !req.hide_via) {
+                            media.put("via_bot_id", botId);
+                        }
+                        if (markup != null) {
+                            media.put("reply_markup", markup);
+                        }
+                    }
+                    FlashBridge.sendToChat(chatId, peer, text, kind, media,
+                            req.reply_to, null, req.silent,
+                            req.schedule_date, null, req.random_id, 0, cb);
+                } catch (Exception e) {
+                    FlashBridge.err(cb, 500, "FLASH_ERROR");
+                }
+            }
+            @Override public void onError() {
+                FlashBridge.err(cb, 400, "PEER_ID_INVALID");
+            }
+        });
+    }
+
     /** Poll bot_inline_results briefly, map article results to original TL. */
     private static void pollInlineResults(String qid, int attempt,
                                           RequestDelegate cb) {
@@ -2336,6 +2407,17 @@ final class FlashEconomy {
                                     String text = content == null ? ""
                                             : content.optString("message_text", "");
                                     if (text.isEmpty()) continue;
+                                    try {
+                                        JSONObject cached =
+                                                new JSONObject(item.toString());
+                                        cached.put("bot_id",
+                                                row.optString("bot_id", ""));
+                                        INLINE_RESULTS.put(
+                                                res.query_id + ":"
+                                                        + item.optString("id",
+                                                                String.valueOf(i)),
+                                                cached);
+                                    } catch (Exception ignored) {}
                                     TLRPC.TL_botInlineResult result =
                                             new TLRPC.TL_botInlineResult();
                                     result.id = item.optString("id",

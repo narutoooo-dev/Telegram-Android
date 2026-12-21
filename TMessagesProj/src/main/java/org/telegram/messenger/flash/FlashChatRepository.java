@@ -34,7 +34,12 @@ public final class FlashChatRepository {
     public void loadHistory(String chatId, long beforeSeq, String beforeIso,
                             int limit,
                             FlashSupabaseClient.Callback<JSONArray> cb) {
-        String base = "chat_id=eq." + chatId + "&deleted_at=is.null";
+        // Scheduled rows stay out of ordinary history for everyone
+        // (sender sees them in the scheduled view) until their time
+        // or send-now clears scheduled_at.
+        String base = "chat_id=eq." + chatId + "&deleted_at=is.null"
+                + "&or=(scheduled_at.is.null,scheduled_at.lte."
+                + java.time.Instant.now().toString() + ")";
         String select = "&select=*,message_reactions(user_id,emoji),"
                 + "message_attachments(*)";
         String bySeq = base

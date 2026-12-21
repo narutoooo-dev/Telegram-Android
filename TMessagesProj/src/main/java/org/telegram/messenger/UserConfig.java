@@ -353,23 +353,72 @@ public class UserConfig extends BaseController {
                 migrateOffsetAccess = preferences.getLong("6migrateOffsetAccess", 0);
             }
 
-            String string = preferences.getString("tmpPassword", null);
+            // A corrupt/desynced saved blob must never crash cold
+            // start in a loop (configLoaded stayed false, so every
+            // launch retried the same poisoned read until uninstall).
+            // Quarantine only the unreadable key; the Flash session
+            // itself lives in its own store and FlashBridge restores
+            // the self user from the server profile, so this is not
+            // a logout and no chat/setting data is touched.
+            String string = null;
+            try {
+                string = preferences.getString("tmpPassword", null);
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
             if (string != null) {
-                byte[] bytes = Base64.decode(string, Base64.DEFAULT);
-                if (bytes != null) {
-                    SerializedData data = new SerializedData(bytes);
-                    tmpPassword = TL_account.tmpPassword.TLdeserialize(data, data.readInt32(false), false);
-                    data.cleanup();
+                try {
+                    byte[] bytes = Base64.decode(string, Base64.DEFAULT);
+                    if (bytes != null) {
+                        SerializedData data = new SerializedData(bytes);
+                        tmpPassword = TL_account.tmpPassword.TLdeserialize(data, data.readInt32(false), false);
+                        data.cleanup();
+                    }
+                } catch (Exception e) {
+                    FileLog.e(e);
+                    tmpPassword = null;
+                    preferences.edit().remove("tmpPassword").apply();
                 }
             }
 
-            string = preferences.getString("user", null);
+            string = null;
+            try {
+                string = preferences.getString("user", null);
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
             if (string != null) {
-                byte[] bytes = Base64.decode(string, Base64.DEFAULT);
-                if (bytes != null) {
-                    SerializedData data = new SerializedData(bytes);
-                    currentUser = TLRPC.User.TLdeserialize(data, data.readInt32(false), false);
-                    data.cleanup();
+                try {
+                    byte[] bytes = Base64.decode(string, Base64.DEFAULT);
+                    if (bytes != null) {
+                        SerializedData data = new SerializedData(bytes);
+                        currentUser = TLRPC.User.TLdeserialize(data, data.readInt32(false), false);
+                        data.cleanup();
+                    }
+                } catch (Exception e) {
+                    FileLog.e(e);
+                    currentUser = null;
+                }
+                if (currentUser != null && currentUser.id == 0) {
+                    currentUser = null;
+                }
+                if (currentUser == null) {
+                    preferences.edit().remove("user").apply();
+                } else {
+                    // Original screens dereference these unguarded on
+                    // the first frame; a partially-desynced user must
+                    // degrade to empty photo/status, never NPE-loop.
+                    if (currentUser.first_name == null) currentUser.first_name = "";
+                    if (currentUser.last_name == null) currentUser.last_name = "";
+                    if (currentUser.photo == null) {
+                        currentUser.photo = new TLRPC.TL_userProfilePhotoEmpty();
+                    }
+                    if (currentUser.status == null) {
+                        currentUser.status = new TLRPC.TL_userStatusOffline();
+                    }
+                    if (currentUser.usernames == null) {
+                        currentUser.usernames = new java.util.ArrayList<>();
+                    }
                 }
             }
             if (currentUser != null) {

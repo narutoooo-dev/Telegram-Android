@@ -72,6 +72,12 @@ public final class FlashFiles {
         if (file == null) return null;
         TreeMap<Integer, byte[]> parts = PARTS.get(file.id);
         if (parts == null || parts.isEmpty()) return null;
+        // Big-file uploads declare their part count; assembling a
+        // partial set stored a truncated photo/video that then failed
+        // to open everywhere. Fail the send instead (parts are kept,
+        // so the original retry can complete the upload).
+        Integer total = TOTALS.get(file.id);
+        if (total != null && total > 0 && parts.size() < total) return null;
         try {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             for (Map.Entry<Integer, byte[]> entry : parts.entrySet()) {

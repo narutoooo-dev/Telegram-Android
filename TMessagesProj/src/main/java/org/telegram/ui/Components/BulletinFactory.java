@@ -128,6 +128,60 @@ public final class BulletinFactory {
                     ? "عنوان البريد الإلكتروني غير صحيح."
                     : "The email address is invalid.";
         }
+        // Specific honest reasons for the failures original screens
+        // surface (send/pin/edit/delete/poll/settings), in Fusha when
+        // the UI is Arabic. Successful actions never reach here: the
+        // generic banner after success came from unhandled auto
+        // requests and a callback-exception bulletin, both fixed in
+        // FlashBridge.
+        if (code != null) {
+            String ar = null;
+            String en = null;
+            switch (code) {
+                case "CHAT_WRITE_FORBIDDEN":
+                    ar = "لا يمكنك الإرسال في هذه المحادثة.";
+                    en = "You can't send messages in this chat.";
+                    break;
+                case "PIN_FORBIDDEN":
+                    ar = "لا يمكنك تثبيت الرسائل هنا.";
+                    en = "You can't pin messages here.";
+                    break;
+                case "MESSAGE_EDIT_FORBIDDEN":
+                    ar = "لا يمكنك تعديل هذه الرسالة.";
+                    en = "You can't edit this message.";
+                    break;
+                case "MESSAGE_DELETE_FORBIDDEN":
+                    ar = "لا يمكنك حذف هذه الرسالة.";
+                    en = "You can't delete this message.";
+                    break;
+                case "POLL_VOTE_FORBIDDEN":
+                    ar = "لا يمكنك التصويت في هذا الاستطلاع.";
+                    en = "You can't vote in this poll.";
+                    break;
+                case "PEER_ID_INVALID":
+                case "CHAT_ID_INVALID":
+                case "MESSAGE_ID_INVALID":
+                case "MSG_ID_INVALID":
+                case "POLL_INVALID":
+                    ar = "تعذر العثور على هذه المحادثة أو الرسالة.";
+                    en = "This chat or message could not be found.";
+                    break;
+                case "USER_PRIVACY_RESTRICTED":
+                case "YOUR_PRIVACY_RESTRICTED":
+                    ar = "إعدادات الخصوصية تمنع عرض هذا.";
+                    en = "Privacy settings hide this.";
+                    break;
+                default:
+                    if (code.startsWith("FLOOD_WAIT")) {
+                        ar = "حاول مرة أخرى بعد قليل.";
+                        en = "Please try again in a little while.";
+                    }
+                    break;
+            }
+            if (en != null) {
+                return LocaleController.isRTL ? ar : en;
+            }
+        }
         // Flash server errors must never render as
         // "Unknown error code: FLASH_..." in original screens.
         if (code != null && (code.startsWith("FLASH_")

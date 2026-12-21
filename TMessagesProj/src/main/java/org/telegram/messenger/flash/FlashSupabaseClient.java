@@ -117,7 +117,11 @@ public final class FlashSupabaseClient {
         userId = store.get("user_id");
         // Migrate legacy plaintext values to Keystore ciphertext (and
         // keep the session across the update that introduced this).
-        if (accessToken != null || refreshToken != null) {
+        // Only when the WHOLE session read back: saveSession writes
+        // nulls as removals, so migrating a partial read (one value
+        // undecryptable/type-drifted) would delete the surviving
+        // user_id/refresh token and strand a live session at login.
+        if (accessToken != null && refreshToken != null && userId != null) {
             saveSession(accessToken, refreshToken, userId);
         }
     }

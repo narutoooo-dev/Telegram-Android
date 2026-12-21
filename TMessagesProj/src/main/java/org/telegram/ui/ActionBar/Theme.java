@@ -3909,6 +3909,10 @@ public class Theme {
                             SerializedData data = new SerializedData(Base64.decode(accents, Base64.NO_WRAP | Base64.NO_PADDING));
                             int version = data.readInt32(true);
                             int count = data.readInt32(true);
+                            if (count < 0 || count > 10000) {
+                                throw new RuntimeException(
+                                        "accents count corrupt: " + count);
+                            }
                             for (int a = 0; a < count; a++) {
                                 try {
                                     ThemeAccent accent = new ThemeAccent();
@@ -3972,8 +3976,39 @@ public class Theme {
                                 }
                             }
                         } catch (Throwable e) {
+                            // This runs in Theme's static initializer: a
+                            // single corrupt accents blob (e.g. written
+                            // from a Flash theme/wallpaper with a null
+                            // slug) used to rethrow here, so EVERY cold
+                            // start died in class init and only an
+                            // uninstall (wiping themeconfig) recovered.
+                            // Quarantine only this theme's accents key
+                            // and continue with the built-in accents;
+                            // account, session, chats and every other
+                            // setting are untouched.
+                            FileLog.e("Theme accents corrupt, quarantining accents_"
+                                    + info.assetName);
                             FileLog.e(e);
-                            throw new RuntimeException(e);
+                            try {
+                                themeConfig.edit()
+                                        .remove("accents_" + info.assetName)
+                                        .remove("accent_current_" + info.assetName)
+                                        .commit();
+                            } catch (Throwable ignored) {}
+                            // Drop only the accents this corrupt blob
+                            // added; built-in accents stay in the map.
+                            for (ThemeAccent added : newAccents) {
+                                if (info.themeAccentsMap != null) {
+                                    info.themeAccentsMap.remove(added.id);
+                                }
+                                if (info.accentsByThemeId != null
+                                        && added.info != null) {
+                                    info.accentsByThemeId.remove(added.info.id);
+                                }
+                            }
+                            newAccents.clear();
+                            info.currentAccentId = info.firstAccentIsDefault
+                                    ? DEFALT_THEME_ACCENT_ID : 0;
                         }
                     } else {
                         String key = "accent_for_" + info.assetName;
@@ -4072,8 +4107,10 @@ public class Theme {
             }
             autoNightLastSunCheckDay = preferences.getInt("autoNightLastSunCheckDay", -1);
         } catch (Exception e) {
+            // Static initializer: never let a corrupt theme/auto-night
+            // pref poison every cold start (see accents quarantine
+            // above). Fall through to the default theme below.
             FileLog.e(e);
-            throw new RuntimeException(e);
         }
         if (applyingTheme == null) {
             applyingTheme = defaultTheme;
