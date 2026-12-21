@@ -1367,8 +1367,7 @@ final class FlashChats {
             FlashBridge.err(cb, 400, "PHOTO_INVALID");
             return;
         }
-        if (photo instanceof TLRPC.TL_inputChatPhotoEmpty
-                && ((TLRPC.TL_inputChatPhotoEmpty) photo).file == null) {
+        if (photo instanceof TLRPC.TL_inputChatPhotoEmpty) {
             // Delete photo from the original edit screen.
             try {
                 editChat(chatId, new JSONObject().put("avatar_url",
@@ -1388,9 +1387,7 @@ final class FlashChats {
             }
         }
         TLRPC.InputFile photoFile = photo instanceof TLRPC.TL_inputChatUploadedPhoto
-                ? ((TLRPC.TL_inputChatUploadedPhoto) photo).file
-                : photo instanceof TLRPC.TL_inputChatPhotoEmpty
-                        ? ((TLRPC.TL_inputChatPhotoEmpty) photo).file : null;
+                ? ((TLRPC.TL_inputChatUploadedPhoto) photo).file : null;
         if (photoFile == null) {
             FlashBridge.err(cb, 400, "PHOTO_INVALID");
             return;

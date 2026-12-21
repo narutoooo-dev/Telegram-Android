@@ -624,8 +624,8 @@ final class FlashThemes {
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getPaidReactionPrivacy) {
-            TLRPC.TL_paidReactionPrivacyDefault res =
-                    new TLRPC.TL_paidReactionPrivacyDefault();
+            TL_stars.paidReactionPrivacyDefault res =
+                    new TL_stars.paidReactionPrivacyDefault();
             FlashBridge.ok(cb, res);
             return true;
         }
