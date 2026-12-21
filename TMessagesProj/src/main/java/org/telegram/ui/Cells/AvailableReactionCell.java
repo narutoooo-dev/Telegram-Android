@@ -95,8 +95,12 @@ public class AvailableReactionCell extends FrameLayout {
         }
         this.react = react;
         textView.setText(Emoji.replaceEmoji(react.title, textView.getPaint().getFontMetricsInt(), false));
-        SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(react.static_icon, Theme.key_windowBackgroundGray, 1.0f);
-        imageView.setImage(ImageLocation.getForDocument(react.activate_animation), ReactionsUtils.ACTIVATE_ANIMATION_FILTER, "tgs", svgThumb, react);
+        if (!ReactionsUtils.hasAnimation(react)) {
+            imageView.setImageDrawable(Emoji.getEmojiDrawable(react.reaction));
+        } else {
+            SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(react.static_icon, Theme.key_windowBackgroundGray, 1.0f);
+            imageView.setImage(ImageLocation.getForDocument(react.activate_animation), ReactionsUtils.ACTIVATE_ANIMATION_FILTER, "tgs", svgThumb, react);
+        }
 
         locked = canLock && react.premium && !UserConfig.getInstance(currentAccount).isPremium();
         if (locked) {

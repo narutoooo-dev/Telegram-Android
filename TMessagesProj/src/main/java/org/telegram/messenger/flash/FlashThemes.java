@@ -629,8 +629,13 @@ final class FlashThemes {
             FlashBridge.ok(cb, res);
             return true;
         }
-        if (request instanceof TLRPC.TL_messages_setChatAvailableReactions
-                || request instanceof TLRPC.TL_messages_deleteParticipantReaction
+        if (request instanceof TLRPC.TL_messages_setChatAvailableReactions) {
+            setChatAvailableReactions(
+                    (TLRPC.TL_messages_setChatAvailableReactions) request,
+                    cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_deleteParticipantReaction
                 || request instanceof TLRPC.TL_messages_deleteParticipantReactions
                 || request instanceof TLRPC.TL_messages_reportReaction
                 || request instanceof TLRPC.TL_messages_sendPaidReaction) {
@@ -2832,6 +2837,22 @@ final class FlashThemes {
         {"كرة", "⚽"},
         {"premium", "⭐", "👑", "💎"},
         {"بريميوم", "⭐", "👑", "💎"},
+        {"thumbs", "👍", "👎"},
+        {"dislike", "👎"},
+        {"clap", "👏"},
+        {"تصفيق", "👏"},
+        {"wow", "🤩", "😱", "🤯"},
+        {"واو", "🤩", "😱"},
+        {"cry", "😭", "😢"},
+        {"بكاء", "😭", "😢"},
+        {"ghost", "👻"},
+        {"شبح", "👻"},
+        {"eyes", "👀"},
+        {"عيون", "👀"},
+        {"100", "💯"},
+        {"shrug", "🤷"},
+        {"sleep", "😴", "🥱"},
+        {"نوم", "😴", "🥱"},
         {"flash", "⚡", "🔥", "⭐"},
         {"فلاش", "⚡", "🔥"},
     };
@@ -3131,42 +3152,128 @@ final class FlashThemes {
                 }));
     }
 
+    // The original Telegram standard reaction set, in the original
+    // order (same list FlashChats served before this handler shadowed
+    // it). Naruto 2026-12-21: standard emojis alongside Flash Emoji,
+    // never instead of it.
+    static final String[] STANDARD_REACTIONS = {
+            "\u2764", "\uD83D\uDC4D", "\uD83D\uDC4E", "\uD83D\uDD25",
+            "\uD83E\uDD70", "\uD83D\uDC4F", "\uD83D\uDE01",
+            "\uD83E\uDD14", "\uD83E\uDD2F", "\uD83D\uDE31",
+            "\uD83E\uDD2C", "\uD83D\uDE22", "\uD83C\uDF89",
+            "\uD83E\uDD29", "\uD83E\uDD2E", "\uD83D\uDCA9",
+            "\uD83D\uDE4F", "\uD83D\uDC4C", "\uD83D\uDD4A",
+            "\uD83E\uDD21", "\uD83E\uDD71", "\uD83E\uDD74",
+            "\uD83D\uDE0D", "\uD83D\uDC33", "\u2764\u200D\uD83D\uDD25",
+            "\uD83C\uDF1A", "\uD83C\uDF2D", "\uD83D\uDCAF",
+            "\uD83E\uDD23", "\u26A1", "\uD83C\uDF4C",
+            "\uD83C\uDFC6", "\uD83D\uDC94", "\uD83E\uDD28",
+            "\uD83D\uDE10", "\uD83C\uDF53", "\uD83C\uDF7E",
+            "\uD83D\uDC8B", "\uD83D\uDD95", "\uD83D\uDE08",
+            "\uD83D\uDE34", "\uD83D\uDE2D", "\uD83E\uDD13",
+            "\uD83D\uDC7B", "\uD83D\uDC68\u200D\uD83D\uDCBB",
+            "\uD83D\uDC40", "\uD83C\uDF83", "\uD83D\uDE48",
+            "\uD83D\uDE07", "\uD83D\uDE28", "\uD83E\uDD1D",
+            "\u270D", "\uD83E\uDD17", "\uD83E\uDEE1",
+            "\uD83C\uDF85", "\uD83C\uDF84", "\u2603",
+            "\uD83D\uDC85", "\uD83E\uDD2A", "\uD83D\uDDFF",
+            "\uD83C\uDD92", "\uD83D\uDC98", "\uD83D\uDE49",
+            "\uD83E\uDD84", "\uD83D\uDE18", "\uD83D\uDC8A",
+            "\uD83D\uDE4A", "\uD83D\uDE0E", "\uD83D\uDC7E",
+            "\uD83E\uDD37\u200D\u2642", "\uD83E\uDD37",
+            "\uD83E\uDD37\u200D\u2640", "\uD83D\uDE21"};
+
+    /** Reaction emoticons compare without U+FE0F (\u2764 vs \u2764\uFE0F). */
+    static String normalizeReaction(String emoticon) {
+        return emoticon == null ? "" : emoticon.replace("\uFE0F", "");
+    }
+
     private static void availableReactions(RequestDelegate cb) {
-        // Only reactions with a real animation document on our
-        // server: the old list carried TL_documentEmpty for every
-        // standard emoticon, which renders as blank boxes in the
-        // picker and in bubbles. Publishing a pack item with a new
-        // emoticon (Admin) adds that reaction here automatically.
+        // Root cause of "only Flash Emoji/Premium in the picker"
+        // (2026-12-21): this handler REPLACED the standard set with
+        // pack items only, because standard emoticons have no
+        // animation document on our server and rendered blank.
+        // Now: the full original standard set first (original order,
+        // free), then Flash custom emoticons that are not standard.
+        // A standard emoticon that also exists in a pack (heart,
+        // fire, ...) keeps the pack animation; the rest carry a
+        // TL_documentEmpty with a unique negative id (the allowed-
+        // reactions editor keys selection by activate_animation.id)
+        // and the original screens draw them with the bundled
+        // standard emoji drawable (ReactionsUtils.hasAnimation).
         emojiItems(items -> {
-            TLRPC.TL_messages_availableReactions res =
-                    new TLRPC.TL_messages_availableReactions();
-            java.util.Set<String> seen = new HashSet<>();
+            // Best pack document per emoticon: free beats premium,
+            // so a twin premium item never locks a free reaction.
+            java.util.HashMap<String, JSONObject> best =
+                    new java.util.HashMap<>();
             for (int i = 0; i < items.length(); i++) {
                 JSONObject item = items.optJSONObject(i);
                 if (item == null) continue;
-                String emoticon = item.optString("emoji", "");
+                String emoticon = normalizeReaction(
+                        item.optString("emoji", ""));
+                if (emoticon.isEmpty()) continue;
+                JSONObject current = best.get(emoticon);
+                if (current == null
+                        || (!current.optBoolean("is_free", true)
+                            && item.optBoolean("is_free", true))) {
+                    best.put(emoticon, item);
+                }
+            }
+            TLRPC.TL_messages_availableReactions res =
+                    new TLRPC.TL_messages_availableReactions();
+            java.util.Set<String> seen = new HashSet<>();
+            for (int i = 0; i < STANDARD_REACTIONS.length; i++) {
+                String emoticon = STANDARD_REACTIONS[i];
+                seen.add(normalizeReaction(emoticon));
+                JSONObject item = best.get(normalizeReaction(emoticon));
+                TLRPC.Document document = item == null ? null
+                        : itemDocument(item, true);
+                res.reactions.add(availableReaction(emoticon, document,
+                        false, -(i + 1L)));
+            }
+            // Flash custom emoticons beyond the standard set, in
+            // pack order; premium flag from the pack item.
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) continue;
+                String emoticon = normalizeReaction(
+                        item.optString("emoji", ""));
                 if (emoticon.isEmpty() || !seen.add(emoticon)) continue;
-                TLRPC.TL_document document = itemDocument(item, true);
+                JSONObject chosen = best.get(emoticon);
+                TLRPC.Document document = chosen == null ? null
+                        : itemDocument(chosen, true);
                 if (document == null) continue;
-                TLRPC.TL_availableReaction reaction =
-                        new TLRPC.TL_availableReaction();
-                reaction.reaction = emoticon;
-                reaction.title = emoticon;
-                reaction.premium = !item.optBoolean("is_free", true);
-                reaction.static_icon = document;
-                reaction.select_animation = document;
-                reaction.appear_animation = document;
-                reaction.activate_animation = document;
-                reaction.effect_animation = document;
-                reaction.around_animation = document;
-                reaction.center_icon = document;
-                reaction.flags |= 1 << 1; // around + center present
-                if (reaction.premium) reaction.flags |= 1 << 2;
-                res.reactions.add(reaction);
+                res.reactions.add(availableReaction(emoticon, document,
+                        !chosen.optBoolean("is_free", true), 0));
             }
             res.hash = (int) idsHash(statusIdsFromReactions(res));
             FlashBridge.ok(cb, res);
         });
+    }
+
+    private static TLRPC.TL_availableReaction availableReaction(
+            String emoticon, TLRPC.Document document, boolean premium,
+            long emptyId) {
+        TLRPC.TL_availableReaction reaction =
+                new TLRPC.TL_availableReaction();
+        reaction.reaction = emoticon;
+        reaction.title = emoticon;
+        reaction.premium = premium;
+        if (document == null) {
+            TLRPC.TL_documentEmpty empty = new TLRPC.TL_documentEmpty();
+            empty.id = emptyId;
+            document = empty;
+        }
+        reaction.static_icon = document;
+        reaction.select_animation = document;
+        reaction.appear_animation = document;
+        reaction.activate_animation = document;
+        reaction.effect_animation = document;
+        reaction.around_animation = document;
+        reaction.center_icon = document;
+        reaction.flags |= 1 << 1; // around + center present
+        if (premium) reaction.flags |= 1 << 2;
+        return reaction;
     }
 
     private static ArrayList<Long> statusIdsFromReactions(
@@ -3176,6 +3283,111 @@ final class FlashThemes {
             if (reaction.static_icon != null) ids.add(reaction.static_icon.id);
         }
         return ids;
+    }
+
+    // Group/channel allowed reactions (original ChatReactionsEdit
+    // screen). Was a stub returning empty updates: the choice never
+    // persisted and full chat never carried available_reactions, so
+    // restrictions were neither shown nor enforced. Stored as
+    // chats.available_reactions jsonb (v38) + reactions_enabled;
+    // pre-v38 the jsonb write fails and only the bool is kept.
+    private static void setChatAvailableReactions(
+            TLRPC.TL_messages_setChatAvailableReactions req,
+            RequestDelegate cb) {
+        final String mode;
+        final JSONArray reactions = new JSONArray();
+        if (req.available_reactions instanceof TLRPC.TL_chatReactionsNone) {
+            mode = "none";
+        } else if (req.available_reactions
+                instanceof TLRPC.TL_chatReactionsSome) {
+            mode = "some";
+            for (TLRPC.Reaction reaction : ((TLRPC.TL_chatReactionsSome)
+                    req.available_reactions).reactions) {
+                try {
+                    if (reaction instanceof TLRPC.TL_reactionEmoji) {
+                        reactions.put(normalizeReaction(
+                                ((TLRPC.TL_reactionEmoji) reaction)
+                                        .emoticon));
+                    } else if (reaction
+                            instanceof TLRPC.TL_reactionCustomEmoji) {
+                        reactions.put("custom:" + ((TLRPC
+                                .TL_reactionCustomEmoji) reaction)
+                                .document_id);
+                    }
+                } catch (Exception ignored) {}
+            }
+        } else {
+            mode = "all";
+        }
+        FlashBridge.resolveChat(req.peer, new FlashBridge.ChatResolver() {
+            @Override public void onChat(String chatUuid,
+                                         TLRPC.Peer peer) {
+                try {
+                    JSONObject stored = new JSONObject()
+                            .put("mode", mode)
+                            .put("reactions", reactions)
+                            .put("limit", (req.flags & 1) != 0
+                                    ? req.reactions_limit : 0)
+                            .put("paid", (req.flags & 2) != 0
+                                    && req.paid_enabled);
+                    JSONObject update = new JSONObject()
+                            .put("available_reactions", stored)
+                            .put("reactions_enabled",
+                                    !"none".equals(mode));
+                    FlashBridge.client().update("chats",
+                            "id=eq." + chatUuid, update,
+                            new FlashSupabaseClient
+                                    .Callback<JSONArray>() {
+                                @Override public void onSuccess(
+                                        JSONArray rows) {
+                                    FlashBridge.ok(cb,
+                                            new TLRPC.TL_updates());
+                                }
+                                @Override public void onError(
+                                        int code, String msg) {
+                                    // Pre-v38 (no jsonb column) or
+                                    // RLS: keep at least the
+                                    // enabled/disabled bool.
+                                    try {
+                                        FlashBridge.client().update(
+                                                "chats",
+                                                "id=eq." + chatUuid,
+                                                new JSONObject().put(
+                                                        "reactions_enabled",
+                                                        !"none".equals(
+                                                                mode)),
+                                                new FlashSupabaseClient
+                                                        .Callback<
+                                                                JSONArray>() {
+                                                    @Override public void
+                                                            onSuccess(
+                                                            JSONArray r) {
+                                                        FlashBridge.ok(cb,
+                                                                new TLRPC
+                                                                .TL_updates());
+                                                    }
+                                                    @Override public void
+                                                            onError(int c,
+                                                                    String m) {
+                                                        FlashBridge.err(cb,
+                                                                403,
+                                                                "CHAT_ADMIN_REQUIRED");
+                                                    }
+                                                });
+                                    } catch (Exception e) {
+                                        FlashBridge.err(cb, 500,
+                                                "FLASH_ERROR");
+                                    }
+                                }
+                            });
+                } catch (Exception e) {
+                    FlashBridge.err(cb, 500, "FLASH_ERROR");
+                }
+            }
+            @Override public void onError() {
+                FlashBridge.err(cb, 400, "PEER_ID_INVALID");
+            }
+        });
     }
 
     private static void recentReactions(RequestDelegate cb) {
@@ -3205,7 +3417,7 @@ final class FlashThemes {
             }
             // Default top reactions from our catalog when no recents.
             if (res.reactions.isEmpty()) {
-                for (String emoticon : new String[]{"❤️", "⭐", "🔥", "👑",
+                for (String emoticon : new String[]{"❤", "⭐", "🔥", "👑",
                         "💎", "⚡", "🏆", "🌹"}) {
                     TLRPC.TL_reactionEmoji reaction =
                             new TLRPC.TL_reactionEmoji();

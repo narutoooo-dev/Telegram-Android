@@ -928,10 +928,14 @@ public class ReactionsLayoutInBubble {
                     particles = reuseFrom != null && reuseFrom.particles != null ? reuseFrom.particles : new StarsReactionsSheet.Particles(StarsReactionsSheet.Particles.TYPE_RADIAL, SharedConfig.getDevicePerformanceClass() == SharedConfig.PERFORMANCE_CLASS_HIGH ? 18 : 8);
                 } else if (visibleReaction.emojicon != null) {
                     TLRPC.TL_availableReaction r = MediaDataController.getInstance(currentAccount).getReactionsMap().get(visibleReaction.emojicon);
-                    if (r != null) {
+                    if (r != null && !ReactionsUtils.hasAnimation(r)) {
+                        imageReceiver.setImageBitmap(Emoji.getEmojiDrawable(visibleReaction.emojicon));
+                    } else if (r != null) {
                         //imageReceiver.setImage(ImageLocation.getForDocument(r.static_icon), "40_40", svgThumb, "webp", r, 1);
                         SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(r.static_icon, Theme.key_windowBackgroundGray, 1.0f);
                         imageReceiver.setImage(ImageLocation.getForDocument(r.center_icon), "40_40_lastreactframe", svgThumb, "webp", r, 1);
+                    } else {
+                        imageReceiver.setImageBitmap(Emoji.getEmojiDrawable(visibleReaction.emojicon));
                     }
                 } else if (visibleReaction.documentId != 0) {
                     animatedEmojiDrawable = new AnimatedEmojiDrawable(getCacheType(), currentAccount, visibleReaction.documentId);
@@ -1419,7 +1423,12 @@ public class ReactionsLayoutInBubble {
 
                 } else if (visibleReaction.emojicon != null) {
                     TLRPC.TL_availableReaction r = MediaDataController.getInstance(currentAccount).getReactionsMap().get(visibleReaction.emojicon);
-                    if (r != null && r.activate_animation != null) {
+                    if (r != null && !ReactionsUtils.hasAnimation(r)) {
+                        previewImageReceiver = new ImageReceiver(parent);
+                        previewImageReceiver.setLayerNum(7);
+                        previewImageReceiver.onAttachedToWindow();
+                        previewImageReceiver.setImageBitmap(Emoji.getEmojiDrawable(visibleReaction.emojicon));
+                    } else if (r != null && r.activate_animation != null) {
                         //imageReceiver.setImage(ImageLocation.getForDocument(r.static_icon), "40_40", svgThumb, "webp", r, 1);
                         SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(r.static_icon, Theme.key_windowBackgroundGray, 1.0f);
                         previewImageReceiver = new ImageReceiver(parent);
@@ -1652,7 +1661,9 @@ public class ReactionsLayoutInBubble {
             imageReceiver.setParentView(parentView);
             imageReceiver.setUniqKeyPrefix(Integer.toString(animationUniq++));
             TLRPC.TL_availableReaction r = MediaDataController.getInstance(currentAccount).getReactionsMap().get(reaction.emojicon);
-            if (r != null) {
+            if (r != null && !ReactionsUtils.hasAnimation(r)) {
+                imageReceiver.setImageBitmap(Emoji.getEmojiDrawable(reaction.emojicon));
+            } else if (r != null) {
                 imageReceiver.setImage(ImageLocation.getForDocument(r.center_icon), "40_40_nolimit", null, "tgs", r, 1);
             }
             imageReceiver.setAutoRepeat(0);

@@ -803,6 +803,15 @@ public class MediaDataController extends BaseController {
             for (int i = 0; i < reactionsList.size(); i++) {
                 reactionsList.get(i).positionInList = i;
                 reactionsMap.put(reactionsList.get(i).reaction, reactionsList.get(i));
+                // Stored reactions may carry U+FE0F (heart) while the
+                // standard list does not; alias both forms so bubbles
+                // and pickers always resolve the same reaction.
+                String alias = reactionsList.get(i).reaction.replace("\uFE0F", "");
+                if (!alias.equals(reactionsList.get(i).reaction)) {
+                    reactionsMap.put(alias, reactionsList.get(i));
+                } else {
+                    reactionsMap.put(reactionsList.get(i).reaction + "\uFE0F", reactionsList.get(i));
+                }
                 if (!reactionsList.get(i).inactive) {
                     enabledReactionsList.add(reactionsList.get(i));
                 }
@@ -837,12 +846,18 @@ public class MediaDataController extends BaseController {
         int N = Math.min(arrayList.size(), 10);
         for (int i = 0; i < N; i++) {
             TLRPC.TL_availableReaction reaction = arrayList.get(i);
+            if (reaction.activate_animation instanceof TLRPC.TL_documentEmpty) {
+                continue; // standard emoji: bundled drawable, no file
+            }
             preloadImage(ImageLocation.getForDocument(reaction.activate_animation), FileLoader.PRIORITY_LOW);
             preloadImage(ImageLocation.getForDocument(reaction.appear_animation), FileLoader.PRIORITY_LOW);
         }
 
         for (int i = 0; i < N; i++) {
             TLRPC.TL_availableReaction reaction = arrayList.get(i);
+            if (reaction.effect_animation instanceof TLRPC.TL_documentEmpty) {
+                continue;
+            }
             preloadImage(ImageLocation.getForDocument(reaction.effect_animation), FileLoader.PRIORITY_LOW);
         }
     }

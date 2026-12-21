@@ -65,6 +65,44 @@ public final class FlashSupabaseClient {
         }
     }
 
+    /**
+     * org.json optString() turns a JSON null into the literal text "null"
+     * (JSONObject.NULL.toString()), which then rendered as a real label /
+     * name / username chip in original screens (member tag "null",
+     * 2026-12-21). Strip null-valued keys recursively at the parse
+     * boundary so every optString/optJSONObject falls back correctly.
+     * isNull(key) still returns true for a missing key, so existing
+     * isNull checks keep their meaning.
+     */
+    static JSONObject stripNulls(JSONObject json) {
+        if (json == null) return null;
+        java.util.Iterator<String> keys = json.keys();
+        java.util.ArrayList<String> remove = new java.util.ArrayList<>();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            Object value = json.opt(key);
+            if (value == null || value == JSONObject.NULL) {
+                remove.add(key);
+            } else if (value instanceof JSONObject) {
+                stripNulls((JSONObject) value);
+            } else if (value instanceof JSONArray) {
+                stripNulls((JSONArray) value);
+            }
+        }
+        for (String key : remove) json.remove(key);
+        return json;
+    }
+
+    static JSONArray stripNulls(JSONArray array) {
+        if (array == null) return null;
+        for (int i = 0; i < array.length(); i++) {
+            Object value = array.opt(i);
+            if (value instanceof JSONObject) stripNulls((JSONObject) value);
+            else if (value instanceof JSONArray) stripNulls((JSONArray) value);
+        }
+        return array;
+    }
+
     private static FlashSupabaseClient instance;
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
     private final FlashSessionStore store;
@@ -143,7 +181,7 @@ public final class FlashSupabaseClient {
                         "application/json", auth);
                 FlashConnection.onHttpReached();
                 safeSuccess(callback, text == null || text.isEmpty()
-                        ? new JSONObject() : new JSONObject(text));
+                        ? new JSONObject() : stripNulls(new JSONObject(text)));
             } catch (HttpError e) {
                 reportHttp(e.code);
                 // Expired access token: refresh (rotating) and retry the
@@ -197,8 +235,8 @@ public final class FlashSupabaseClient {
                     String t = text.trim();
                     // PostgREST: table/RPC-table = array, composite RPC = object,
                     // scalar RPC (uuid/void) = JSON string/number. Wrap non-arrays.
-                    safeSuccess(callback, t.startsWith("[") ? new JSONArray(t)
-                            : new JSONArray().put(t.startsWith("{") ? new JSONObject(t) : t));
+                    safeSuccess(callback, stripNulls(t.startsWith("[") ? new JSONArray(t)
+                            : new JSONArray().put(t.startsWith("{") ? new JSONObject(t) : t)));
                 }
             } catch (HttpError e) {
                 reportHttp(e.code);
@@ -227,10 +265,16 @@ public final class FlashSupabaseClient {
         conn.setRequestMethod(method);
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(30000);
-        conn.setRequestProperty("apikey", FlashServerConfig.SUPABASE_PUBLISHABLE_KEY);
-        conn.setRequestProperty("Authorization", "Bearer "
-                + (auth && accessToken != null ? accessToken
-                   : FlashServerConfig.SUPABASE_PUBLISHABLE_KEY));
+        // External media (searched GIFs) must not receive our Supabase
+        // headers: only our own storage/API hosts get them.
+        if (auth || url.startsWith(FlashServerConfig.STORAGE_URL)
+                || url.startsWith(FlashServerConfig.SUPABASE_URL)) {
+            conn.setRequestProperty("apikey",
+                    FlashServerConfig.SUPABASE_PUBLISHABLE_KEY);
+            conn.setRequestProperty("Authorization", "Bearer "
+                    + (auth && accessToken != null ? accessToken
+                       : FlashServerConfig.SUPABASE_PUBLISHABLE_KEY));
+        }
         if (body != null) {
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", contentType);
@@ -363,10 +407,14 @@ public final class FlashSupabaseClient {
         conn.setRequestMethod(method);
         conn.setConnectTimeout(20000);
         conn.setReadTimeout(120000);
-        conn.setRequestProperty("apikey", FlashServerConfig.SUPABASE_PUBLISHABLE_KEY);
-        conn.setRequestProperty("Authorization", "Bearer "
-                + (auth && accessToken != null ? accessToken
-                   : FlashServerConfig.SUPABASE_PUBLISHABLE_KEY));
+        if (auth || url.startsWith(FlashServerConfig.STORAGE_URL)
+                || url.startsWith(FlashServerConfig.SUPABASE_URL)) {
+            conn.setRequestProperty("apikey",
+                    FlashServerConfig.SUPABASE_PUBLISHABLE_KEY);
+            conn.setRequestProperty("Authorization", "Bearer "
+                    + (auth && accessToken != null ? accessToken
+                       : FlashServerConfig.SUPABASE_PUBLISHABLE_KEY));
+        }
         if (range != null) conn.setRequestProperty("Range", range);
         if (body != null) {
             conn.setDoOutput(true);
@@ -430,9 +478,9 @@ public final class FlashSupabaseClient {
                 if (code < 200 || code >= 300) throw new HttpError(code, sb.toString());
                 FlashConnection.onHttpReached();
                 String text = sb.toString().trim();
-                safeSuccess(callback, text.startsWith("[") ? new JSONArray(text)
+                safeSuccess(callback, stripNulls(text.startsWith("[") ? new JSONArray(text)
                         : new JSONArray().put(text.isEmpty() ? new JSONObject()
-                                : new JSONObject(text)));
+                                : new JSONObject(text))));
             } catch (HttpError e) {
                 reportHttp(e.code);
                 if (e.code == 401 && !retried && refreshToken != null

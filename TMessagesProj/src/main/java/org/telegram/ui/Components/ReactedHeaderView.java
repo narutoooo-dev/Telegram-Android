@@ -258,7 +258,11 @@ public class ReactedHeaderView extends FrameLayout {
                     if (message.messageOwner.reactions != null && message.messageOwner.reactions.results.size() == 1 && !list.reactions.isEmpty()) {
                         for (TLRPC.TL_availableReaction r : MediaDataController.getInstance(currentAccount).getReactionsList()) {
                             if (r.reaction.equals(list.reactions.get(0).reaction)) {
-                                reactView.setImage(ImageLocation.getForDocument(r.center_icon), "40_40_lastreactframe", "webp", null, r);
+                                if (!org.telegram.ui.Components.Reactions.ReactionsUtils.hasAnimation(r)) {
+                                    reactView.setImageDrawable(org.telegram.messenger.Emoji.getEmojiDrawable(r.reaction));
+                                } else {
+                                    reactView.setImage(ImageLocation.getForDocument(r.center_icon), "40_40_lastreactframe", "webp", null, r);
+                                }
                                 reactView.setVisibility(VISIBLE);
                                 reactView.setAlpha(0);
                                 reactView.animate().alpha(1f).start();

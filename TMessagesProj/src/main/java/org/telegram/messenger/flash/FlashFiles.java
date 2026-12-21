@@ -301,6 +301,12 @@ public final class FlashFiles {
             audio.title = name;
             document.attributes.add(audio);
         }
+        if ("gif".equals(kind) || "image/gif".equals(mime)) {
+            // Original GIF cells key off the animated attribute; without
+            // it a GIF rendered/previewed as a plain document file.
+            document.attributes.add(
+                    new TLRPC.TL_documentAttributeAnimated());
+        }
         if ("sticker".equals(kind)) {
             TLRPC.TL_documentAttributeSticker sticker =
                     new TLRPC.TL_documentAttributeSticker();
@@ -437,11 +443,22 @@ public final class FlashFiles {
         POOL.execute(() -> {
             try {
                 long end = offset + Math.max(1, limit) - 1;
-                String url = FlashServerConfig.STORAGE_URL
+                boolean external = "external".equals(bucket);
+                String url = external ? path
+                        : FlashServerConfig.STORAGE_URL
                         + ("avatars".equals(bucket) ? "/object/public/" : "/object/authenticated/")
                         + bucket + "/" + path;
                 byte[] bytes = FlashBridge.client().rawBytes("GET", url, null, null,
-                        !"avatars".equals(bucket), "bytes=" + offset + "-" + end);
+                        !external && !"avatars".equals(bucket),
+                        external ? null : "bytes=" + offset + "-" + end);
+                if (external && offset > 0) {
+                    // External GIF host may ignore Range; slice locally so
+                    // upload.getFile offsets stay truthful.
+                    int from = (int) Math.min(offset, bytes.length);
+                    int to = (int) Math.min(bytes.length, offset + Math.max(1, limit));
+                    bytes = java.util.Arrays.copyOfRange(bytes, from,
+                            Math.max(from, to));
+                }
                 TLRPC.TL_upload_file result = new TLRPC.TL_upload_file();
                 result.type = new TLRPC.TL_storage_filePartial();
                 result.mtime = (int) (System.currentTimeMillis() / 1000);

@@ -1927,8 +1927,8 @@ final class FlashExtra {
                             } else if (rows.length() == 1
                                     && rows.opt(0) instanceof String) {
                                 try {
-                                    items = new JSONArray(
-                                            (String) rows.opt(0));
+                                    items = FlashSupabaseClient.stripNulls(
+                                            new JSONArray((String) rows.opt(0)));
                                 } catch (Exception ignored) {
                                     items = new JSONArray();
                                 }

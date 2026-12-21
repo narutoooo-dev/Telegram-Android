@@ -24,15 +24,34 @@ public final class FlashChatRepository {
         client.rpc("get_chat_list", new JSONObject(), cb);
     }
 
-    /** History page for the original chat screen, newest first. */
-    public void loadHistory(String chatId, String beforeIso, int limit,
+    /**
+     * History page for the original chat screen, newest first.
+     * Ordered/paged by the server seq (v38 messages.seq): created_at
+     * ties and UUID-hash ids scrambled chronological order in the
+     * original screen, which sorts by message id. Falls back to
+     * created_at ordering only while the server predates v38.
+     */
+    public void loadHistory(String chatId, long beforeSeq, String beforeIso,
+                            int limit,
                             FlashSupabaseClient.Callback<JSONArray> cb) {
-        String q = "chat_id=eq." + chatId
-                + "&deleted_at=is.null"
+        String base = "chat_id=eq." + chatId + "&deleted_at=is.null";
+        String select = "&select=*,message_reactions(user_id,emoji),"
+                + "message_attachments(*)";
+        String bySeq = base
+                + (beforeSeq > 0 ? "&seq=lt." + beforeSeq : "")
+                + "&order=seq.desc&limit=" + limit + select;
+        String byDate = base
                 + (beforeIso != null ? "&created_at=lt." + enc(beforeIso) : "")
-                + "&order=created_at.desc&limit=" + limit
-                + "&select=*,message_reactions(user_id,emoji),message_attachments(*)";
-        client.select("messages", q, cb);
+                + "&order=created_at.desc&limit=" + limit + select;
+        client.select("messages", bySeq,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        cb.onSuccess(rows);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        client.select("messages", byDate, cb);
+                    }
+                });
     }
 
     /** Polling fallback until the Realtime WebSocket transport lands:
@@ -41,7 +60,17 @@ public final class FlashChatRepository {
                               FlashSupabaseClient.Callback<JSONArray> cb) {
         client.select("messages", "chat_id=eq." + chatId
                 + "&created_at=gt." + enc(afterIso)
-                + "&order=created_at.asc&select=*", cb);
+                + "&order=seq.asc,created_at.asc&select=*",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        cb.onSuccess(rows);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        client.select("messages", "chat_id=eq." + chatId
+                                + "&created_at=gt." + enc(afterIso)
+                                + "&order=created_at.asc&select=*", cb);
+                    }
+                });
     }
 
     public void sendText(String chatId, String text, String replyToId,
@@ -82,8 +111,18 @@ public final class FlashChatRepository {
     }
 
     public void loadComments(String channelPostId, FlashSupabaseClient.Callback<JSONArray> cb) {
-        client.select("messages", "thread_root_id=eq." + channelPostId
-                + "&deleted_at=is.null&order=created_at.asc&select=*", cb);
+        String base = "thread_root_id=eq." + channelPostId
+                + "&deleted_at=is.null&select=*";
+        client.select("messages", base + "&order=seq.asc",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        cb.onSuccess(rows);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        client.select("messages",
+                                base + "&order=created_at.asc", cb);
+                    }
+                });
     }
 
     public void createDirectChat(String otherUserId,

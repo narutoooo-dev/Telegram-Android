@@ -213,7 +213,7 @@ public final class FlashRealtimeTransport {
 
     private void handleFrame(String text) {
         try {
-            JSONObject json = new JSONObject(text);
+            JSONObject json = FlashSupabaseClient.stripNulls(new JSONObject(text));
             String topic = json.optString("topic");
             String event = json.optString("event");
             JSONObject payload = json.optJSONObject("payload");

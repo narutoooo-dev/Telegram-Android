@@ -2142,7 +2142,11 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
 //                }
             } else if (currentReaction.emojicon != null) {
                 TLRPC.TL_availableReaction defaultReaction = MediaDataController.getInstance(currentAccount).getReactionsMap().get(currentReaction.emojicon);
-                if (defaultReaction != null) {
+                if (defaultReaction != null && !org.telegram.ui.Components.Reactions.ReactionsUtils.hasAnimation(defaultReaction)) {
+                    enterImageView.getImageReceiver().setImageBitmap(Emoji.getEmojiDrawable(currentReaction.emojicon));
+                    loopImageView.getImageReceiver().setImageBitmap(Emoji.getEmojiDrawable(currentReaction.emojicon));
+                    pressedBackupImageView.getImageReceiver().setImageBitmap(Emoji.getEmojiDrawable(currentReaction.emojicon));
+                } else if (defaultReaction != null) {
                     SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(defaultReaction.activate_animation, Theme.key_windowBackgroundWhiteGrayIcon, 0.2f);
                     if (!LiteMode.isEnabled(LiteMode.FLAG_ANIMATED_EMOJI_REACTIONS) || type == TYPE_STICKER_SET_EMOJI) {
                         if (SharedConfig.getDevicePerformanceClass() <= SharedConfig.PERFORMANCE_CLASS_LOW || type == TYPE_STICKER_SET_EMOJI) {

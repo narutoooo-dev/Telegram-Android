@@ -2200,6 +2200,46 @@ public class MessagesStorage extends BaseController {
         });
     }
 
+    /**
+     * Flash server one-time identity cache heal: older builds cached
+     * messages with hash ids (random order, some in the ephemeral id
+     * range), megagroup messages flagged as channel posts, and the
+     * literal rank "null" in participant rows. Drop only the
+     * message/dialog/participant cache tables so the server rebuilds
+     * them with seq ids and exact labels; account, users, chats,
+     * contacts and settings are untouched.
+     */
+    public void flashResetMessageIdentityCache() {
+        storageQueue.postRunnable(() -> {
+            try {
+                String[] tables = {
+                        "messages_v2", "messages_topics", "dialogs",
+                        "saved_dialogs", "messages_holes",
+                        "messages_holes_topics", "media_v4",
+                        "media_holes_v2", "media_holes_topics",
+                        "chat_pinned_v2", "chat_pinned_count",
+                        "channel_admins_v3", "channel_users_v2",
+                        "chat_settings_v2", "polls_v2",
+                        "reaction_mentions", "reaction_mentions_topics",
+                        "poll_votes_mentions", "poll_votes_mentions_topics",
+                        "ephemeral_messages", "scheduled_messages_v2",
+                        "randoms_v2", "bot_keyboard", "bot_keyboard_topics",
+                        "media_counts_v2", "media_counts_topics"
+                };
+                for (String table : tables) {
+                    try {
+                        database.executeFast("DELETE FROM " + table)
+                                .stepThis().dispose();
+                    } catch (Exception ignored) {
+                        // Table absent in this schema version.
+                    }
+                }
+            } catch (Exception e) {
+                checkSQLException(e);
+            }
+        });
+    }
+
     public void clearLocalDatabase() {
         storageQueue.postRunnable(() -> {
             SQLiteCursor cursor = null;

@@ -85,7 +85,7 @@ public final class FlashRealtime {
     /** Parse one incoming text frame; returns true if it was dispatched. */
     public boolean handleFrame(String text) {
         try {
-            JSONObject json = new JSONObject(text);
+            JSONObject json = FlashSupabaseClient.stripNulls(new JSONObject(text));
             String topic = json.optString("topic");
             String event = json.optString("event");
             JSONObject payload = json.optJSONObject("payload");

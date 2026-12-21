@@ -988,8 +988,10 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                     if (selectedReactionView.isDefaultReaction) {
                         setBigReactionAnimatedEmoji(null);
                         TLRPC.TL_availableReaction reaction = MediaDataController.getInstance(currentAccount).getReactionsMap().get(selectedReactionView.reaction.emojicon);
-                        if (reaction != null) {
+                        if (reaction != null && ReactionsUtils.hasAnimation(reaction)) {
                             bigReactionImageReceiver.setImage(ImageLocation.getForDocument(reaction.select_animation), ReactionsUtils.SELECT_ANIMATION_FILTER, null, null, null, 0, "tgs", selectedReactionView.reaction, 0);
+                        } else {
+                            bigReactionImageReceiver.setImageBitmap(Emoji.getEmojiDrawable(selectedReactionView.reaction.emojicon));
                         }
                     } else {
                         setBigReactionAnimatedEmoji(new AnimatedEmojiDrawable(AnimatedEmojiDrawable.CACHE_TYPE_ALERT_PREVIEW_LARGE, currentAccount, selectedReactionView.span.documentId));
@@ -2302,7 +2304,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                 } else if (!currentReaction.isEffect && currentReaction.emojicon != null) {
                     imageView.isDefaultReaction = true;
                     TLRPC.TL_availableReaction reaction = MediaDataController.getInstance(currentAccount).getReactionsMap().get(currentReaction.emojicon);
-                    if (reaction != null) {
+                    if (reaction != null && ReactionsUtils.hasAnimation(reaction)) {
                         SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(reaction.activate_animation, Theme.key_windowBackgroundWhiteGrayIcon, 0.2f);
                         if (!LiteMode.isEnabled(LiteMode.FLAG_ANIMATED_EMOJI_REACTIONS)) {
                             imageView.imageReceiver.setImage(ImageLocation.getForDocument(reaction.select_animation), "60_60_firstframe", null, null, svgThumb, 0, "tgs", currentReaction, 0);
@@ -2316,7 +2318,10 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                     }
                     imageView.span = null;
                     imageView.document = null;
-                    imageView.setDrawable(null);
+                    // Standard reaction (no animation document on our
+                    // server): bundled standard emoji drawable.
+                    imageView.setDrawable(ReactionsUtils.hasAnimation(reaction)
+                            ? null : Emoji.getEmojiDrawable(currentReaction.emojicon));
                     if (imageView.premiumLockIconView != null) {
                         imageView.premiumLockIconView.setVisibility(View.GONE);
                         imageView.premiumLockIconView.setImageReceiver(null);
@@ -2693,7 +2698,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                 if (!currentReaction.isEffect && currentReaction.emojicon != null) {
                     imageView.isDefaultReaction = true;
                     TLRPC.TL_availableReaction reaction = MediaDataController.getInstance(currentAccount).getReactionsMap().get(currentReaction.emojicon);
-                    if (reaction != null) {
+                    if (reaction != null && ReactionsUtils.hasAnimation(reaction)) {
                         SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(reaction.activate_animation, Theme.key_windowBackgroundWhiteGrayIcon, 0.2f);
                         if (!LiteMode.isEnabled(LiteMode.FLAG_ANIMATED_EMOJI_REACTIONS)) {
                             imageView.imageReceiver.setImage(ImageLocation.getForDocument(reaction.select_animation), "60_60_firstframe", null, null, svgThumb, 0, "tgs", currentReaction, 0);
@@ -2707,7 +2712,10 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                     }
                     imageView.span = null;
                     imageView.document = null;
-                    imageView.setDrawable(null);
+                    // Standard reaction (no animation document on our
+                    // server): bundled standard emoji drawable.
+                    imageView.setDrawable(ReactionsUtils.hasAnimation(reaction)
+                            ? null : Emoji.getEmojiDrawable(currentReaction.emojicon));
                     if (imageView.premiumLockIconView != null) {
                         imageView.premiumLockIconView.setVisibility(View.GONE);
                         imageView.premiumLockIconView.setImageReceiver(null);
@@ -2851,7 +2859,24 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                         imageView.setSticker(document, emojiGridView);
                     } else if (type == TYPE_CHAT_REACTIONS) {
                         TLRPC.Document document = recentStickers.get(resentPosition);
-                        imageView.setSticker(document, emojiGridView);
+                        if (document instanceof TLRPC.TL_documentEmpty) {
+                            // Standard reaction: no animation file,
+                            // draw the bundled standard emoji.
+                            imageView.document = document;
+                            imageView.span = null;
+                            imageView.isStaticIcon = true;
+                            if (imageView.imageReceiver != null) {
+                                imageView.imageReceiver.clearImage();
+                            }
+                            for (TLRPC.TL_availableReaction r : MediaDataController.getInstance(currentAccount).getEnabledReactionsList()) {
+                                if (r.activate_animation != null && r.activate_animation.id == document.id) {
+                                    imageView.setDrawable(Emoji.getEmojiDrawable(r.reaction));
+                                    break;
+                                }
+                            }
+                        } else {
+                            imageView.setSticker(document, emojiGridView);
+                        }
                         selected = document != null && selectedDocumentIds.contains(document.id);
                     } else {
                         imageView.span = recent.get(resentPosition);

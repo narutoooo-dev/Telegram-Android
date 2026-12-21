@@ -14,6 +14,7 @@ import org.telegram.messenger.DocumentObject;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.ImageLocation;
 import org.telegram.messenger.ImageReceiver;
+import org.telegram.messenger.Emoji;
 import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.SvgHelper;
 import org.telegram.messenger.UserConfig;
@@ -63,7 +64,9 @@ public class ReactionImageHolder {
         }
         if (currentReaction.emojicon != null) {
             TLRPC.TL_availableReaction defaultReaction = MediaDataController.getInstance(currentAccount).getReactionsMap().get(currentReaction.emojicon);
-            if (defaultReaction != null) {
+            if (defaultReaction != null && !ReactionsUtils.hasAnimation(defaultReaction)) {
+                imageReceiver.setImageBitmap(Emoji.getEmojiDrawable(currentReaction.emojicon));
+            } else if (defaultReaction != null) {
                 SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(defaultReaction.select_animation, Theme.key_windowBackgroundWhiteGrayIcon, 0.2f);
                 imageReceiver.setImage(ImageLocation.getForDocument(defaultReaction.select_animation), filter, null, null, svgThumb, 0, "tgs", currentReaction, 0);
 //                imageReceiver.setAllowStartAnimation(false);
@@ -86,7 +89,7 @@ public class ReactionImageHolder {
         if (reaction == null) return;
         if (reaction.emojicon != null) {
             TLRPC.TL_availableReaction defaultReaction = MediaDataController.getInstance(currentAccount).getReactionsMap().get(reaction.emojicon);
-            if (defaultReaction != null) {
+            if (defaultReaction != null && ReactionsUtils.hasAnimation(defaultReaction)) {
                 FileLoader.getInstance(currentAccount).loadFile(defaultReaction.select_animation, reaction, FileLoader.PRIORITY_LOW, 0);
             }
         } else {

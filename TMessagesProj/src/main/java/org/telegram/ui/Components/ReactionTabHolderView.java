@@ -137,8 +137,12 @@ public class ReactionTabHolderView extends FrameLayout implements Theme.Colorabl
         if (reaction.emojicon != null) {
             for (TLRPC.TL_availableReaction r : MediaDataController.getInstance(currentAccount).getReactionsList()) {
                 if (r.reaction.equals(reaction.emojicon)) {
-                    SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(r.static_icon, Theme.key_windowBackgroundGray, 1.0f);
-                    reactView.setImage(ImageLocation.getForDocument(r.center_icon), "40_40_lastreactframe", "webp", svgThumb, r);
+                    if (!org.telegram.ui.Components.Reactions.ReactionsUtils.hasAnimation(r)) {
+                        reactView.setImageDrawable(org.telegram.messenger.Emoji.getEmojiDrawable(r.reaction));
+                    } else {
+                        SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(r.static_icon, Theme.key_windowBackgroundGray, 1.0f);
+                        reactView.setImage(ImageLocation.getForDocument(r.center_icon), "40_40_lastreactframe", "webp", svgThumb, r);
+                    }
                     reactView.setVisibility(VISIBLE);
                     iconView.setVisibility(GONE);
                     break;

@@ -35,6 +35,19 @@ public class ReactionsUtils {
     public static final String SELECT_ANIMATION_FILTER = "60_60_pcache";
     public static final String ACTIVATE_ANIMATION_FILTER = "30_30_pcache";
 
+    /**
+     * Standard reactions on our server have no animation document
+     * (TL_documentEmpty): the original screens draw them with the
+     * bundled standard emoji drawable instead of a blank box.
+     * Flash custom reactions keep their real animation.
+     */
+    public static boolean hasAnimation(TLRPC.TL_availableReaction reaction) {
+        return reaction != null
+                && reaction.activate_animation != null
+                && !(reaction.activate_animation
+                        instanceof TLRPC.TL_documentEmpty);
+    }
+
     public static boolean compare(TLRPC.Reaction reaction, ReactionsLayoutInBubble.VisibleReaction visibleReaction) {
         if (reaction instanceof TLRPC.TL_reactionEmoji && visibleReaction.documentId == 0 && TextUtils.equals(((TLRPC.TL_reactionEmoji) reaction).emoticon, visibleReaction.emojicon)) {
             return true;
@@ -148,6 +161,11 @@ public class ReactionsUtils {
     public static void addReactionToEditText(TLRPC.TL_availableReaction availableReaction, HashMap<Long, AnimatedEmojiSpan> selectedEmojis, List<Long> selectedEmojisIds, Editable editText, SelectAnimatedEmojiDialog selectAnimatedEmojiDialog, Paint.FontMetricsInt fontMetricsInt) {
         long id = availableReaction.activate_animation.id;
         AnimatedEmojiSpan span = createAnimatedEmojiSpan(availableReaction.activate_animation, id, fontMetricsInt);
+        if (!hasAnimation(availableReaction)) {
+            span.emoji = availableReaction.reaction;
+            span.standard = true;
+            span.cacheType = AnimatedEmojiDrawable.CACHE_TYPE_STANDARD_EMOJI;
+        }
         selectedEmojis.put(id, span);
         selectedEmojisIds.add(id);
         editText.append(createSpannableText(span, availableReaction.reaction));
@@ -181,6 +199,9 @@ public class ReactionsUtils {
                     if (availableReaction == null) {
                         continue;
                     }
+                    if (!hasAnimation(availableReaction)) {
+                        continue;
+                    }
                     TLRPC.Document document = availableReaction.activate_animation;
                     animatedEmojiDrawable = AnimatedEmojiDrawable.make(UserConfig.selectedAccount, AnimatedEmojiDrawable.getCacheTypeForEnterView(), document);
                 } else if (reaction instanceof TLRPC.TL_reactionCustomEmoji) {
@@ -195,6 +216,9 @@ public class ReactionsUtils {
         } else if (chatFull.available_reactions instanceof TLRPC.TL_chatReactionsAll) {
             for (TLRPC.TL_availableReaction availableReaction : MediaDataController.getInstance(UserConfig.selectedAccount).getEnabledReactionsList()) {
                 if (availableReaction == null) {
+                    continue;
+                }
+                if (!hasAnimation(availableReaction)) {
                     continue;
                 }
                 TLRPC.Document document = availableReaction.activate_animation;

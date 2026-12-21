@@ -621,7 +621,14 @@ public class ReactionsEffectOverlay {
             availableReaction = MediaDataController.getInstance(currentAccount).getReactionsMap().get(reaction.emojicon);
         }
         if (availableReaction != null || visibleReaction.documentId != 0) {
-            if (availableReaction != null) {
+            if (availableReaction != null && !ReactionsUtils.hasAnimation(availableReaction)) {
+                // Standard reaction: no effect animation on our
+                // server; show the bundled standard emoji itself.
+                emojiImageView.getImageReceiver().setImageBitmap(
+                        org.telegram.messenger.Emoji.getEmojiDrawable(visibleReaction.emojicon));
+                emojiStaticImageView.getImageReceiver().setImageBitmap(
+                        org.telegram.messenger.Emoji.getEmojiDrawable(visibleReaction.emojicon));
+            } else if (availableReaction != null) {
                 if (animationType != ONLY_MOVE_ANIMATION) {
                     if ((animationType == SHORT_ANIMATION && LiteMode.isEnabled(LiteMode.FLAG_ANIMATED_EMOJI_CHAT)) || animationType == LONG_ANIMATION)  {
                         TLRPC.Document document = animationType == SHORT_ANIMATION ? availableReaction.around_animation : availableReaction.effect_animation;
@@ -700,7 +707,7 @@ public class ReactionsEffectOverlay {
             ((FrameLayout.LayoutParams) emojiImageView.getLayoutParams()).leftMargin = leftOffset;
 
             if (animationType != SHORT_ANIMATION && !isStories) {
-                if (availableReaction != null) {
+                if (availableReaction != null && ReactionsUtils.hasAnimation(availableReaction)) {
                     emojiStaticImageView.getImageReceiver().setImage(ImageLocation.getForDocument(availableReaction.center_icon), "40_40_lastreactframe", null, "webp", availableReaction, 1);
                 }
                 container.addView(emojiStaticImageView);
