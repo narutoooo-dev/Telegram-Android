@@ -2864,8 +2864,6 @@ public final class FlashBridge {
         // setting them showed Off/0 and no inbox thread.
         result.broadcast_messages_allowed =
                 chat.optBoolean("direct_messages_enabled", false);
-        result.paid_reactions_available =
-                chat.optBoolean("paid_reactions_enabled", false);
         String monoId = cleanText(
                 chat.optString("linked_monoforum_chat_id", null));
         if (monoId != null) {
