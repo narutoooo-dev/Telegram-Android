@@ -396,7 +396,8 @@ final class FlashBusiness {
             return handleInner(request, cb);
         } catch (Throwable e) {
             org.telegram.messenger.FileLog.e(e);
-            FlashBridge.err(cb, 500, "FLASH_ERROR");
+            // Unknown local failure: silent 406, never generic banner.
+            FlashBridge.errSilent(cb, "FLASH_ERROR");
             return true;
         }
     }
@@ -1387,3 +1388,4 @@ final class FlashBusiness {
         return lang;
     }
 }
+

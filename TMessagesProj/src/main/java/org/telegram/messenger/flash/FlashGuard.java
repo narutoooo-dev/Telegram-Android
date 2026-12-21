@@ -50,15 +50,13 @@ final class FlashGuard {
         }
     }
 
-    /** Post to the UI thread guarded; failure shows the original bulletin. */
+    /** Post to the UI thread guarded; failure is logged only. A
+     *  background UI update that throws must not turn a successful /
+     *  background sync into the generic "An error occurred." banner
+     *  (2026-12-21 channel open); the original screen keeps its state
+     *  and the next sync re-renders. */
     static void ui(String where, Runnable r) {
-        AndroidUtilities.runOnUIThread(() -> run(where, r, () -> {
-            try {
-                org.telegram.ui.Components.BulletinFactory.showError("FLASH_ERROR");
-            } catch (Throwable t) {
-                FileLog.e(t);
-            }
-        }));
+        AndroidUtilities.runOnUIThread(() -> run(where, r, null));
     }
 
     /** Delayed retry (login polling etc.) guarded the same way. */
@@ -85,3 +83,4 @@ final class FlashGuard {
         return s == null || s.trim().isEmpty();
     }
 }
+

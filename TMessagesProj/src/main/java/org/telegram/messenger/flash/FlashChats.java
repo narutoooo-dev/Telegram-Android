@@ -1311,8 +1311,12 @@ final class FlashChats {
 
     private static void getFullChat(String chatId, boolean channel,
                                     RequestDelegate cb) {
+        // Background enrichment on chat/channel open: the screen already
+        // renders from cache, so a mapping/server miss here must never
+        // banner over visible messages (2026-12-21 Flash Team channel).
+        // Silent 406 keeps the cached full chat; text stays for logs.
         if (chatId == null) {
-            FlashBridge.err(cb, 400, "CHAT_ID_INVALID");
+            FlashBridge.errSilent(cb, "CHAT_ID_INVALID");
             return;
         }
         FlashBridge.client().select("chats", "id=eq." + chatId + "&select=*",
@@ -1320,7 +1324,7 @@ final class FlashChats {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject chat = rows.length() > 0 ? rows.optJSONObject(0) : null;
                         if (chat == null) {
-                            FlashBridge.err(cb, 400, "CHAT_ID_INVALID");
+                            FlashBridge.errSilent(cb, "CHAT_ID_INVALID");
                             return;
                         }
                         if ("community".equals(chat.optString("type", ""))) {
@@ -1341,7 +1345,7 @@ final class FlashChats {
                                 });
                     }
                     @Override public void onError(int code, String msg) {
-                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        FlashBridge.errSilent(cb, "FLASH_ERROR");
                     }
                 });
     }
@@ -2059,7 +2063,8 @@ final class FlashChats {
                         });
                     }
                     @Override public void onError(int c, String m) {
-                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        // Background participant probe: never banner.
+                        FlashBridge.errSilent(cb, "FLASH_ERROR");
                     }
                 });
     }
@@ -2194,7 +2199,7 @@ final class FlashChats {
                             });
                         }
                         @Override public void onError(int code, String msg) {
-                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                            FlashBridge.errSilent(cb, "FLASH_ERROR");
                         }
                     });
         });
@@ -6086,3 +6091,4 @@ final class FlashChats {
     }
 
 }
+

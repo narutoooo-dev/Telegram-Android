@@ -411,7 +411,7 @@ public class AlertsCreator {
             } else if (error.text.startsWith("FLOOD_WAIT")) {
                 showFloodWaitAlert(error.text, fragment);
             } else {
-                showSimpleAlert(fragment, LocaleController.getString(R.string.ImportErrorTitle), LocaleController.getString(R.string.ErrorOccurred) + "\n" + error.text);
+                showSimpleAlert(fragment, LocaleController.getString(R.string.ImportErrorTitle), BulletinFactory.errorText(error.text));
             }
         } else if (request instanceof TL_account.saveSecureValue || request instanceof TL_account.getAuthorizationForm) {
             if (fragment == null) {
@@ -424,7 +424,7 @@ public class AlertsCreator {
             } else if ("APP_VERSION_OUTDATED".equals(error.text)) {
                 showUpdateAppAlert(fragment.getParentActivity(), LocaleController.getString(R.string.UpdateAppAlert), true);
             } else {
-                showSimpleAlert(fragment, LocaleController.getString(R.string.ErrorOccurred) + "\n" + error.text);
+                showSimpleAlert(fragment, BulletinFactory.errorText(error.text));
             }
         } else if (request instanceof TLRPC.TL_channels_joinChannel ||
                 request instanceof TLRPC.TL_channels_editAdmin ||
@@ -591,7 +591,7 @@ public class AlertsCreator {
             }
         } else if (request instanceof TLRPC.TL_messages_getAttachedStickers) {
             if (fragment != null && fragment.getParentActivity() != null) {
-                Toast.makeText(fragment.getParentActivity(), LocaleController.getString(R.string.ErrorOccurred) + "\n" + error.text, Toast.LENGTH_SHORT).show();
+                Toast.makeText(fragment.getParentActivity(), BulletinFactory.errorText(error.text), Toast.LENGTH_SHORT).show();
             }
         } else if (request instanceof TL_account.confirmPhone || request instanceof TL_account.verifyPhone || request instanceof TL_account.verifyEmail) {
             if (error.text.contains("PHONE_CODE_EMPTY") || error.text.contains("PHONE_CODE_INVALID") || error.text.contains("CODE_INVALID") || error.text.contains("CODE_EMPTY")) {
@@ -601,7 +601,7 @@ public class AlertsCreator {
             } else if (error.text.startsWith("FLOOD_WAIT")) {
                 return showSimpleAlert(fragment, LocaleController.getString(R.string.FloodWait));
             } else {
-                return showSimpleAlert(fragment, error.text);
+                return showSimpleAlert(fragment, BulletinFactory.errorText(error.text));
             }
         } else if (request instanceof TLRPC.TL_auth_resendCode) {
             if (error.text.contains("PHONE_NUMBER_INVALID")) {
@@ -613,7 +613,7 @@ public class AlertsCreator {
             } else if (error.text.startsWith("FLOOD_WAIT")) {
                 return showSimpleAlert(fragment, LocaleController.getString(R.string.FloodWait));
             } else if (error.code != -1000) {
-                return showSimpleAlert(fragment, LocaleController.getString(R.string.ErrorOccurred) + "\n" + error.text);
+                return showSimpleAlert(fragment, BulletinFactory.errorText(error.text));
             }
         } else if (request instanceof TL_account.sendConfirmPhoneCode) {
             if (error.code == 400) {
@@ -637,7 +637,7 @@ public class AlertsCreator {
             } else if (error.text.contains("FRESH_CHANGE_PHONE_FORBIDDEN")) {
                 showSimpleAlert(fragment, LocaleController.getString(R.string.FreshChangePhoneForbiddenTitle), LocaleController.getString(R.string.FreshChangePhoneForbidden));
             } else {
-                showSimpleAlert(fragment, error.text);
+                showSimpleAlert(fragment, BulletinFactory.errorText(error.text));
             }
         } else if (request instanceof TL_account.sendChangePhoneCode) {
             if (error.text.contains("PHONE_NUMBER_INVALID")) {
@@ -671,13 +671,13 @@ public class AlertsCreator {
             if (error.text.startsWith("FLOOD_WAIT")) {
                 showSimpleAlert(fragment, LocaleController.getString(R.string.FloodWait));
             } else {
-                showSimpleAlert(fragment, LocaleController.getString(R.string.ErrorOccurred) + "\n" + error.text);
+                showSimpleAlert(fragment, BulletinFactory.errorText(error.text));
             }
         } else if (request instanceof TL_account.getPassword || request instanceof TL_account.getTmpPassword) {
             if (error.text.startsWith("FLOOD_WAIT")) {
                 showSimpleToast(fragment, getFloodWaitString(error.text));
             } else {
-                showSimpleToast(fragment, error.text);
+                showSimpleToast(fragment, BulletinFactory.errorText(error.text));
             }
         } else if (request instanceof TLRPC.TL_payments_sendPaymentForm) {
             switch (error.text) {
@@ -688,7 +688,7 @@ public class AlertsCreator {
                     showSimpleToast(fragment, LocaleController.getString(R.string.PaymentFailed));
                     break;
                 default:
-                    showSimpleToast(fragment, error.text);
+                    showSimpleToast(fragment, BulletinFactory.errorText(error.text));
                     break;
             }
         } else if (request instanceof TLRPC.TL_payments_validateRequestedInfo) {
@@ -697,11 +697,11 @@ public class AlertsCreator {
                     showSimpleToast(fragment, LocaleController.getString(R.string.PaymentNoShippingMethod));
                     break;
                 default:
-                    showSimpleToast(fragment, error.text);
+                    showSimpleToast(fragment, BulletinFactory.errorText(error.text));
                     break;
             }
         } else if (request instanceof TLRPC.TL_payments_assignPlayMarketTransaction) {
-            showSimpleAlert(fragment, LocaleController.getString(R.string.PaymentConfirmationError) + "\n" + error.text);
+            showSimpleAlert(fragment, LocaleController.getString(R.string.PaymentConfirmationError) + "\n" + BulletinFactory.errorText(error.text));
         }
 
         return null;
@@ -6946,7 +6946,7 @@ public class AlertsCreator {
                 builder.setMessage(LocaleController.getString(R.string.VoipGroupInviteAlreadyParticipant));
                 break;
             default:
-                builder.setMessage(LocaleController.getString(R.string.ErrorOccurred) + "\n" + error.text);
+                builder.setMessage(BulletinFactory.errorText(error.text));
                 break;
         }
         builder.setPositiveButton(LocaleController.getString(R.string.OK), null);
@@ -9314,3 +9314,4 @@ public class AlertsCreator {
         });
     }
 }
+

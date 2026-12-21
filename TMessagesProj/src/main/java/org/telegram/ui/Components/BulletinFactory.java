@@ -94,8 +94,15 @@ public final class BulletinFactory {
 
     public Bulletin makeForError(TLRPC.TL_error error) {
         if (!LaunchActivity.isActive) return new Bulletin.EmptyBulletin();
+        // 406 = original silent code (background / not-user-initiated):
+        // same rule processError and showForError already apply. Without
+        // this, makeForError(...).show() bannered background failures
+        // over working screens.
+        if (error != null && error.code == 406) {
+            return new Bulletin.EmptyBulletin();
+        }
         if (error == null) {
-            return createErrorBulletin(LocaleController.formatString(R.string.UnknownError));
+            return createErrorBulletin(LocaleController.getString(R.string.ErrorOccurred));
         } else {
             return createErrorBulletin(errorText(error.text));
         }
@@ -171,8 +178,72 @@ public final class BulletinFactory {
                     ar = "إعدادات الخصوصية تمنع عرض هذا.";
                     en = "Privacy settings hide this.";
                     break;
+                case "CHAT_ADMIN_REQUIRED":
+                    ar = "يلزم أن تكون مشرفًا لتنفيذ هذا الإجراء.";
+                    en = "You need to be an admin to do this.";
+                    break;
+                case "USER_NOT_PARTICIPANT":
+                    ar = "هذا المستخدم ليس عضوًا في هذه المحادثة.";
+                    en = "This user is not a member of this chat.";
+                    break;
+                case "CHANNEL_PRIVATE":
+                    ar = "هذه القناة خاصة.";
+                    en = "This channel is private.";
+                    break;
+                case "USER_BANNED_IN_CHANNEL":
+                    ar = "أنت محظور من الإرسال في هذه المحادثة.";
+                    en = "You are banned from sending in this chat.";
+                    break;
+                case "AUTH_KEY_UNREGISTERED":
+                    ar = "انتهت الجلسة. سجّل الدخول من جديد.";
+                    en = "Your session has ended. Please log in again.";
+                    break;
+                case "USERNAME_OCCUPIED":
+                    ar = "اسم المستخدم هذا مستخدم بالفعل.";
+                    en = "This username is already in use.";
+                    break;
+                case "USERNAME_INVALID":
+                    ar = "اسم المستخدم هذا غير صالح.";
+                    en = "This username is invalid.";
+                    break;
+                case "POLL_CLOSED":
+                    ar = "هذا الاستطلاع مغلق.";
+                    en = "This poll is closed.";
+                    break;
+                case "TOPIC_DELETED":
+                    ar = "تم حذف هذا الموضوع.";
+                    en = "This topic was deleted.";
+                    break;
+                case "PHONE_NOT_OCCUPIED":
+                    ar = "لا يوجد حساب مرتبط بهذا الرقم.";
+                    en = "No account is linked to this number.";
+                    break;
+                case "INVITE_HASH_INVALID":
+                case "INVITE_HASH_EXPIRED":
+                    ar = "رابط الدعوة هذا غير صالح أو منتهي الصلاحية.";
+                    en = "This invite link is invalid or has expired.";
+                    break;
+                case "STARGIFT_UNAVAILABLE":
+                case "STARGIFT_NOT_FOUND":
+                case "GIFT_NOT_FOUND":
+                    ar = "هذه الهدية غير متاحة الآن.";
+                    en = "This gift is not available right now.";
+                    break;
+                case "PAYMENT_NOT_CONFIGURED":
+                case "BOT_NOT_CONFIGURED":
+                    ar = "هذه الميزة غير مفعّلة على الخادم بعد. حاول لاحقًا.";
+                    en = "This feature is not enabled on the server yet. Try again later.";
+                    break;
+                case "PAYMENT_CHECKOUT_FAILED":
+                    ar = "تعذر إتمام الدفع. حاول مرة أخرى.";
+                    en = "Payment could not be completed. Please try again.";
+                    break;
                 default:
-                    if (code.startsWith("FLOOD_WAIT")) {
+                    if (code.startsWith("CHAT_SEND_")
+                            && code.endsWith("_FORBIDDEN")) {
+                        ar = "لا يمكنك إرسال هذا النوع من الرسائل هنا.";
+                        en = "You can't send this kind of message here.";
+                    } else if (code.startsWith("FLOOD_WAIT")) {
                         ar = "حاول مرة أخرى بعد قليل.";
                         en = "Please try again in a little while.";
                     }
@@ -182,18 +253,14 @@ public final class BulletinFactory {
                 return LocaleController.isRTL ? ar : en;
             }
         }
-        // Flash server errors must never render as
-        // "Unknown error code: FLASH_..." in original screens.
-        if (code != null && (code.startsWith("FLASH_")
-                || code.endsWith("_INVALID") || code.endsWith("_FORBIDDEN")
-                || code.endsWith("_NOT_FOUND")
-                || code.endsWith("_NOT_CONFIGURED")
-                || "PASSWORD_NOT_SET".equals(code)
-                || "PAYMENT_NOT_FOUND".equals(code))) {
-            org.telegram.messenger.FileLog.d("Flash error: " + code);
-            return LocaleController.getString(R.string.ErrorOccurred);
-        }
-        return LocaleController.formatString(R.string.UnknownErrorCode, code);
+        // A raw server code (FLASH_*, *_INVALID, STARGIFT_*, JSON, ...)
+        // must never render in original screens as
+        // "Unknown error code: CODE". Callers that branch on a code read
+        // error.text directly; this text is only what the user reads, so
+        // an unmapped code logs for diagnosis and shows the original
+        // generic text. Specific codes are mapped above.
+        org.telegram.messenger.FileLog.d("Flash error: " + code);
+        return LocaleController.getString(R.string.ErrorOccurred);
     }
 
     public void showForError(TLRPC.TL_error error) {
@@ -202,7 +269,7 @@ public final class BulletinFactory {
     public void showForError(TLRPC.TL_error error, boolean top) {
         if (!LaunchActivity.isActive) return;
         if (error == null) {
-            Bulletin b = createErrorBulletin(LocaleController.formatString(R.string.UnknownError));
+            Bulletin b = createErrorBulletin(LocaleController.getString(R.string.ErrorOccurred));
             b.hideAfterBottomSheet = false;
             b.show(top);
         } else if (error.code != 406) {
@@ -217,7 +284,7 @@ public final class BulletinFactory {
     public void showForError(String errorCode, boolean top) {
         if (!LaunchActivity.isActive) return;
         if (TextUtils.isEmpty(errorCode)) {
-            Bulletin b = createErrorBulletin(LocaleController.formatString(R.string.UnknownError));
+            Bulletin b = createErrorBulletin(LocaleController.getString(R.string.ErrorOccurred));
             b.hideAfterBottomSheet = false;
             b.show(top);
         } else {
@@ -231,8 +298,10 @@ public final class BulletinFactory {
     }
     public void showForError(Throwable error, boolean top) {
         if (!LaunchActivity.isActive) return;
-        final String errorText = error == null ? "null" : error.getLocalizedMessage();
-        Bulletin b = createErrorBulletin(LocaleController.formatString(R.string.UnknownErrorCode, errorText));
+        // Never render a raw exception message (may carry server JSON /
+        // internal detail) in an original screen; log it instead.
+        org.telegram.messenger.FileLog.e(error);
+        Bulletin b = createErrorBulletin(LocaleController.getString(R.string.ErrorOccurred));
         b.hideAfterBottomSheet = false;
         b.show(top);
     }
@@ -257,7 +326,8 @@ public final class BulletinFactory {
     public static void showError(TLRPC.TL_error error) {
         if (!LaunchActivity.isActive) return;
         if (error != null && error.code == 406) return;
-        global().createErrorBulletin(errorText(error.text)).show();
+        global().createErrorBulletin(
+                errorText(error == null ? null : error.text)).show();
     }
 
     public enum FileType {
@@ -1773,4 +1843,5 @@ public final class BulletinFactory {
         public Runnable onAction;
     }
 }
+
 

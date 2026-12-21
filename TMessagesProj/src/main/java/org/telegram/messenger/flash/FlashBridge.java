@@ -1152,6 +1152,17 @@ public final class FlashBridge {
         }
     }
 
+    /** Background / not-user-initiated failure: deliver the error so the
+     *  original caller stops loading / keeps its cache, but with code
+     *  406, which original AlertsCreator.processError and
+     *  BulletinFactory.showForError already treat as silent. The text
+     *  stays the real code for callers that branch on it and for logs;
+     *  it never renders as a banner over a working screen. */
+    static void errSilent(RequestDelegate cb, String text) {
+        FileLog.d("FlashBridge background error (silent): " + text);
+        err(cb, 406, text);
+    }
+
     static void err(RequestDelegate cb, int code, String text) {
         if (cb == null) return;
         TLRPC.TL_error e = new TLRPC.TL_error();
@@ -1327,7 +1338,7 @@ public final class FlashBridge {
     public static boolean handle(TLObject object, RequestDelegate rawCb) {
         final RequestDelegate cb = once(rawCb, object);
         if (object == null) {
-            err(cb, 400, "FLASH_ERROR");
+            errSilent(cb, "FLASH_ERROR");
             return true;
         }
         try {
@@ -1634,9 +1645,17 @@ public final class FlashBridge {
                 // profile/account/news/settings/chats/contacts/media/stickers/
                 // economy/botfather/calls/transcription/translation/help
             } else {
+                // Unhandled TL request: most are background probes the
+                // original screens fire on chat/channel open (boosts,
+                // recommendations, counters, group-call checks...).
+                // Answering 500 FLASH_ERROR made whichever caller
+                // banners errors show the generic "An error occurred."
+                // pill over a working channel (2026-12-21). 406 is the
+                // original silent code: caller keeps cache/state, no
+                // banner, request type stays in the log for coverage.
                 FileLog.d("FlashBridge unsupported TL request: "
                         + object.getClass().getSimpleName());
-                err(cb, 500, "FLASH_ERROR");
+                errSilent(cb, "FLASH_UNSUPPORTED");
             }
         } catch (VirtualMachineError e) {
             throw e;
@@ -1647,7 +1666,11 @@ public final class FlashBridge {
             // Logged with the request type so the bug stays visible.
             FileLog.e("FlashBridge handle " + object.getClass().getSimpleName());
             FileLog.e(e);
-            err(cb, 500, "FLASH_ERROR");
+            // Unknown local failure: no specific original text exists,
+            // so never banner the generic pill (it also fired for
+            // background requests on channel open). Silent 406; the
+            // screen keeps its cache/retry and the log has the cause.
+            errSilent(cb, "FLASH_ERROR");
         }
         return true;
     }
@@ -9314,6 +9337,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

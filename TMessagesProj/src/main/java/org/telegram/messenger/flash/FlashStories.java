@@ -125,7 +125,9 @@ public final class FlashStories {
             return true;
         } catch (Throwable e) {
             FileLog.e(e);
-            FlashBridge.err(cb, 500, "FLASH_ERROR");
+            // Unknown local failure: silent 406, never generic banner
+            // (stories bar / peer stories load in the background).
+            FlashBridge.errSilent(cb, "FLASH_ERROR");
             return true;
         }
     }
@@ -1581,3 +1583,4 @@ public final class FlashStories {
         }
     }
 }
+
