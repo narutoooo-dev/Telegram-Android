@@ -46,7 +46,10 @@ public final class FlashRealtimeTransport {
             "stars_ledger", "chat_invites", "chat_join_requests",
             "forum_topics",
             "community_peers", "community_peer_requests",
-            "community_bans", "community_collapsed"
+            "community_bans", "community_collapsed",
+            // v50: delete-for-me tombstones (other device) + Admin
+            // freeze/unfreeze must reach this account live.
+            "message_deletions", "freezes"
     };
 
     private static FlashRealtimeTransport instance;
@@ -190,6 +193,7 @@ public final class FlashRealtimeTransport {
 
     private void heartbeat() {
         try {
+            FlashBridge.presenceHeartbeatTick();
             send(frame("phoenix", "heartbeat", new JSONObject()));
             // Access tokens expire (~1h): without pushing the refreshed
             // token, Realtime silently drops the subscription and live
@@ -310,6 +314,11 @@ public final class FlashRealtimeTransport {
                     if (chatId == null && topic.startsWith("realtime:chat:")) {
                         chatId = topic.substring("realtime:chat:".length());
                     }
+                    // Drop stale replays: typing older than 10s is
+                    // not live typing anymore.
+                    long at = p.optLong("at", 0);
+                    if (at > 0 && Math.abs(System.currentTimeMillis()
+                            - at) > 10_000) return;
                     listener.onTyping(chatId, p.optString("user_id"),
                             p.optBoolean("typing", true));
                 }
@@ -324,4 +333,5 @@ public final class FlashRealtimeTransport {
         }
     }
 }
+
 

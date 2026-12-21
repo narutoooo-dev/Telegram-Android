@@ -289,14 +289,37 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TL_account.getReactionsNotifySettings) {
-            TL_account.TL_reactionsNotifySettings res =
-                    new TL_account.TL_reactionsNotifySettings();
-            res.show_previews = true;
-            FlashBridge.ok(cb, res);
+            // Was hardcoded show_previews=true and set was a fake
+            // success: the original Notifications screen reverted on
+            // reopen / second device. Persist in user_settings.notify.
+            getSettings("notify", json -> FlashBridge.ok(cb,
+                    reactionsNotifySettings(json)));
             return true;
         }
         if (request instanceof TL_account.setReactionsNotifySettings) {
-            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+            TL_account.TL_reactionsNotifySettings settings =
+                    ((TL_account.setReactionsNotifySettings) request).settings;
+            getSettings("notify", json -> {
+                try {
+                    JSONObject value = new JSONObject()
+                            .put("show_previews", settings == null
+                                    || settings.show_previews)
+                            .put("messages_from", reactionsFrom(
+                                    settings == null ? null
+                                            : settings.messages_notify_from))
+                            .put("stories_from", reactionsFrom(
+                                    settings == null ? null
+                                            : settings.stories_notify_from))
+                            .put("poll_votes_from", reactionsFrom(
+                                    settings == null ? null
+                                            : settings.poll_votes_notify_from));
+                    json.put("reactions", value);
+                    saveSettings("notify", json, () -> FlashBridge.ok(cb,
+                            reactionsNotifySettings(json)), cb);
+                } catch (Exception e) {
+                    FlashBridge.err(cb, 500, "FLASH_ERROR");
+                }
+            });
             return true;
         }
         if (request instanceof TL_account.getAccountTTL) {
@@ -322,8 +345,10 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TL_account.getAuthorizations) {
+          getSettings("settings", settingsJson -> {
             TL_account.authorizations res = new TL_account.authorizations();
-            res.authorization_ttl_days = 180;
+            res.authorization_ttl_days =
+                    settingsJson.optInt("auth_ttl_days", 180);
             TLRPC.TL_authorization auth = new TLRPC.TL_authorization();
             auth.current = true;
             auth.official_app = true;
@@ -340,6 +365,7 @@ final class FlashExtra {
             auth.region = "";
             res.authorizations.add(auth);
             FlashBridge.ok(cb, res);
+          });
             return true;
         }
         if (request instanceof TL_account.resetAuthorization
@@ -1061,7 +1087,11 @@ final class FlashExtra {
      *  exceptions) in the same section. */
     static void saveSettings(String section, JSONObject json, Runnable done,
                              RequestDelegate cb) {
-        getSettings(section, stored -> {
+        // Strict read: getSettings() degrades a failed read to {} for
+        // display, but merging into {} and replacing the section would
+        // wipe every other saved key in it. A failed read fails the
+        // save instead (original screen keeps its retry).
+        getSettingsStrict(section, stored -> {
             try {
                 java.util.Iterator<String> keys = json.keys();
                 while (keys.hasNext()) {
@@ -1070,10 +1100,35 @@ final class FlashExtra {
                 }
             } catch (Exception ignored) {}
             saveSettingsReplace(section, stored, done, cb);
-        });
+        }, cb);
     }
 
     /** True replace (reset-notify, private business json). */
+    private static void getSettingsStrict(String section,
+                                          JsonCallback callback,
+                                          RequestDelegate cb) {
+        String me = FlashBridge.client().getUserId();
+        if (me == null) {
+            FlashBridge.err(cb, 401, "AUTH_KEY_UNREGISTERED");
+            return;
+        }
+        FlashBridge.client().select("user_settings",
+                "user_id=eq." + me + "&select=" + section,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject row = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        JSONObject json = row == null ? null
+                                : row.optJSONObject(section);
+                        callback.onJson(json == null
+                                ? new JSONObject() : json);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                });
+    }
+
     static void saveSettingsReplace(String section, JSONObject json,
                                     Runnable done, RequestDelegate cb) {
         String me = FlashBridge.client().getUserId();
@@ -1144,8 +1199,13 @@ final class FlashExtra {
             FlashBridge.err(cb, 400, "USER_ID_INVALID");
             return;
         }
-        FlashBridge.client().select("profiles",
-                "id=eq." + userId + "&select=" + FlashBridge.PROFILE_SELECT,
+        // Scrubbed server read (v48): direct profiles select showed
+        // photo/bio/birthday to every second account regardless of
+        // the owner's privacy settings.
+        try {
+            FlashBridge.client().rpc("flash_profiles_for",
+                    new JSONObject().put("p_ids",
+                            new JSONArray().put(userId)),
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject profile = rows.length() > 0
@@ -1163,11 +1223,16 @@ final class FlashExtra {
                             TLRPC.TL_userFull full = new TLRPC.TL_userFull();
                             full.id = FlashBridge.longId(userId);
                             full.about = profile.optString("bio", "");
-                            full.common_chats_count = 0;
-                            full.phone_calls_available = true;
-                            full.video_calls_available = true;
+                            full.common_chats_count =
+                                    profile.optInt("_common_chats", 0);
+                            boolean callsAllowed = self
+                                    || profile.optBoolean("_calls_allowed", true);
+                            full.phone_calls_available = callsAllowed;
+                            full.video_calls_available = callsAllowed;
                             full.stories_pinned_available = true;
-                            full.display_gifts_button = true;
+                            full.display_gifts_button = profile
+                                    .optBoolean("_display_gifts_button", true);
+                            full.flags2 |= 1 << 16;
                             if (profile.optBoolean("is_official", false)) {
                                 // Original profile banner row: icon +
                                 // "verified as official by the
@@ -1238,13 +1303,75 @@ final class FlashExtra {
                                                                 self));
                                                 FlashBusiness.applyToFullUser(
                                                         full, profile, self,
-                                                        () -> FlashBridge
-                                                                .ok(cb, res));
+                                                        () -> {
+                                                    // Real per-peer notify
+                                                    // (mute etc.), was an
+                                                    // empty object so the
+                                                    // profile bell lied.
+                                                    getSettings("notify",
+                                                            notifyJson -> {
+                                                        JSONObject value =
+                                                            notifyJson.optJSONObject(
+                                                                "user_" + full.id);
+                                                        if (value != null) {
+                                                            full.notify_settings.show_previews =
+                                                                value.optBoolean("show_previews", true);
+                                                            full.notify_settings.silent =
+                                                                value.optBoolean("silent", false);
+                                                            full.notify_settings.mute_until =
+                                                                value.optInt("mute_until", 0);
+                                                            full.notify_settings.stories_muted =
+                                                                value.optBoolean("stories_muted", false);
+                                                            full.notify_settings.stories_hide_sender =
+                                                                value.optBoolean("stories_hide_sender", false);
+                                                        }
+                                                        applyGiftCount(full, userId, self, () -> FlashBridge.ok(cb, res));
+                                                    });
+                                                });
                                             }));
                         });
                     }
                     @Override public void onError(int code, String msg) {
                         FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    /**
+     * Gifts section gate (root cause, 2026-12-22): the original
+     * ProfileActivity only creates the Gifts tab / grid when
+     * userInfo.stargifts_count > 0, and getFullUser never set it,
+     * so granted collectibles (server rows present, pinned) showed
+     * no Gifts section at all -- Posts only. Count from the same
+     * gift_ownership rows getSavedStarGifts serves: own profile
+     * counts every owned gift (My Gifts shows hidden ones too, so
+     * the section can never vanish while gifts exist); another
+     * account counts displayed gifts only, matching RLS and the
+     * original "gifts chosen to display" semantics. flags2.8 is
+     * stargifts_count on the wire, without it the local DB
+     * round-trip dropped the count and the tab vanished on reopen.
+     * A failed count never blocks the profile itself.
+     */
+    private static void applyGiftCount(TLRPC.TL_userFull full,
+            String userId, boolean self, Runnable done) {
+        String filter = "owner_id=eq." + userId
+                + "&status=eq.owned"
+                + (self ? "" : "&is_displayed=eq.true")
+                + "&select=id&limit=1000";
+        FlashBridge.client().select("gift_ownership", filter,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        full.stargifts_count = rows.length();
+                        if (full.stargifts_count > 0) {
+                            full.flags2 |= 1 << 8;
+                        }
+                        done.run();
+                    }
+                    @Override public void onError(int code, String msg) {
+                        done.run();
                     }
                 });
     }
@@ -1475,7 +1602,7 @@ final class FlashExtra {
                         @Override public void onSuccess(JSONArray rows) {
                             JSONObject profile = rows.length() > 0
                                     ? rows.optJSONObject(0) : null;
-                            if (profile != null) FlashBridge.selfProfile = profile;
+                            if (profile != null) FlashBridge.rememberViewerRole(profile);
                             FlashBridge.ok(cb, profile == null
                                     ? new TLRPC.TL_userEmpty()
                                     : FlashBridge.toUser(profile, true));
@@ -1569,7 +1696,7 @@ final class FlashExtra {
                         @Override public void onSuccess(JSONArray rows) {
                             JSONObject profile = rows.length() > 0
                                     ? rows.optJSONObject(0) : null;
-                            if (profile != null) FlashBridge.selfProfile = profile;
+                            if (profile != null) FlashBridge.rememberViewerRole(profile);
                             FlashBridge.ok(cb, profile == null
                                     ? new TLRPC.TL_userEmpty()
                                     : FlashBridge.toUser(profile, true));
@@ -1751,7 +1878,7 @@ final class FlashExtra {
                         @Override public void onSuccess(JSONArray rows) {
                             JSONObject profile = rows.length() > 0
                                     ? rows.optJSONObject(0) : null;
-                            if (profile != null) FlashBridge.selfProfile = profile;
+                            if (profile != null) FlashBridge.rememberViewerRole(profile);
                             TLRPC.TL_photos_photo res = new TLRPC.TL_photos_photo();
                             res.photo = FlashFiles.photo(FlashFiles.mediaJson(
                                     "avatars", path, "image/jpeg", 640, 640, 0,
@@ -2030,6 +2157,38 @@ final class FlashExtra {
         }
     }
 
+    private static String reactionsFrom(
+            TL_account.ReactionNotificationsFrom from) {
+        return from instanceof TL_account.TL_reactionNotificationsFromContacts
+                ? "contacts" : "all";
+    }
+
+    private static TL_account.ReactionNotificationsFrom reactionsFromValue(
+            String value) {
+        return "contacts".equals(value)
+                ? new TL_account.TL_reactionNotificationsFromContacts()
+                : new TL_account.TL_reactionNotificationsFromAll();
+    }
+
+    private static TL_account.TL_reactionsNotifySettings
+            reactionsNotifySettings(JSONObject notifyJson) {
+        JSONObject value = notifyJson == null ? null
+                : notifyJson.optJSONObject("reactions");
+        TL_account.TL_reactionsNotifySettings res =
+                new TL_account.TL_reactionsNotifySettings();
+        res.show_previews = value == null
+                || value.optBoolean("show_previews", true);
+        res.messages_notify_from = reactionsFromValue(
+                value == null ? "all" : value.optString("messages_from", "all"));
+        res.stories_notify_from = reactionsFromValue(
+                value == null ? "all" : value.optString("stories_from", "all"));
+        res.poll_votes_notify_from = reactionsFromValue(
+                value == null ? "all"
+                        : value.optString("poll_votes_from", "all"));
+        res.flags |= 1 | 2 | 4;
+        return res;
+    }
+
     // ---------- privacy / notify ----------
 
     private static String privacyKey(TLRPC.InputPrivacyKey key) {
@@ -2050,14 +2209,51 @@ final class FlashExtra {
         return "other_" + key.getClass().getSimpleName();
     }
 
+    private static String privacyDefault(String key) {
+        // Must match flash_privacy_default (v48): the screen used to
+        // show My Contacts for everything while the server gate
+        // defaulted differently, so untouched settings lied.
+        if ("phone".equals(key) || "birthday".equals(key)
+                || "added_by_phone".equals(key)) return "contacts";
+        return "everyone";
+    }
+
+    private static TL_account.privacyRules privacyRulesFor(
+            String key, JSONObject json) {
+        TL_account.privacyRules res = new TL_account.privacyRules();
+        String value = json.optString(key, privacyDefault(key));
+        res.rules.add(ruleFor(value));
+        JSONObject exc = json.optJSONObject(key + "_exceptions");
+        if (exc != null) {
+            JSONArray allow = exc.optJSONArray("allow");
+            if (allow != null && allow.length() > 0) {
+                TLRPC.TL_privacyValueAllowUsers rule =
+                        new TLRPC.TL_privacyValueAllowUsers();
+                for (int i = 0; i < allow.length(); i++) {
+                    rule.users.add(FlashBridge.longId(allow.optString(i)));
+                }
+                res.rules.add(rule);
+            }
+            JSONArray disallow = exc.optJSONArray("disallow");
+            if (disallow != null && disallow.length() > 0) {
+                TLRPC.TL_privacyValueDisallowUsers rule =
+                        new TLRPC.TL_privacyValueDisallowUsers();
+                for (int i = 0; i < disallow.length(); i++) {
+                    rule.users.add(FlashBridge.longId(disallow.optString(i)));
+                }
+                res.rules.add(rule);
+            }
+            if (exc.optBoolean("close_friends", false)) {
+                res.rules.add(new TLRPC.TL_privacyValueAllowCloseFriends());
+            }
+        }
+        return res;
+    }
+
     private static void getPrivacy(TL_account.getPrivacy req, RequestDelegate cb) {
         String key = privacyKey(req.key);
-        getSettings("privacy", json -> {
-            TL_account.privacyRules res = new TL_account.privacyRules();
-            String value = json.optString(key, "contacts");
-            res.rules.add(ruleFor(value));
-            FlashBridge.ok(cb, res);
-        });
+        getSettings("privacy", json ->
+                FlashBridge.ok(cb, privacyRulesFor(key, json)));
     }
 
     private static TLRPC.PrivacyRule ruleFor(String value) {
@@ -2068,18 +2264,43 @@ final class FlashExtra {
 
     private static void setPrivacy(TL_account.setPrivacy req, RequestDelegate cb) {
         String key = privacyKey(req.key);
-        String value = "contacts";
+        String value = privacyDefault(key);
+        // Exceptions (allow/disallow specific people, close friends)
+        // used to be dropped here: the original screen saved them,
+        // reopening showed none, and v48's server gate never saw them.
+        JSONArray allow = new JSONArray();
+        JSONArray disallow = new JSONArray();
+        boolean closeFriends = false;
         if (req.rules != null) {
             for (TLRPC.InputPrivacyRule rule : req.rules) {
                 if (rule instanceof TLRPC.TL_inputPrivacyValueAllowAll) value = "everyone";
                 else if (rule instanceof TLRPC.TL_inputPrivacyValueDisallowAll) value = "nobody";
                 else if (rule instanceof TLRPC.TL_inputPrivacyValueAllowContacts) value = "contacts";
+                else if (rule instanceof TLRPC.TL_inputPrivacyValueAllowCloseFriends) closeFriends = true;
+                else if (rule instanceof TLRPC.TL_inputPrivacyValueAllowUsers) {
+                    for (TLRPC.InputUser user :
+                            ((TLRPC.TL_inputPrivacyValueAllowUsers) rule).users) {
+                        String uuid = FlashBridge.uuidForLong(user.user_id);
+                        if (uuid != null) allow.put(uuid);
+                    }
+                } else if (rule instanceof TLRPC.TL_inputPrivacyValueDisallowUsers) {
+                    for (TLRPC.InputUser user :
+                            ((TLRPC.TL_inputPrivacyValueDisallowUsers) rule).users) {
+                        String uuid = FlashBridge.uuidForLong(user.user_id);
+                        if (uuid != null) disallow.put(uuid);
+                    }
+                }
             }
         }
         final String finalValue = value;
+        final boolean finalCloseFriends = closeFriends;
         getSettings("privacy", json -> {
             try {
                 json.put(key, finalValue);
+                json.put(key + "_exceptions", new JSONObject()
+                        .put("allow", allow)
+                        .put("disallow", disallow)
+                        .put("close_friends", finalCloseFriends));
                 saveSettings("privacy", json, () -> {
                     if ("phone".equals(key)) {
                         try {
@@ -2091,9 +2312,7 @@ final class FlashExtra {
                                     });
                         } catch (Exception ignored) {}
                     }
-                    TL_account.privacyRules res = new TL_account.privacyRules();
-                    res.rules.add(ruleFor(finalValue));
-                    FlashBridge.ok(cb, res);
+                    FlashBridge.ok(cb, privacyRulesFor(key, json));
                 }, cb);
             } catch (Exception e) {
                 FlashBridge.err(cb, 500, "FLASH_ERROR");
@@ -2582,3 +2801,4 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+

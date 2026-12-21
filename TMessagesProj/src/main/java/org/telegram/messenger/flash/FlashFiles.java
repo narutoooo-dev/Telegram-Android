@@ -304,8 +304,49 @@ public final class FlashFiles {
             TLRPC.TL_documentAttributeAudio audio = new TLRPC.TL_documentAttributeAudio();
             audio.duration = (int) Math.max(1, durationMs / 1000);
             audio.voice = "voice".equals(kind);
-            audio.title = name;
+            // Title/performer/waveform serialize only behind flag bits
+            // 0/1/2; setting the fields alone dropped all three in the
+            // local DB round-trip, so receivers got a flat waveform
+            // bubble with no seek/progress shape (2026-12-22 voice).
+            String title = media.optString("title", "");
+            audio.title = title.isEmpty() ? name : title;
+            if (audio.title != null && !audio.title.isEmpty()) {
+                audio.flags |= 1;
+            }
+            String performer = media.optString("performer", "");
+            if (!performer.isEmpty()) {
+                audio.performer = performer;
+                audio.flags |= 1 << 1;
+            }
+            String waveform = media.optString("waveform", "");
+            if (!waveform.isEmpty()) {
+                try {
+                    audio.waveform = android.util.Base64.decode(
+                            waveform, android.util.Base64.NO_WRAP);
+                    if (audio.waveform.length > 0) audio.flags |= 1 << 2;
+                } catch (Exception ignored) {}
+            }
             document.attributes.add(audio);
+        }
+        // Stored thumbnail (video/video-note/photo cover uploaded with
+        // the media): without document.thumbs the original round-video
+        // and video cells had no preview frame until full download.
+        String thumbPath = media.optString("thumb_path", "");
+        if (!thumbPath.isEmpty()) {
+            TLRPC.TL_photoSize thumb = new TLRPC.TL_photoSize();
+            thumb.type = "m";
+            thumb.w = Math.max(1, media.optInt("thumb_width", 320));
+            thumb.h = Math.max(1, media.optInt("thumb_height", 320));
+            thumb.size = (int) Math.min(Integer.MAX_VALUE,
+                    Math.max(1, media.optLong("thumb_size_bytes", 1)));
+            thumb.location = location(reference(
+                    media.optString("thumb_bucket", bucket), thumbPath,
+                    media.optString("thumb_mime", "image/jpeg"),
+                    media.optLong("thumb_size_bytes", 0),
+                    thumb.w, thumb.h, 0, "thumb.jpg"),
+                    stableId("thumb/" + thumbPath));
+            document.thumbs.add(thumb);
+            document.flags |= 1; // thumbs present
         }
         if ("gif".equals(kind) || "image/gif".equals(mime)) {
             // Original GIF cells key off the animated attribute; without
@@ -445,6 +486,19 @@ public final class FlashFiles {
     private static void download(TLRPC.TL_upload_getFile req, RequestDelegate cb) {
         String[] ref = req.location == null ? null : parseReference(req.location.file_reference);
         if (ref != null) {
+            // A document-thumb request (thumb_size set) against a
+            // non-image main file used to return the mp4/ogg bytes as
+            // the "thumbnail", corrupting the preview; answer the
+            // original expired-reference error so the cell falls back
+            // to generating/loading the real media instead. Stored
+            // thumbs carry their own image reference and pass.
+            String thumbSize = req.location.thumb_size;
+            if (req.location instanceof TLRPC.TL_inputDocumentFileLocation
+                    && thumbSize != null && !thumbSize.isEmpty()
+                    && ref[2] != null && !ref[2].startsWith("image/")) {
+                FlashBridge.err(cb, 404, "FILE_REFERENCE_EXPIRED");
+                return;
+            }
             downloadRange(ref[0], ref[1], req.offset, req.limit, cb);
             return;
         }
@@ -500,3 +554,4 @@ public final class FlashFiles {
         });
     }
 }
+

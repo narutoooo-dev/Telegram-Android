@@ -64,6 +64,7 @@ public final class FlashChatRepository {
     public void loadNewerThan(String chatId, String afterIso,
                               FlashSupabaseClient.Callback<JSONArray> cb) {
         client.select("messages", "chat_id=eq." + chatId
+                + "&deleted_at=is.null"
                 + "&created_at=gt." + enc(afterIso)
                 + "&order=seq.asc,created_at.asc&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
@@ -72,6 +73,7 @@ public final class FlashChatRepository {
                     }
                     @Override public void onError(int code, String msg) {
                         client.select("messages", "chat_id=eq." + chatId
+                                + "&deleted_at=is.null"
                                 + "&created_at=gt." + enc(afterIso)
                                 + "&order=created_at.asc&select=*", cb);
                     }
@@ -231,3 +233,4 @@ public final class FlashChatRepository {
         catch (Exception e) { return s; }
     }
 }
+

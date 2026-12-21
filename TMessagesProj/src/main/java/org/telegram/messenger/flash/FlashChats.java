@@ -661,14 +661,15 @@ final class FlashChats {
             TLRPC.TL_messages_deleteHistory req =
                     (TLRPC.TL_messages_deleteHistory) request;
             FlashBridge.peerIds(req.peer, (authorId, chatId, peer) ->
-                    deleteHistory(chatId, cb));
+                    deleteHistory(chatId, req.revoke, cb));
             return true;
         }
         if (request instanceof TLRPC.TL_channels_deleteHistory) {
             TLRPC.TL_channels_deleteHistory req =
                     (TLRPC.TL_channels_deleteHistory) request;
             deleteHistory(req.channel == null ? null
-                    : FlashBridge.uuidForLong(req.channel.channel_id), cb);
+                    : FlashBridge.uuidForLong(req.channel.channel_id),
+                    req.for_everyone, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_channels_deleteChannel) {
@@ -3016,18 +3017,28 @@ final class FlashChats {
         }
     }
 
-    private static void deleteHistory(String chatId, RequestDelegate cb) {
+    private static void deleteHistory(String chatId, boolean revoke,
+                                      RequestDelegate cb) {
         if (chatId == null) {
             FlashBridge.err(cb, 400, "CHAT_ID_INVALID");
             return;
         }
-        FlashBridge.client().delete("messages", "chat_id=eq." + chatId,
+        // Original semantics (v50 flash_delete_history): revoke in a
+        // direct chat deletes for both, group/channel revoke needs
+        // admin, otherwise delete-for-me tombstones. The old code
+        // hard-DELETEd every message row for everyone regardless of
+        // the flag (and usually failed RLS, resurrecting history).
+        try {
+            FlashBridge.client().rpc("flash_delete_history",
+                    new JSONObject().put("p_chat", chatId)
+                            .put("p_revoke", revoke),
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         TLRPC.TL_messages_affectedHistory res =
                                 new TLRPC.TL_messages_affectedHistory();
                         res.pts = 1;
-                        res.pts_count = 0;
+                        res.pts_count = rows.length() > 0
+                                ? rows.optInt(0, 0) : 0;
                         res.offset = 0;
                         FlashBridge.ok(cb, res);
                         FlashBridge.loadDialogs(null);
@@ -3036,6 +3047,9 @@ final class FlashChats {
                         FlashBridge.err(cb, 403, "CHAT_ADMIN_REQUIRED");
                     }
                 });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
     }
 
     // ---------- invite links / join requests / topics / discussion ----------
@@ -4564,8 +4578,12 @@ final class FlashChats {
                                          int topMsgId,
                                          TLRPC.MessagesFilter filter,
                                          int offsetId, RequestDelegate cb) {
+        // Escape LIKE wildcards in the user query itself, or a search
+        // for "100%" / "a_b" matched unrelated messages.
+        String like = q.replace("\\", "\\\\")
+                .replace("%", "\\%").replace("_", "\\_");
         String base = (q.isEmpty() ? ""
-                        : "text=ilike.*" + FlashExtra.encode(q) + "*&")
+                        : "text=ilike.*" + FlashExtra.encode(like) + "*&")
                 + (chatId == null ? "" : "chat_id=eq." + chatId + "&")
                 + (topMsgId == 0 ? "" : "topic_seq=eq." + topMsgId + "&")
                 + (offsetId > 0 ? "seq=lt." + offsetId + "&" : "")
@@ -6473,5 +6491,6 @@ final class FlashChats {
     }
 
 }
+
 
 

@@ -511,6 +511,7 @@ final class FlashEconomy {
         if (saved.unsaved) saved.flags |= 1 << 5;
         saved.pinned_to_top = row.optBoolean("pinned_to_top", false)
                 && !saved.unsaved;
+        if (saved.pinned_to_top) saved.flags |= 1 << 12;
         if (collectible) {
             saved.gift_num = row.optInt("serial_number", 0);
             saved.flags |= 1 << 19;
@@ -777,7 +778,11 @@ final class FlashEconomy {
                         }
                     }
                     @Override public void onError(int code, String msg) {
-                        FlashBridge.ok(cb, new TL_stars.TL_payments_savedStarGifts());
+                        // profile-gifts: an empty SUCCESS here made
+                        // every gift vanish from the original grid
+                        // on one transient failure. A real error
+                        // keeps the cached gifts and offers retry.
+                        FlashBridge.err(cb, 500, "FLASH_ERROR");
                     }
                 });
     }
@@ -2477,4 +2482,5 @@ final class FlashEconomy {
         FlashCalls.realtimeCall(record);
     }
 }
+
 

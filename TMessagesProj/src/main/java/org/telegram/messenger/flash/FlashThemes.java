@@ -3343,10 +3343,16 @@ final class FlashThemes {
                 String emoticon = STANDARD_REACTIONS[i];
                 seen.add(normalizeReaction(emoticon));
                 JSONObject item = best.get(normalizeReaction(emoticon));
-                TLRPC.Document document = item == null ? null
+                // A premium-only pack twin must not lock a standard
+                // free reaction: only a free pack document replaces
+                // the bundled standard drawable. Empty-icon ids are
+                // positive+unique (track G): negative ids collapsed
+                // in the allowed-reactions editor keying.
+                TLRPC.Document document = item == null
+                        || !item.optBoolean("is_free", true) ? null
                         : itemDocument(item, true);
                 res.reactions.add(availableReaction(emoticon, document,
-                        false, -(i + 1L)));
+                        false, 0x464C0000L + i + 1));
             }
             // Flash custom emoticons beyond the standard set, in
             // pack order; premium flag from the pack item.
@@ -3547,3 +3553,4 @@ final class FlashThemes {
         });
     }
 }
+
