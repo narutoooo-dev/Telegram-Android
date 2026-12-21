@@ -1873,7 +1873,7 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
                 } else {
                     result = searchResultCommands.get(i);
                 }
-                if (searchResultCommandsEphemeral != null && searchResultCommandsEphemeral.get(i) == true) {
+                if (dialog_id < 0 && searchResultCommandsEphemeral != null && searchResultCommandsEphemeral.get(i) == true) {
                     return new EphemeralCommand(result, searchUser != null ? searchUser.id : 0);
                 }
                 return result;
@@ -2045,7 +2045,7 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
             } else if (searchResultCommands != null && position >= 0 && position < searchResultCommands.size()) {
                 final String help = searchResultCommandsHelp != null && position >= 0 && position < searchResultCommandsHelp.size() ? searchResultCommandsHelp.get(position) : null;
                 final TLRPC.User user = searchResultCommandsUsers != null && position >= 0 && position < searchResultCommandsUsers.size() ? searchResultCommandsUsers.get(position) : null;
-                final boolean ephemeral = searchResultCommandsEphemeral != null && position >= 0 && position < searchResultCommandsEphemeral.size() ? searchResultCommandsEphemeral.get(position) : null;
+                final boolean ephemeral = dialog_id < 0 && searchResultCommandsEphemeral != null && position >= 0 && position < searchResultCommandsEphemeral.size() ? searchResultCommandsEphemeral.get(position) : false;
                 cell.setBotCommand(searchResultCommands.get(position), help, user, ephemeral);
             }
             cell.setDivider(USE_DIVIDERS && (isReversed ? position > 0 : position < getItemCount() - 1));

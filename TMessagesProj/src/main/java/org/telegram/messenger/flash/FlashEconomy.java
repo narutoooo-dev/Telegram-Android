@@ -2175,72 +2175,61 @@ final class FlashEconomy {
         });
     }
 
-    // BotFather chat ids seen this session (positive + negative cache so the
-    // send path does not query the server for every message).
-    private static final java.util.Set<String> botFatherChats =
-            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
-    private static final java.util.Set<String> nonBotFatherChats =
-            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
-
     /**
-     * Called from the send path after a text message is stored. If the chat
-     * is the BotFather chat, the server state machine (botfather_handle,
-     * migration v24) processes the full command set (/newbot flow, /mybots,
-     * /setname, /setdescription, /setabouttext, /setuserpic, /setcommands,
-     * /setinline, /setjoingroups, /setprivacy, /token, /revoke, /deletebot)
-     * and inserts the reply as a BotFather message in the original chat.
-     * Bot tokens are returned once inside that reply; only hashes are stored.
+     * Inline keyboard tap (original chat buttons). BotFather menus are
+     * answered by the server state machine (botfather_callback, v42),
+     * which edits the menu message or sends the next prompt in the
+     * original chat; realtime/history renders it. Other bots get an
+     * empty callback answer so the original spinner stops honestly
+     * (their callback updates go through the Bot API queue).
+     * BotFather text replies need no client call at all: a server
+     * trigger on messages answers every message in the @botfather chat.
      */
-    static void maybeBotFather(String chatId, String text) {
-        if (chatId == null || text == null || nonBotFatherChats.contains(chatId)) return;
-        if (botFatherChats.contains(chatId)) {
-            botFatherReply(chatId, text);
-            return;
-        }
-        FlashBridge.client().select("chats",
-                "select=bot_id&id=eq." + chatId,
-                new FlashSupabaseClient.Callback<JSONArray>() {
-                    @Override public void onSuccess(JSONArray rows) {
-                        JSONObject chat = rows.length() > 0 ? rows.optJSONObject(0) : null;
-                        String botId = chat == null ? "" : chat.optString("bot_id", "");
-                        if (botId.isEmpty() || "null".equals(botId)) {
-                            nonBotFatherChats.add(chatId);
-                            return;
-                        }
-                        // is_system survives an owner username change;
-                        // selectBots falls back pre-v41.
-                        FlashBridge.selectBots("id=eq." + botId,
-                                new FlashSupabaseClient.Callback<JSONArray>() {
-                                    @Override public void onSuccess(JSONArray bots) {
-                                        JSONObject bot = bots.length() > 0
-                                                ? bots.optJSONObject(0) : null;
-                                        if (FlashBridge.isSystemBot(bot)) {
-                                            botFatherChats.add(chatId);
-                                            botFatherReply(chatId, text);
-                                        } else {
-                                            nonBotFatherChats.add(chatId);
-                                        }
+    static void botCallback(TLRPC.TL_messages_getBotCallbackAnswer req,
+                            RequestDelegate cb) {
+        final String data = req.data == null ? ""
+                : new String(req.data, java.nio.charset.StandardCharsets.UTF_8);
+        final String messageUuid = FlashBridge.uuidForInt(req.msg_id);
+        FlashBridge.resolveChat(req.peer, new FlashBridge.ChatResolver() {
+            @Override public void onChat(String chatId, TLRPC.Peer peerTl) {
+                if (!data.startsWith("bf:") || messageUuid == null) {
+                    FlashBridge.ok(cb, new TLRPC.TL_messages_botCallbackAnswer());
+                    return;
+                }
+                try {
+                    FlashBridge.client().rpc("botfather_callback",
+                            new JSONObject().put("p_chat", chatId)
+                                    .put("p_message", messageUuid)
+                                    .put("p_data", data),
+                            new FlashSupabaseClient.Callback<JSONArray>() {
+                                @Override public void onSuccess(JSONArray rows) {
+                                    JSONObject row = rows.length() > 0
+                                            ? rows.optJSONObject(0) : null;
+                                    TLRPC.TL_messages_botCallbackAnswer answer =
+                                            new TLRPC.TL_messages_botCallbackAnswer();
+                                    String text = row == null ? ""
+                                            : row.optString("answer", "");
+                                    if (text != null && !text.isEmpty()
+                                            && !"null".equals(text)) {
+                                        answer.message = text;
+                                        answer.flags |= 1; // message present
                                     }
-                                    @Override public void onError(int code, String msg) {}
-                                });
-                    }
-                    @Override public void onError(int code, String msg) {}
-                });
-    }
-
-    static void botFatherReply(String chatId, String text) {
-        try {
-            FlashBridge.client().rpc("botfather_handle",
-                    new JSONObject().put("p_chat", chatId).put("p_text", text),
-                    new FlashSupabaseClient.Callback<JSONArray>() {
-                        @Override public void onSuccess(JSONArray rows) {
-                            // Reply message is already inserted server-side as
-                            // BotFather (sender_bot_id); realtime/history in the
-                            // original chat renders it. Nothing to fake locally.
-                        }
-                        @Override public void onError(int code, String msg) {}
-                    });
-        } catch (Exception ignored) {}
+                                    answer.cache_time = 0;
+                                    FlashBridge.ok(cb, answer);
+                                }
+                                @Override public void onError(int code, String msg) {
+                                    FlashBridge.ok(cb,
+                                            new TLRPC.TL_messages_botCallbackAnswer());
+                                }
+                            });
+                } catch (Exception e) {
+                    FlashBridge.ok(cb, new TLRPC.TL_messages_botCallbackAnswer());
+                }
+            }
+            @Override public void onError() {
+                FlashBridge.ok(cb, new TLRPC.TL_messages_botCallbackAnswer());
+            }
+        });
     }
 
     /**

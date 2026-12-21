@@ -20,6 +20,7 @@ import org.telegram.tgnet.tl.TL_stories;
 import org.telegram.tgnet.tl.TL_feed;
 import org.telegram.tgnet.tl.TL_phone;
 import org.telegram.tgnet.tl.TL_stars;
+import org.telegram.tgnet.tl.TL_keyboard;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -877,6 +878,10 @@ public final class FlashBridge {
                 sendMessageFull(req.peer, req.message, req.reply_to, req.entities,
                         req.silent, req.schedule_date, req.random_id,
                         req.effect, cb);
+            } else if (object instanceof TLRPC.TL_messages_getBotCallbackAnswer) {
+                // Inline keyboard taps (BotFather menus, bot buttons).
+                FlashEconomy.botCallback(
+                        (TLRPC.TL_messages_getBotCallbackAnswer) object, cb);
             } else if (object instanceof TLRPC.TL_messages_readHistory) {
                 TLRPC.TL_messages_readHistory req = (TLRPC.TL_messages_readHistory) object;
                 readHistory(req.peer, req.max_id, cb);
@@ -1825,7 +1830,8 @@ public final class FlashBridge {
             "id,owner_id,username,display_name,description,about_text,"
             + "photo_url,is_verified,is_official,is_scam,is_fake,"
             + "supports_inline,inline_placeholder,commands,commands_text,"
-            + "can_join_groups,is_system";
+            + "can_join_groups,is_system,menu_button,photo_media,"
+            + "description_photo_media,inline_feedback_percent,domain";
     private static final String BOT_SELECT_LEGACY =
             "id,owner_id,username,display_name,description,about_text,"
             + "photo_url,is_verified,is_official,is_scam,is_fake,"
@@ -1908,7 +1914,11 @@ public final class FlashBridge {
         user.scam = bot.optBoolean("is_scam", false);
         user.fake = bot.optBoolean("is_fake", false);
         user.access_hash = user.id;
-        user.photo = FlashFiles.userPhoto(bot.optString("photo_url", null), botId);
+        JSONObject photoMedia = bot.optJSONObject("photo_media");
+        user.photo = photoMedia != null
+                && !photoMedia.optString("path", "").isEmpty()
+                ? FlashFiles.userPhotoMedia(photoMedia)
+                : FlashFiles.userPhoto(bot.optString("photo_url", null), botId);
         user.status = new TLRPC.TL_userStatusOffline();
         String placeholder = bot.optString("inline_placeholder", "");
         if (bot.optBoolean("supports_inline", false)
@@ -2508,6 +2518,11 @@ public final class FlashBridge {
                 }
             }
         }
+        if (media != null) {
+            message.reply_markup = parseReplyMarkup(
+                    media.optJSONObject("reply_markup"));
+        }
+        if (message.reply_markup != null) message.flags |= 1 << 6;
         if (message.from_id != null) message.flags |= 1 << 8;
         if (message.post_author != null) message.flags |= 1 << 16;
         if (message.reply_to != null) message.flags |= 1 << 3;
@@ -2520,6 +2535,80 @@ public final class FlashBridge {
         if (message.grouped_id != 0) message.flags |= 1 << 17;
         if (message.ttl_period > 0) message.flags |= 1 << 25;
         return message;
+    }
+
+    /**
+     * Bot inline/reply keyboards stored by the server in
+     * messages.media.reply_markup (Bot API shape). Rendered by the
+     * original chat; callback taps return via getBotCallbackAnswer.
+     */
+    static TLRPC.ReplyMarkup parseReplyMarkup(JSONObject markup) {
+        if (markup == null) return null;
+        try {
+            JSONArray inline = markup.optJSONArray("inline_keyboard");
+            if (inline != null && inline.length() > 0) {
+                TLRPC.TL_replyInlineMarkup result =
+                        new TLRPC.TL_replyInlineMarkup();
+                for (int r = 0; r < inline.length(); r++) {
+                    JSONArray rowJson = inline.optJSONArray(r);
+                    if (rowJson == null) continue;
+                    TL_keyboard.TL_keyboardInlineButtonRow row =
+                            new TL_keyboard.TL_keyboardInlineButtonRow();
+                    for (int b = 0; b < rowJson.length(); b++) {
+                        JSONObject btn = rowJson.optJSONObject(b);
+                        if (btn == null) continue;
+                        TL_keyboard.TL_keyboardInlineButton button =
+                                new TL_keyboard.TL_keyboardInlineButton();
+                        button.text = btn.optString("text", "");
+                        String url = btn.optString("url", "");
+                        if (!url.isEmpty()) {
+                            TL_keyboard.TL_inlineButtonTypeUrl type =
+                                    new TL_keyboard.TL_inlineButtonTypeUrl();
+                            type.url = url;
+                            button.type = type;
+                        } else {
+                            TL_keyboard.TL_inlineButtonTypeCallback type =
+                                    new TL_keyboard.TL_inlineButtonTypeCallback();
+                            type.data = btn.optString("callback_data", "")
+                                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            button.type = type;
+                        }
+                        row.buttons.add(button);
+                    }
+                    if (!row.buttons.isEmpty()) result.rows.add(row);
+                }
+                return result.rows.isEmpty() ? null : result;
+            }
+            JSONArray keyboard = markup.optJSONArray("keyboard");
+            if (keyboard != null && keyboard.length() > 0) {
+                TLRPC.TL_replyKeyboardMarkup result =
+                        new TLRPC.TL_replyKeyboardMarkup();
+                result.resize = markup.optBoolean("resize_keyboard", true);
+                result.single_use = markup.optBoolean("one_time_keyboard", false);
+                result.selective = markup.optBoolean("selective", false);
+                result.is_persistent = markup.optBoolean("is_persistent", false);
+                for (int r = 0; r < keyboard.length(); r++) {
+                    JSONArray rowJson = keyboard.optJSONArray(r);
+                    if (rowJson == null) continue;
+                    TL_keyboard.KeyboardButtonRow row =
+                            new TL_keyboard.KeyboardButtonRow();
+                    for (int b = 0; b < rowJson.length(); b++) {
+                        JSONObject btn = rowJson.optJSONObject(b);
+                        if (btn == null) continue;
+                        TL_keyboard.TL_keyboardButton button =
+                                new TL_keyboard.TL_keyboardButton();
+                        button.text = btn.optString("text", "");
+                        button.type = new TL_keyboard.TL_buttonTypeDefault();
+                        row.buttons.add(button);
+                    }
+                    if (!row.buttons.isEmpty()) result.rows.add(row);
+                }
+                return result.rows.isEmpty() ? null : result;
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        return null;
     }
 
     static TLRPC.MessageEntity parseEntity(JSONObject entity) {
@@ -4701,10 +4790,10 @@ public final class FlashBridge {
                                 err(cb, 500, "FLASH_ERROR");
                                 return;
                             }
-                            // BotFather: server state machine replies in-chat.
-                            if ("text".equals(kind)) {
-                                FlashEconomy.maybeBotFather(chatUuid, text);
-                            }
+                            // BotFather replies are inserted by the
+                            // server trigger on messages (v42); the old
+                            // client-side botfather_handle RPC after send
+                            // was the no-reply root cause and is gone.
                             // Entities/poll row are attached after insert.
                             // Killed-app push for other members (server derives
                             // title/body; silent/scheduled messages skip push).

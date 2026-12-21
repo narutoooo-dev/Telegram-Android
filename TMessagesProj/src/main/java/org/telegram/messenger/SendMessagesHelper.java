@@ -4517,7 +4517,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (isWelcomeMessageTemplate) {
             ephemeralReceiverBotId = -1; // input user empty;
         } else {
-            ephemeralReceiverBotId = isGroup ? 0 : replyToMsg != null && replyToMsg.isEphemeral() ?
+            // Ephemeral ("Only visible to @bot") commands exist only in
+            // groups/channels (peer < 0); a command in the private bot
+            // chat itself is a normal message (v42 BotFather fix).
+            ephemeralReceiverBotId = isGroup || peer > 0 ? 0 : replyToMsg != null && replyToMsg.isEphemeral() ?
                 DialogObject.getPeerDialogId(replyToMsg.getFromPeer()) :
                 (sendMessageParams.ephemeralReceiverBotId != 0 ?
                     sendMessageParams.ephemeralReceiverBotId :

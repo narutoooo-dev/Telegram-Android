@@ -33,6 +33,7 @@ declare
   v_mode text;
   v_normalized text;
   v_item_free boolean;
+  v_chat_limit int;
 begin
   if auth.uid() is null or not public.is_chat_member(p_chat) then
     raise exception 'not_a_member';
@@ -44,8 +45,8 @@ begin
   end if;
 
   -- Chat restrictions (group/channel allowed reactions).
-  select reactions_enabled, available_reactions
-    into v_enabled, v_available
+  select reactions_enabled, available_reactions, reactions_limit
+    into v_enabled, v_available, v_chat_limit
     from public.chats where id = p_chat;
   v_mode := coalesce(v_available ->> 'mode', 'all');
   if v_enabled is false or v_mode = 'none' then
@@ -99,6 +100,9 @@ begin
 
   v_limit := case when public.is_premium_active(auth.uid())
                   then 3 else 1 end;
+  if coalesce(v_chat_limit, 0) > 0 then
+    v_limit := least(v_limit, v_chat_limit);
+  end if;
   select count(*) into v_count from public.message_reactions
    where message_id = p_message and user_id = auth.uid()
      and emoji <> p_emoji;

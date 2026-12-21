@@ -1328,7 +1328,8 @@ final class FlashExtra {
                                 JSONObject c = commands.optJSONObject(i);
                                 if (c == null) continue;
                                 addBotCommand(info, c.optString("command", ""),
-                                        c.optString("description", ""));
+                                        c.optString("description", ""),
+                                        c.optBoolean("ephemeral", false));
                             }
                         }
                         if (info.commands.isEmpty()) {
@@ -1357,6 +1358,23 @@ final class FlashExtra {
                                     "Privacy policy");
                         }
                         if (!info.commands.isEmpty()) info.flags |= 4;
+                        JSONObject menuButton = bot.optJSONObject("menu_button");
+                        if (menuButton != null) {
+                            String type = menuButton.optString("type", "default");
+                            if ("commands".equals(type)) {
+                                info.menu_button =
+                                        new TL_bots.TL_botMenuButtonCommands();
+                                info.flags |= 8;
+                            } else if ("web_app".equals(type)
+                                    && !menuButton.optString("url", "").isEmpty()) {
+                                TL_bots.TL_botMenuButton button =
+                                        new TL_bots.TL_botMenuButton();
+                                button.text = menuButton.optString("text", "Menu");
+                                button.url = menuButton.optString("url", "");
+                                info.menu_button = button;
+                                info.flags |= 8;
+                            }
+                        }
                         full.bot_info = info;
                         full.flags |= 1 << 3;
                         res.full_user = full;
@@ -1393,6 +1411,11 @@ final class FlashExtra {
 
     private static void addBotCommand(TL_bots.TL_botInfo info, String command,
                                       String description) {
+        addBotCommand(info, command, description, false);
+    }
+
+    private static void addBotCommand(TL_bots.TL_botInfo info, String command,
+                                      String description, boolean ephemeral) {
         if (command == null || command.isEmpty()) return;
         for (TLRPC.BotCommand existing : info.commands) {
             if (command.equals(existing.command)) return;
@@ -1400,6 +1423,8 @@ final class FlashExtra {
         TLRPC.TL_botCommand cmd = new TLRPC.TL_botCommand();
         cmd.command = command;
         cmd.description = description == null ? "" : description;
+        cmd.ephemeral = ephemeral;
+        cmd.flags = ephemeral ? 1 : 0;
         info.commands.add(cmd);
     }
 

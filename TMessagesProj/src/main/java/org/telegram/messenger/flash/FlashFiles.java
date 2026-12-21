@@ -398,6 +398,25 @@ public final class FlashFiles {
         return photo;
     }
 
+    /** Bot profile photo sent to BotFather as a photo message (v42). */
+    public static TLRPC.UserProfilePhoto userPhotoMedia(JSONObject media) {
+        String bucket = media.optString("bucket", "media");
+        String path = media.optString("path", "");
+        if (path.isEmpty()) return new TLRPC.TL_userProfilePhotoEmpty();
+        TLRPC.TL_userProfilePhoto photo = new TLRPC.TL_userProfilePhoto();
+        photo.photo_id = stableId(bucket + "/" + path);
+        byte[] ref = reference(bucket, path,
+                media.optString("mime", "image/jpeg"),
+                media.optLong("size_bytes", 0),
+                Math.max(1, media.optInt("width", 640)),
+                Math.max(1, media.optInt("height", 640)), 0,
+                media.optString("file_name", "avatar.jpg"));
+        photo.photo_small = location(ref, photo.photo_id);
+        photo.photo_big = location(ref, photo.photo_id);
+        photo.dc_id = 1;
+        return photo;
+    }
+
     public static TLRPC.ChatPhoto chatPhoto(String avatarUrl, String chatUuid) {
         String path = avatarPath(avatarUrl);
         if (path == null) return new TLRPC.TL_chatPhotoEmpty();
