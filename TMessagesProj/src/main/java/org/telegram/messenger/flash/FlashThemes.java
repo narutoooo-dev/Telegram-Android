@@ -1748,6 +1748,7 @@ final class FlashThemes {
         }
         JSONObject json = wallpaper == null ? null
                 : wallpaperToJson(wallpaper, req.settings);
+        final TLRPC.WallPaper wallpaperFinal = wallpaper;
         mutateSettings(settings -> {
             try {
                 JSONObject wallpapers = settings.optJSONObject("chat_wallpapers");
@@ -1761,8 +1762,8 @@ final class FlashThemes {
             TL_update.TL_updatePeerWallpaper update =
                     new TL_update.TL_updatePeerWallpaper();
             update.peer = peerOf(req.peer);
-            if (wallpaper != null) {
-                update.wallpaper = wallpaper;
+            if (wallpaperFinal != null) {
+                update.wallpaper = wallpaperFinal;
                 update.flags |= 1;
                 update.wallpaper_overridden = req.for_both;
             }
