@@ -1103,17 +1103,6 @@ final class FlashChats {
             FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
             return true;
         }
-        if (request instanceof TLRPC.TL_messages_report) {
-            TLRPC.TL_messages_report req = (TLRPC.TL_messages_report) request;
-            report(req.peer, req.id, "", req.message, cb);
-            return true;
-        }
-        if (request instanceof org.telegram.tgnet.tl.TL_account.reportPeer) {
-            org.telegram.tgnet.tl.TL_account.reportPeer req =
-                    (org.telegram.tgnet.tl.TL_account.reportPeer) request;
-            report(req.peer, null, String.valueOf(req.reason), req.message, cb);
-            return true;
-        }
         if (request instanceof TLRPC.TL_messages_getAvailableEffects) {
             // No effect catalog on our server yet: answer the original
             // empty shape (effects button stays hidden) instead of
@@ -5180,33 +5169,4 @@ final class FlashChats {
                 });
     }
 
-    private static void report(TLRPC.InputPeer peer, ArrayList<Integer> messageIds,
-                               String reason, String message, RequestDelegate cb) {
-        FlashBridge.peerIds(peer, (authorId, chatId, peerTl) -> {
-            try {
-                JSONObject row = new JSONObject()
-                        .put("reporter_id", FlashBridge.client().getUserId())
-                        .put("reason", reason == null ? "" : reason)
-                        .put("details", message == null ? "" : message)
-                        .put("status", "open");
-                if (authorId != null) row.put("target_user_id", authorId);
-                if (chatId != null) row.put("target_chat_id", chatId);
-                if (messageIds != null && !messageIds.isEmpty()) {
-                    String messageId = FlashBridge.uuidForInt(messageIds.get(0));
-                    if (messageId != null) row.put("target_message_id", messageId);
-                }
-                FlashBridge.client().insert("reports", row,
-                        new FlashSupabaseClient.Callback<JSONArray>() {
-                            @Override public void onSuccess(JSONArray rows) {
-                                FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
-                            }
-                            @Override public void onError(int code, String msg) {
-                                FlashBridge.err(cb, 500, "FLASH_ERROR");
-                            }
-                        });
-            } catch (Exception e) {
-                FlashBridge.err(cb, 500, "FLASH_ERROR");
-            }
-        });
-    }
 }

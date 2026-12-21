@@ -6677,8 +6677,12 @@ public class AlertsCreator {
             inputPhoto.file_reference = photo.file_reference;
             inputPhoto.access_hash = photo.access_hash;
             request.photo_id = inputPhoto;
-            request.message = "";
-            if (type == REPORT_TYPE_SPAM) {
+            request.message = message == null ? "" : message;
+            if (type == REPORT_TYPE_FAKE_ACCOUNT) {
+                request.reason = new TLRPC.TL_inputReportReasonFake();
+            } else if (type == REPORT_TYPE_OTHER) {
+                request.reason = new TLRPC.TL_inputReportReasonOther();
+            } else if (type == REPORT_TYPE_SPAM) {
                 request.reason = new TLRPC.TL_inputReportReasonSpam();
             } else if (type == REPORT_TYPE_VIOLENCE) {
                 request.reason = new TLRPC.TL_inputReportReasonViolence();
@@ -6691,8 +6695,15 @@ public class AlertsCreator {
             } else if (type == REPORT_TYPE_PERSONAL_DETAILS) {
                 request.reason = new TLRPC.TL_inputReportReasonPersonalDetails();
             }
-            ConnectionsManager.getInstance(currentAccount).sendRequest(request, null);
-            BulletinFactory.of(Bulletin.BulletinWindow.make(context), resourcesProvider).createReportSent(resourcesProvider).show();
+            ConnectionsManager.getInstance(currentAccount).sendRequest(request, (response, error) -> {
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (error == null) {
+                        BulletinFactory.of(Bulletin.BulletinWindow.make(context), resourcesProvider).createReportSent(resourcesProvider).show();
+                    } else {
+                        BulletinFactory.showError(error);
+                    }
+                });
+            });
         };
 
         BottomSheet.Builder builder = new BottomSheet.Builder(context, true, resourcesProvider);

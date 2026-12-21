@@ -26,6 +26,10 @@ final class FlashExtra {
     private FlashExtra() {}
 
     static boolean handle(int account, TLObject request, RequestDelegate cb) {
+        // Reports first: every original report entry point must file a
+        // real server report (FlashReports), never a fake success from
+        // a later handler (reportReaction used to be swallowed).
+        if (FlashReports.handle(request, cb)) return true;
         // Business/Settings audit handlers first (hours/location/intro/
         // greet/away/links/chatbots/quick replies + settings paths that
         // used to fall through to FLASH_UNSUPPORTED / Unknown).

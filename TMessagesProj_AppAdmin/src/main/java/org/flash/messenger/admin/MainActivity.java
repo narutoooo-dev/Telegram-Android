@@ -173,6 +173,7 @@ public class MainActivity extends Activity {
     private ActionBar currentActionBar;
 
     private LinearLayout screen(String title, boolean back) {
+        reportsGen++;
         FrameLayout frame = new FrameLayout(this);
         frame.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         frame.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
@@ -352,7 +353,7 @@ public class MainActivity extends Activity {
             {"target_user_invalid", "المستخدم المستلم غير صالح أو محظور."},
             {"confirm_mismatch", "نص التأكيد غير مطابق لليوزرنيم."},
             {"bad_field", "هذا الحقل غير قابل للتعديل من هنا."},
-            {"bad_action", "هذا الإجراء غير معروف."},
+            {"bad_action", "هذا الإجراء غير متاح على السيرفر بعد. طبّق تحديث السيرفر ثم حاول مرة أخرى."},
             {"bad_hours", "راجع المدة بالساعات."},
             {"bad_days", "راجع عدد الأيام."},
             {"bad_price", "راجع السعر: يجب أن يكون أكبر من صفر."},
@@ -383,6 +384,9 @@ public class MainActivity extends Activity {
             {"no_target_chat", "هذا البلاغ لا يستهدف مجموعة أو قناة."},
             {"no_target_bot", "هذا البلاغ لا يستهدف بوتًا."},
             {"no_target_message", "هذا البلاغ لا يستهدف رسالة."},
+            {"no_target_story", "هذا البلاغ لا يستهدف قصة."},
+            {"no_target_sticker", "هذا البلاغ لا يستهدف حزمة ملصقات."},
+            {"report_rate_limited", "بلاغات كثيرة في وقت قصير، حاول لاحقًا."},
             {"unknown_limit", "هذا الحد غير معروف."},
             {"plans_must_be_array", "صيغة الأسعار غير صحيحة."},
             {"bad_pricing", "راجع الأسعار: كل القيم يجب أن تكون أرقامًا موجبة."},
@@ -1752,91 +1756,385 @@ public class MainActivity extends Activity {
                 ? "تم التنفيذ على السيرفر" : friendlyError(error)));
     }
 
-    // ---------- reports / chats / bots: peer rows + detail previews ----------
+    // ---------- reports: filter + pagination + auto-refresh + detail ----------
+    // Reports are written by the main app (FlashReports) into public.reports;
+    // RLS lets owner/appointed admins read them. The list auto-refreshes
+    // every 5s while open (generation guard stops it on navigation), so a
+    // new report appears without leaving the screen. Detail shows ONLY the
+    // reported context snapshot (v39 context / embedded reported message),
+    // never the reporter's or target's private chats.
+    private String reportsFilter = "open";
+    private int reportsOffset = 0;
+    private int reportsGen = 0;
+
+    private String reportCategoryLabel(String c) {
+        switch (c == null ? "" : c) {
+            case "spam": return "رسائل مزعجة";
+            case "scam": return "احتيال";
+            case "fake": return "حساب وهمي";
+            case "impersonation": return "انتحال شخصية";
+            case "violence": return "عنف";
+            case "child_safety": return "سلامة الأطفال";
+            case "pornography": return "محتوى إباحي";
+            case "illegal_drugs": return "مخدرات";
+            case "personal_details": return "بيانات شخصية";
+            case "copyright": return "حقوق نشر";
+            case "geo_irrelevant": return "موقع غير ذي صلة";
+            default: return "أخرى";
+        }
+    }
+
+    private String reportTypeLabel(String t) {
+        switch (t == null ? "" : t) {
+            case "user": return "مستخدم";
+            case "chat": return "مجموعة/قناة";
+            case "message": return "رسالة";
+            case "bot": return "بوت";
+            case "story": return "قصة";
+            case "sticker": return "ملصقات/إيموجي";
+            case "reaction": return "تفاعل";
+            case "photo": return "صورة شخصية";
+            case "gift": return "هدية";
+            case "username": return "يوزرنيم";
+            default: return t == null ? "" : t;
+        }
+    }
+
+    private String reportStatusLabel(String st) {
+        switch (st == null ? "" : st) {
+            case "open": return "مفتوح";
+            case "reviewing": return "قيد المراجعة";
+            case "actioned": return "تم الإجراء";
+            case "dismissed": return "مرفوض";
+            default: return st == null ? "" : st;
+        }
+    }
+
+    private String reportTime(String iso) {
+        if (iso == null || iso.isEmpty() || "null".equals(iso)) return "—";
+        String t = iso.replace('T', ' ');
+        return t.length() > 16 ? t.substring(0, 16) : t;
+    }
+
+    private String peerLabel(JSONObject o, String nameKey) {
+        if (o == null) return "—";
+        String name = o.optString(nameKey, "");
+        String username = o.optString("username", "");
+        if (name.isEmpty() || "null".equals(name)) name = "بدون اسم";
+        return username.isEmpty() || "null".equals(username)
+                ? name : name + " (@" + username + ")";
+    }
+
     private void showReports() {
         screen("البلاغات", true);
-        header("البلاغات الأخيرة");
+        final int gen = reportsGen;
+        header("تصفية حسب الحالة");
+        String[][] filters = {
+                {"open", "المفتوحة"}, {"reviewing", "قيد المراجعة"},
+                {"actioned", "تم الإجراء"}, {"dismissed", "المرفوضة"},
+                {"", "الكل"}};
+        for (int i = 0; i < filters.length; i++) {
+            final String f = filters[i][0];
+            row(filters[i][1],
+                    f.equals(reportsFilter) ? "✓" : null,
+                    i < filters.length - 1,
+                    v -> { reportsFilter = f; reportsOffset = 0; showReports(); });
+        }
+        shadow();
+        header("البلاغات — تُحدَّث تلقائيًا");
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        TextInfoPrivacyCell loading = new TextInfoPrivacyCell(this);
+        loading.setText("جارٍ التحميل…");
+        addTo(box, loading);
         shadow();
-        select("reports", "select=id,target_type,target_user_id,target_chat_id,target_message_id,target_ref,category,details,status,created_at&order=created_at.desc&limit=50",
-                (rows, error) -> ui(() -> {
-                    box.removeAllViews();
-                    if (rows == null || rows.length() == 0) {
-                        TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
-                        empty.setText(error != null ? "تعذّر التحميل" : "لا توجد بلاغات");
-                        addTo(box, empty);
-                        return;
-                    }
-                    for (int i = 0; i < rows.length(); i++) {
-                        JSONObject r = rows.optJSONObject(i);
-                        if (r == null) continue;
-                        final JSONObject report = r;
-                        TextDetailSettingsCell cell = new TextDetailSettingsCell(this);
-                        cell.setBackgroundColor(
-                                Theme.getColor(Theme.key_windowBackgroundWhite));
-                        cell.setTextAndValue(
-                                report.optString("category") + " — "
-                                        + report.optString("target_type"),
-                                report.optString("status") + " • "
-                                        + report.optString("details"),
-                                i < rows.length() - 1);
-                        cell.setOnClickListener(v -> reportDetail(report));
-                        cell.setBackground(Theme.getSelectorDrawable(false));
-                        addTo(box, cell);
-                    }
-                }));
+        loadReports(box, gen, false);
+        scheduleReportsRefresh(box, gen);
+    }
+
+    private void scheduleReportsRefresh(LinearLayout box, int gen) {
+        new android.os.Handler(android.os.Looper.getMainLooper())
+                .postDelayed(() -> {
+                    if (gen != reportsGen || reportsOffset != 0) return;
+                    loadReports(box, gen, true);
+                    scheduleReportsRefresh(box, gen);
+                }, 5000);
+    }
+
+    private void loadReports(LinearLayout box, int gen, boolean silent) {
+        String query = "select=id,reporter_id,target_type,target_user_id,"
+                + "target_chat_id,target_message_id,target_ref,category,"
+                + "details,status,resolution,assigned_admin_id,created_at,"
+                + "updated_at,resolved_at,"
+                + "reporter:profiles!reports_reporter_id_fkey"
+                + "(id,display_name,username),"
+                + "target_user:profiles!reports_target_user_id_fkey"
+                + "(id,display_name,username,is_verified,is_official,"
+                + "is_premium,is_scam,is_fake,is_banned),"
+                + "target_chat:chats!reports_target_chat_id_fkey"
+                + "(id,title,type,username,is_verified,is_scam,is_fake,"
+                + "is_closed),"
+                + "target_message:messages!reports_target_message_id_fkey"
+                + "(id,text,kind,created_at,sender_id)"
+                + (reportsFilter.isEmpty() ? ""
+                        : "&status=eq." + reportsFilter)
+                + "&order=created_at.desc&limit=50&offset=" + reportsOffset;
+        select("reports", query, (rows, error) -> ui(() -> {
+            if (gen != reportsGen) return;
+            if (error != null) {
+                if (silent) return;
+                box.removeAllViews();
+                TextInfoPrivacyCell err = new TextInfoPrivacyCell(this);
+                err.setText("تعذّر تحميل البلاغات: " + friendlyError(error));
+                addTo(box, err);
+                TextSettingsCell retry = new TextSettingsCell(this);
+                retry.setBackgroundColor(
+                        Theme.getColor(Theme.key_windowBackgroundWhite));
+                retry.setText("إعادة المحاولة", false);
+                retry.setOnClickListener(v -> loadReports(box, gen, false));
+                retry.setBackground(Theme.getSelectorDrawable(false));
+                addTo(box, retry);
+                return;
+            }
+            if (reportsOffset == 0) box.removeAllViews();
+            if (rows == null || rows.length() == 0) {
+                if (reportsOffset == 0) {
+                    TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
+                    empty.setText("لا توجد بلاغات في هذه الحالة");
+                    addTo(box, empty);
+                }
+                return;
+            }
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject r = rows.optJSONObject(i);
+                if (r == null) continue;
+                final JSONObject report = r;
+                String target = reportTargetLabel(report);
+                TextDetailSettingsCell cell = new TextDetailSettingsCell(this);
+                cell.setBackgroundColor(
+                        Theme.getColor(Theme.key_windowBackgroundWhite));
+                cell.setTextAndValue(
+                        reportCategoryLabel(report.optString("category"))
+                                + " — "
+                                + reportTypeLabel(report.optString("target_type"))
+                                + ": " + target,
+                        reportStatusLabel(report.optString("status"))
+                                + " • " + reportTime(report.optString("created_at"))
+                                + " • المُبلِّغ: "
+                                + peerLabel(report.optJSONObject("reporter"),
+                                        "display_name"),
+                        true);
+                cell.setOnClickListener(v -> reportDetail(report));
+                cell.setBackground(Theme.getSelectorDrawable(false));
+                addTo(box, cell);
+            }
+            if (rows.length() == 50) {
+                TextSettingsCell more = new TextSettingsCell(this);
+                more.setBackgroundColor(
+                        Theme.getColor(Theme.key_windowBackgroundWhite));
+                more.setText("تحميل المزيد", false);
+                more.setOnClickListener(v -> {
+                    reportsOffset += 50;
+                    box.removeView(more);
+                    loadReports(box, gen, false);
+                });
+                more.setBackground(Theme.getSelectorDrawable(false));
+                addTo(box, more);
+            }
+        }));
+    }
+
+    private String reportTargetLabel(JSONObject r) {
+        JSONObject user = r.optJSONObject("target_user");
+        if (user != null) return peerLabel(user, "display_name");
+        JSONObject chat = r.optJSONObject("target_chat");
+        if (chat != null) return peerLabel(chat, "title");
+        String ref = r.optString("target_ref", "");
+        if (!ref.isEmpty() && !"null".equals(ref)) return ref;
+        JSONObject msg = r.optJSONObject("target_message");
+        if (msg != null) {
+            String text = msg.optString("text", "");
+            return text.isEmpty() ? "رسالة" : text;
+        }
+        return "—";
     }
 
     private void reportDetail(JSONObject r) {
         screen("بلاغ", true);
         header("تفاصيل البلاغ");
-        detailRow("النوع", r.optString("target_type"), true, null);
-        detailRow("التصنيف", r.optString("category"), true, null);
-        detailRow("الحالة", r.optString("status"), true, null);
-        detailRow("التفاصيل", r.optString("details"), false, null);
+        detailRow("الحالة", reportStatusLabel(r.optString("status")), true, null);
+        detailRow("النوع", reportTypeLabel(r.optString("target_type")), true, null);
+        detailRow("التصنيف", reportCategoryLabel(r.optString("category")), true, null);
+        detailRow("وقت البلاغ", reportTime(r.optString("created_at")), true, null);
+        detailRow("المُبلِّغ",
+                peerLabel(r.optJSONObject("reporter"), "display_name"), true, null);
+        detailRow("المستهدف", reportTargetLabel(r), true, null);
+        String details = r.optString("details", "");
+        detailRow("تفاصيل المُبلِّغ",
+                details.isEmpty() || "null".equals(details) ? "—" : details,
+                true, null);
+        JSONObject msg = r.optJSONObject("target_message");
+        if (msg != null) {
+            String text = msg.optString("text", "");
+            detailRow("الرسالة المُبلَّغ عنها",
+                    text.isEmpty() || "null".equals(text)
+                            ? "(" + msg.optString("kind", "وسائط") + ")" : text,
+                    true, null);
+            detailRow("وقت الرسالة",
+                    reportTime(msg.optString("created_at")), true, null);
+        }
+        String resolution = r.optString("resolution", "");
+        if (!resolution.isEmpty() && !"null".equals(resolution)) {
+            detailRow("الحل المسجل", resolution, true, null);
+        }
+        if (!r.isNull("resolved_at")) {
+            detailRow("وقت الحل", reportTime(r.optString("resolved_at")),
+                    false, null);
+        }
+        // Reported-context snapshot (v39). Pre-v39 this select errors and
+        // is ignored; the embedded reported message above still shows.
+        LinearLayout contextBox = new LinearLayout(this);
+        contextBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(contextBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        select("reports", "id=eq." + r.optString("id") + "&select=context",
+                (rows, error) -> ui(() -> {
+                    if (error != null || rows == null || rows.length() == 0) return;
+                    JSONObject ctx = rows.optJSONObject(0) == null ? null
+                            : rows.optJSONObject(0).optJSONObject("context");
+                    if (ctx == null || ctx.length() == 0) return;
+                    String[][] fields = {
+                            {"sender_name", "صاحب المحتوى"},
+                            {"chat_title", "المحادثة"},
+                            {"message_text", "نص الرسالة"},
+                            {"story_caption", "نص القصة"},
+                            {"target_name", "اسم المستهدف"},
+                            {"media_kind", "نوع الوسائط"}};
+                    for (String[] f : fields) {
+                        String v = ctx.optString(f[0], "");
+                        if (!v.isEmpty() && !"null".equals(v)) {
+                            detailRowInto(contextBox, f[1], v, true);
+                        }
+                    }
+                }));
+        shadow();
+        header("سجل الإجراءات");
+        LinearLayout historyBox = new LinearLayout(this);
+        historyBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(historyBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        TextInfoPrivacyCell histLoading = new TextInfoPrivacyCell(this);
+        histLoading.setText("جارٍ التحميل…");
+        addTo(historyBox, histLoading);
+        select("admin_audit_log",
+                "target_type=eq.report&target_id=eq." + r.optString("id")
+                        + "&select=action,details,created_at,actor_id"
+                        + "&order=created_at.desc&limit=20",
+                (rows, error) -> ui(() -> {
+                    historyBox.removeAllViews();
+                    if (error != null || rows == null || rows.length() == 0) {
+                        TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
+                        empty.setText(error != null
+                                ? "تعذّر تحميل السجل" : "لا إجراءات بعد");
+                        addTo(historyBox, empty);
+                        return;
+                    }
+                    for (int i = 0; i < rows.length(); i++) {
+                        JSONObject h = rows.optJSONObject(i);
+                        if (h == null) continue;
+                        JSONObject d = h.optJSONObject("details");
+                        String act = d == null ? h.optString("action")
+                                : d.optString("action", h.optString("action"));
+                        detailRowInto(historyBox, act,
+                                reportTime(h.optString("created_at")),
+                                i < rows.length() - 1);
+                    }
+                }));
         shadow();
         header("إجراء مباشر");
         java.util.List<String> labelList = new java.util.ArrayList<>();
         java.util.List<String> actionList = new java.util.ArrayList<>();
         labelList.add("قيد المراجعة"); actionList.add("reviewing");
+        labelList.add("حل البلاغ"); actionList.add("resolve");
         labelList.add("رفض البلاغ"); actionList.add("dismiss");
         if (!r.isNull("target_user_id")) {
+            labelList.add("تحذير المستخدم"); actionList.add("warn_user");
+            labelList.add("تقييد المستخدم 7 أيام"); actionList.add("restrict_user");
             labelList.add("حظر المستخدم المُبلَّغ عنه"); actionList.add("ban_user");
             labelList.add("SCAM على المستخدم"); actionList.add("scam_user");
             labelList.add("FAKE على المستخدم"); actionList.add("fake_user");
+            labelList.add("توثيق المستخدم"); actionList.add("verify_user");
+            labelList.add("حساب رسمي"); actionList.add("official_user");
+            labelList.add("منح بريميوم 30 يومًا"); actionList.add("premium_user");
+            labelList.add("منح 100 نجمة"); actionList.add("stars_user");
         }
         if (!r.isNull("target_chat_id")) {
             labelList.add("إغلاق المجموعة/القناة"); actionList.add("close_chat");
             labelList.add("SCAM على المجموعة/القناة"); actionList.add("scam_chat");
             labelList.add("FAKE على المجموعة/القناة"); actionList.add("fake_chat");
+            labelList.add("توثيق المجموعة/القناة"); actionList.add("verify_chat");
         }
-        if (!r.isNull("target_ref") && !r.optString("target_ref").isEmpty()) {
+        String ref = r.optString("target_ref", "");
+        boolean botTarget = "bot".equals(r.optString("target_type"))
+                || (!ref.isEmpty() && !"null".equals(ref)
+                        && !ref.contains(":") && r.isNull("target_user_id")
+                        && r.isNull("target_chat_id"));
+        if (botTarget) {
             labelList.add("تعليق البوت 30 يومًا"); actionList.add("suspend_bot");
             labelList.add("SCAM على البوت"); actionList.add("scam_bot");
             labelList.add("FAKE على البوت"); actionList.add("fake_bot");
+            labelList.add("توثيق البوت"); actionList.add("verify_bot");
         }
         if (!r.isNull("target_message_id")) {
             labelList.add("حذف الرسالة المُبلَّغ عنها"); actionList.add("delete_message");
+        }
+        if ("story".equals(r.optString("target_type"))) {
+            labelList.add("حذف القصة المُبلَّغ عنها"); actionList.add("delete_story");
+        }
+        if ("sticker".equals(r.optString("target_type"))) {
+            labelList.add("إيقاف حزمة الملصقات"); actionList.add("deactivate_sticker");
         }
         String[] labels = labelList.toArray(new String[0]);
         String[] actions = actionList.toArray(new String[0]);
         for (int i = 0; i < labels.length; i++) {
             final int w = i;
-            boolean danger = w >= 2;
+            boolean danger = actions[w].startsWith("ban")
+                    || actions[w].startsWith("close")
+                    || actions[w].startsWith("delete")
+                    || actions[w].startsWith("suspend")
+                    || actions[w].startsWith("scam")
+                    || actions[w].startsWith("fake")
+                    || actions[w].startsWith("restrict")
+                    || actions[w].startsWith("deactivate");
             TextSettingsCell cell = row(labels[i], null, i < labels.length - 1,
                     v -> confirmSummary(labels[w],
-                            new String[]{"البلاغ", "الإجراء", "الحالة بعد التنفيذ"},
-                            new String[]{r.optString("category") + " — "
-                                            + r.optString("target_type"),
-                                    labels[w], "يُسجَّل في سجل التدقيق"},
+                            new String[]{"البلاغ", "المستهدف", "الإجراء"},
+                            new String[]{reportCategoryLabel(
+                                            r.optString("category")) + " — "
+                                            + reportTypeLabel(
+                                                    r.optString("target_type")),
+                                    reportTargetLabel(r), labels[w]},
                             labels[w], danger,
-                            () -> rpcDone("admin_report_action",
+                            () -> rpc("admin_report_action",
                                     obj("p_report", r.optString("id"),
-                                            "p_action", actions[w], "p_note", "admin"))));
+                                            "p_action", actions[w],
+                                            "p_note", labels[w]),
+                                    (rows, error) -> ui(() -> {
+                                        if (error == null) {
+                                            toast("تم التنفيذ على السيرفر");
+                                            reportsOffset = 0;
+                                            showReports();
+                                        } else {
+                                            toast(friendlyError(error));
+                                        }
+                                    }))));
             if (danger) cell.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
+        }
+        if (!r.isNull("target_user_id")) {
+            row("منح هدية للمستخدم (من شاشة الهدايا)", null, false,
+                    v -> showGifts());
         }
         shadow();
     }

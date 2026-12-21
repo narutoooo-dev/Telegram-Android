@@ -4863,7 +4863,13 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     req.peer = getMessagesController().getInputPeer(reportReactionFromDialogId);
                     req.id = reportReactionMessageId;
                     ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> {
-
+                        AndroidUtilities.runOnUIThread(() -> {
+                            if (error == null) {
+                                BulletinFactory.of(ProfileActivity.this).createReportSent(resourcesProvider).show();
+                            } else {
+                                BulletinFactory.showError(error);
+                            }
+                        });
                     });
 
                     if (cells[0] != null && cells[0].isChecked()) {
@@ -4873,7 +4879,6 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
 
                     reportReactionMessageId = 0;
                     updateListAnimated(false);
-                    BulletinFactory.of(ProfileActivity.this).createReportSent(resourcesProvider).show();
                 });
                 builder.setNegativeButton(LocaleController.getString(R.string.Cancel), (dialog, which) -> {
                     dialog.dismiss();

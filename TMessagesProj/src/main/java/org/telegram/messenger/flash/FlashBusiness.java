@@ -1314,10 +1314,6 @@ final class FlashBusiness {
             FlashBridge.ok(cb, new TLRPC.TL_messages_messages());
             return true;
         }
-        if (request instanceof TLRPC.TL_messages_reportReaction) {
-            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
-            return true;
-        }
         // Catalog / orders: Telegram has no Business catalog screen;
         // bot catalog = invoice messages, orders = payment receipts.
         // No merchant configured yet (Kashier pending), so receipts

@@ -352,16 +352,22 @@ public class ReportBottomSheet extends BottomSheet {
                 } else if (error != null) {
                     if (!sponsored && "MESSAGE_ID_REQUIRED".equals(error.text)) {
                         ChatActivity.openReportChat(dialogId, optionText.toString(), option, comment);
+                        dismiss();
                     } else if ("PREMIUM_ACCOUNT_REQUIRED".equals(error.text)) {
                         if (listener != null) {
                             listener.onPremiumRequired();
                         }
+                        dismiss();
                     } else if ("AD_EXPIRED".equals(error.text)) {
                         if (listener != null) {
                             listener.onReported();
                         }
+                        dismiss();
+                    } else {
+                        // Real failure: no fake "sent". Keep the sheet
+                        // open so the user can retry the same report.
+                        BulletinFactory.showError(error);
                     }
-                    dismiss();
                 }
             });
         });
@@ -948,7 +954,7 @@ public class ReportBottomSheet extends BottomSheet {
                     }
                 });
                 sheet.show();
-            } else if (response instanceof TLRPC.TL_reportResultReported || true) {
+            } else if (response instanceof TLRPC.TL_reportResultReported) {
                 AndroidUtilities.runOnUIThread(() -> {
                     if (!done[0] && whenDone != null) {
                         done[0] = true;
@@ -970,6 +976,14 @@ public class ReportBottomSheet extends BottomSheet {
                     };
                     AndroidUtilities.runOnUIThread(showToast, 220);
                 }, 200);
+            } else if (error != null) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (!done[0] && whenDone != null) {
+                        done[0] = true;
+                        whenDone.run(false);
+                    }
+                    BulletinFactory.showError(error);
+                });
             }
         });
     }

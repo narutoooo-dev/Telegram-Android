@@ -641,7 +641,6 @@ final class FlashThemes {
         }
         if (request instanceof TLRPC.TL_messages_deleteParticipantReaction
                 || request instanceof TLRPC.TL_messages_deleteParticipantReactions
-                || request instanceof TLRPC.TL_messages_reportReaction
                 || request instanceof TLRPC.TL_messages_sendPaidReaction) {
             // Completed in the original shape; paid reactions are not
             // charged on our server (no Stars debit is faked).
