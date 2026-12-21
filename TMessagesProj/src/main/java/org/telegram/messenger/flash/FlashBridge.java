@@ -1161,46 +1161,140 @@ public final class FlashBridge {
         };
     }
 
-    private static volatile boolean selfRestoreAttempted;
+    private static volatile boolean selfRestoreInFlight;
+    private static volatile long lastStartupSyncAt;
+
+    /** True when a Flash session exists in its own store. Never throws:
+     *  a decrypt/keystore hiccup reads as "no session" for routing only,
+     *  the stored values are left untouched for a later retry/relogin. */
+    public static boolean hasSession() {
+        try {
+            return client().isLoggedIn();
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+            return false;
+        }
+    }
 
     /**
-     * Cold-start self-heal: the Flash session (own store) is alive but
-     * the saved TL_user blob was corrupt and quarantined by
-     * UserConfig.loadConfig, leaving currentUser null. Rebuild the
-     * self user from the server profile and re-save it, so the
-     * original screens open signed-in instead of dropping to login
-     * (and never crash-looping). Once per process; auth requests are
-     * left alone so an explicit login/logout is never fought.
+     * Cold-start session restore, called by LaunchActivity BEFORE it
+     * chooses Welcome/login vs the chat list (2026-12-21: an in-place
+     * update returned to Welcome although the session was alive).
+     *
+     * Root cause: routing keyed only on UserConfig.currentUser, whose
+     * blob is written deferred (doOnIdle + apply) and can be missing
+     * after an update/process death or quarantined as corrupt, while
+     * the Flash session store (synchronous commit) survived. The old
+     * self-heal only ran from handle(TL request) -- which the login
+     * screen never issues -- and only once per process, so a failed
+     * profile fetch poisoned restore until relogin.
+     *
+     * Now: synchronously rebuild the self user (cached profile, else a
+     * null-safe placeholder carrying the real id) so the original
+     * screens open signed-in on the first frame with the cached chat
+     * list, then enrich from the server profile, refresh the token,
+     * restart Realtime and resync dialogs behind it. Any failure is
+     * contained here: restore must never crash cold start, never wipe
+     * the session, and never loop -- a later foreground/TL request
+     * retries because the in-flight flag always resets.
+     *
+     * Returns true when the account should open signed-in.
      */
-    private static void restoreSelfUserIfNeeded(TLObject object) {
+    public static boolean restoreSessionOnColdStart() {
         try {
-            if (selfRestoreAttempted || object instanceof TLRPC.TL_auth_sendCode
-                    || object instanceof TLRPC.TL_auth_signIn
-                    || object instanceof TLRPC.TL_auth_signUp
-                    || object instanceof TLRPC.TL_auth_logOut) {
-                return;
-            }
-            if (!client().isLoggedIn()) return;
             UserConfig config = UserConfig.getInstance(UserConfig.selectedAccount);
-            if (config.getCurrentUser() != null) return;
-            selfRestoreAttempted = true;
-            ensureSelfProfile(() -> {
+            if (!hasSession()) return false;
+            if (config.getCurrentUser() == null) {
+                JSONObject cached = selfProfile != null
+                        && client().getUserId() != null
+                        && client().getUserId().equals(selfProfile.optString("id"))
+                        ? selfProfile : null;
+                TLRPC.TL_user self = toUser(cached, true);
+                if (self.id == 0) return false;
+                config.setCurrentUser(self);
+                config.saveConfig(true);
                 try {
-                    if (config.getCurrentUser() != null) return;
-                    TLRPC.TL_user self = toUser(selfProfile, true);
-                    if (self.id == 0) return;
-                    config.setCurrentUser(self);
-                    config.saveConfig(true);
                     MessagesController.getInstance(UserConfig.selectedAccount)
                             .putUser(self, true);
-                    loadDialogs(null);
-                } catch (Exception e) {
+                } catch (Throwable e) {
+                    if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
                     FileLog.e(e);
                 }
-            });
-        } catch (Exception e) {
+            }
+            startupSync();
+            return true;
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    /**
+     * Foreground/cold-start resync (throttled): token refresh, Realtime
+     * (previously only started after a fresh login, so a reopened app
+     * had no socket and sat on a false/stuck "Connecting"), profile
+     * enrichment and a dialogs resync that also gives FlashConnection
+     * truthful HTTP evidence. Cached dialogs render immediately; this
+     * only replaces them when the server answer lands.
+     */
+    public static void startupSync() {
+        try {
+            if (!hasSession()) return;
+            long now = System.currentTimeMillis();
+            if (now - lastStartupSyncAt < 60_000) return;
+            lastStartupSyncAt = now;
+            FlashConnection.refresh();
+            client().ensureFreshSession();
+            try { startRealtime(); } catch (Throwable e) {
+                if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+                FileLog.e(e);
+            }
+            if (!selfRestoreInFlight) {
+                selfRestoreInFlight = true;
+                // A hung profile fetch must not poison enrichment for
+                // the whole process (the old once-per-process bug).
+                FlashGuard.delayed("self-profile-timeout", 20_000,
+                        () -> selfRestoreInFlight = false);
+                ensureSelfProfile(() -> {
+                    selfRestoreInFlight = false;
+                    try {
+                        UserConfig config = UserConfig.getInstance(
+                                UserConfig.selectedAccount);
+                        if (selfProfile != null && hasSession()) {
+                            TLRPC.TL_user self = toUser(selfProfile, true);
+                            if (self.id != 0) {
+                                config.setCurrentUser(self);
+                                config.saveConfig(true);
+                                MessagesController.getInstance(
+                                        UserConfig.selectedAccount)
+                                        .putUser(self, true);
+                            }
+                        }
+                    } catch (Throwable e) {
+                        if (e instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) e;
+                        }
+                        FileLog.e(e);
+                    }
+                });
+            }
+            loadDialogs(null);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
         }
+    }
+
+    private static void restoreSelfUserIfNeeded(TLObject object) {
+        if (object instanceof TLRPC.TL_auth_sendCode
+                || object instanceof TLRPC.TL_auth_signIn
+                || object instanceof TLRPC.TL_auth_signUp
+                || object instanceof TLRPC.TL_auth_logOut) {
+            return; // explicit login/logout is never fought
+        }
+        restoreSessionOnColdStart();
     }
 
     /** Returns true always: every TL request is handled here or fails closed. */
@@ -1210,9 +1304,14 @@ public final class FlashBridge {
             err(cb, 400, "FLASH_ERROR");
             return true;
         }
-        FlashConnection.refresh();
-        healIdentityCache(false);
-        restoreSelfUserIfNeeded(object);
+        try {
+            FlashConnection.refresh();
+            healIdentityCache(false);
+            restoreSelfUserIfNeeded(object);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
         try {
             if (object instanceof TLRPC.TL_auth_sendCode) {
                 pendingPhone = ((TLRPC.TL_auth_sendCode) object).phone_number;
@@ -3941,10 +4040,36 @@ public final class FlashBridge {
         loadDialogs(null, cb);
     }
 
+    private static volatile boolean dialogsLoadInFlight;
+    private static volatile boolean dialogsLoadPending;
+    private static volatile int dialogsLoadRetries;
+
     static void loadDialogs(TLRPC.TL_messages_getDialogs req, RequestDelegate cb) {
+        if (cb == null) {
+            // Internal resyncs (cold start, realtime, getState, create/
+            // join/leave) used to fire concurrent get_dialogs_full RPCs
+            // whose processLoadedDialogs merges raced each other on
+            // reopen. Coalesce: one in flight, at most one queued rerun.
+            synchronized (FlashBridge.class) {
+                if (dialogsLoadInFlight) {
+                    dialogsLoadPending = true;
+                    return;
+                }
+                dialogsLoadInFlight = true;
+            }
+            // Watchdog: a callback that never lands must not block
+            // every future resync for the life of the process.
+            FlashGuard.delayed("dialogs-load-watchdog", 60_000, () -> {
+                if (dialogsLoadInFlight) finishDialogsLoad();
+            });
+        }
         client().rpc("get_dialogs_full", new JSONObject(),
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
+                        if (cb == null) {
+                            dialogsLoadRetries = 0;
+                            finishDialogsLoad();
+                        }
                         try {
                             JSONArray dialogs = rows;
                             if (rows.length() == 1 && rows.opt(0) instanceof JSONArray) {
@@ -4430,9 +4555,31 @@ public final class FlashBridge {
                         }
                     }
                     @Override public void onError(int code, String msg) {
+                        if (cb == null) {
+                            // Cached list stays on screen; retry the
+                            // resync a few times instead of sitting on
+                            // the Connecting skeleton until restart.
+                            finishDialogsLoad();
+                            if (hasSession() && dialogsLoadRetries < 3) {
+                                dialogsLoadRetries++;
+                                FlashGuard.delayed("dialogs-retry",
+                                        5_000L * dialogsLoadRetries,
+                                        () -> loadDialogs(null));
+                            }
+                        }
                         err(cb, 500, "FLASH_ERROR");
                     }
                 });
+    }
+
+    private static void finishDialogsLoad() {
+        boolean rerun;
+        synchronized (FlashBridge.class) {
+            dialogsLoadInFlight = false;
+            rerun = dialogsLoadPending;
+            dialogsLoadPending = false;
+        }
+        if (rerun) loadDialogs(null);
     }
 
     /** Resolve an InputPeer to a Supabase chat UUID (creating direct chat). */
@@ -9141,4 +9288,5 @@ public final class FlashBridge {
         }
     }
 }
+
 

@@ -65,8 +65,13 @@ public final class FlashConnection {
 
     /** Re-evaluate (network may have changed); called on every TL request. */
     public static void refresh() {
-        ensureTimer();
-        publish();
+        try {
+            ensureTimer();
+            publish();
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            // Header state must never crash a request/cold-start path.
+        }
     }
 
     public static int state() {
@@ -118,3 +123,4 @@ public final class FlashConnection {
         }, 15_000);
     }
 }
+

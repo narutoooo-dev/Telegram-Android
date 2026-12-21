@@ -116,6 +116,7 @@ import org.telegram.messenger.ContactsLoadingObserver;
 import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.flash.FlashBridge;
 import org.telegram.messenger.FingerprintController;
 import org.telegram.messenger.FlagSecureReason;
 import org.telegram.messenger.GenericProvider;
@@ -570,7 +571,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
         LiteMode.addOnPowerSaverAppliedListener(onPowerSaverCallback = this::onPowerSaver);
         if (actionBarLayout.getFragmentStack().isEmpty() && (layersActionBarLayout == null || layersActionBarLayout.getFragmentStack().isEmpty())) {
-            if (!UserConfig.getInstance(currentAccount).isClientActivated()) {
+            if (!flashSignedIn()) {
                 actionBarLayout.addFragmentToStack(getClientNotActivatedFragment());
             } else {
                 MainTabsActivity mainTabsActivity = new MainTabsActivity();
@@ -1116,6 +1117,28 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
     public void removeOnUserLeaveHintListener(Runnable callback) {
         onUserLeaveHintListeners.remove(callback);
+    }
+
+    /**
+     * Flash fork routing: signed-in means a live Flash session, not
+     * merely a saved TL_user blob. Restore rebuilds currentUser from
+     * the session synchronously when the blob was lost/quarantined
+     * (update, process death), so a live session never lands on
+     * Welcome/login; a blob with no session behind it (revoked/
+     * force-logged-out) routes to login WITHOUT wiping cached data.
+     * Never throws -- cold start must not crash on session restore.
+     */
+    private boolean flashSignedIn() {
+        try {
+            boolean restored = FlashBridge.restoreSessionOnColdStart();
+            return restored
+                    && UserConfig.getInstance(currentAccount).isClientActivated();
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+            return UserConfig.getInstance(currentAccount).isClientActivated()
+                    && FlashBridge.hasSession();
+        }
     }
 
     private BaseFragment getClientNotActivatedFragment() {
@@ -3366,7 +3389,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
         if (!pushOpened && !isNew) {
             if (AndroidUtilities.isTablet()) {
-                if (!UserConfig.getInstance(currentAccount).isClientActivated()) {
+                if (!flashSignedIn()) {
                     if (layersActionBarLayout.getFragmentStack().isEmpty()) {
                         layersActionBarLayout.addFragmentToStack(getClientNotActivatedFragment(), INavigationLayout.FORCE_NOT_ATTACH_VIEW);
                     }
@@ -3382,7 +3405,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                 }
             } else {
                 if (actionBarLayout.getFragmentStack().isEmpty()) {
-                    if (!UserConfig.getInstance(currentAccount).isClientActivated()) {
+                    if (!flashSignedIn()) {
                         actionBarLayout.addFragmentToStack(getClientNotActivatedFragment(), INavigationLayout.FORCE_NOT_ATTACH_VIEW);
                     } else {
                         MainTabsActivity mainTabsActivity = new MainTabsActivity();
@@ -7255,6 +7278,15 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         MediaController.getInstance().setFeedbackView(feedbackView = actionBarLayout.getView(), true);
         ApplicationLoader.mainInterfacePaused = false;
         MessagesController.getInstance(currentAccount).sortDialogs(null);
+        // Re-entry from Recents/process death: cached dialogs are
+        // already on screen; resync token/Realtime/dialogs behind
+        // them so the header leaves Connecting on real evidence.
+        try {
+            FlashBridge.startupSync();
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
         showLanguageAlert(false);
         Utilities.stageQueue.postRunnable(() -> {
             ApplicationLoader.mainInterfacePausedStageQueue = false;
@@ -9556,4 +9588,5 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 }
+
 

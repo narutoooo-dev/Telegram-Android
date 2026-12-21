@@ -136,7 +136,11 @@ public class UserConfig extends BaseController {
     }
 
     public void saveConfig(boolean withFile) {
-        NotificationCenter.getInstance(currentAccount).doOnIdle(() -> {
+        // withFile carries the saved self user: it must reach disk
+        // synchronously. Deferred doOnIdle+apply() lost the blob when
+        // an update/process death landed first, and cold start then
+        // routed a live Flash session to Welcome/login (2026-12-21).
+        Runnable task = () -> {
             if (!configLoaded) {
                 return;
             }
@@ -219,16 +223,32 @@ public class UserConfig extends BaseController {
                             editor.putString("user", string);
                             data.cleanup();
                         }
-                    } else {
+                    } else if (withFile) {
+                        // Only an explicit withFile save (logout/clear)
+                        // may drop the saved user. A routine saveConfig
+                        // (false) while restore is pending must not
+                        // delete the blob it has not rebuilt yet.
                         editor.remove("user");
                     }
 
-                    editor.apply();
-                } catch (Exception e) {
+                    if (withFile) {
+                        editor.commit();
+                    } else {
+                        editor.apply();
+                    }
+                } catch (Throwable e) {
+                    if (e instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) e;
+                    }
                     FileLog.e(e);
                 }
             }
-        });
+        };
+        if (withFile) {
+            task.run();
+        } else {
+            NotificationCenter.getInstance(currentAccount).doOnIdle(task);
+        }
     }
 
     public static boolean isValidAccount(int num) {
@@ -260,6 +280,7 @@ public class UserConfig extends BaseController {
     }
 
     public void setCurrentUser(TLRPC.User user) {
+        if (user == null) return;
         synchronized (sync) {
             TLRPC.User oldUser = currentUser;
             currentUser = user;
@@ -395,7 +416,10 @@ public class UserConfig extends BaseController {
                         currentUser = TLRPC.User.TLdeserialize(data, data.readInt32(false), false);
                         data.cleanup();
                     }
-                } catch (Exception e) {
+                } catch (Throwable e) {
+                    if (e instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) e;
+                    }
                     FileLog.e(e);
                     currentUser = null;
                 }
@@ -403,7 +427,12 @@ public class UserConfig extends BaseController {
                     currentUser = null;
                 }
                 if (currentUser == null) {
-                    preferences.edit().remove("user").apply();
+                    // Keep the unreadable blob: deleting it here made a
+                    // transient desync permanent. FlashBridge rebuilds
+                    // the self user from the live session on cold start
+                    // and overwrites it; a relogin overwrites it too.
+                    // The read above is guarded, so keeping it cannot
+                    // crash-loop cold start.
                 } else {
                     // Original screens dereference these unguarded on
                     // the first frame; a partially-desynced user must
@@ -688,3 +717,4 @@ public class UserConfig extends BaseController {
         return selectedAccount;
     }
 }
+

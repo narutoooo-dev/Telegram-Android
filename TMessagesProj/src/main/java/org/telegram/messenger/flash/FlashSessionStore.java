@@ -60,7 +60,8 @@ public final class FlashSessionStore {
         String raw;
         try {
             raw = prefs.getString(key, null);
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             // Type drift across builds (ClassCastException) must read
             // as "unavailable", never crash cold start in a loop.
             // The stored value is left untouched.
@@ -77,7 +78,10 @@ public final class FlashSessionStore {
             cipher.init(Cipher.DECRYPT_MODE, key(),
                     new GCMParameterSpec(128, iv));
             return new String(cipher.doFinal(cipherText), StandardCharsets.UTF_8);
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            // Decrypt/keystore failure: value kept, session not wiped;
+            // caller treats it as unavailable, never as a logout.
             return null;
         }
     }
@@ -108,7 +112,8 @@ public final class FlashSessionStore {
                 }
             }
             return editor.commit();
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             return false;
         }
     }
@@ -117,6 +122,19 @@ public final class FlashSessionStore {
         Map<String, String> one = new LinkedHashMap<>();
         one.put(key, value);
         return putAll(one);
+    }
+
+    /** True if any named key still holds legacy plaintext (migration due). */
+    public synchronized boolean hasLegacyPlaintext(String... keys) {
+        try {
+            for (String k : keys) {
+                String raw = prefs.getString(k, null);
+                if (raw != null && !raw.startsWith(PREFIX)) return true;
+            }
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+        }
+        return false;
     }
 
     /** Remove exactly the named keys, synchronously. */
@@ -151,6 +169,25 @@ public final class FlashSessionStore {
      * signature on every request. Used to refresh proactively so an
      * expired access token is never even sent after a reopen.
      */
+    /** JWT "sub" claim (user id), read-only; server verifies signature.
+     *  Lets a partial session read (user_id undecryptable, tokens fine)
+     *  recover its identity instead of stranding a live session at login. */
+    public static String jwtSubject(String jwt) {
+        if (jwt == null) return null;
+        try {
+            String[] parts = jwt.split("\\.");
+            if (parts.length < 2) return null;
+            byte[] payload = Base64.decode(parts[1],
+                    Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+            String sub = new org.json.JSONObject(
+                    new String(payload, StandardCharsets.UTF_8)).optString("sub", null);
+            return sub == null || sub.isEmpty() || "null".equals(sub) ? null : sub;
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            return null;
+        }
+    }
+
     public static long jwtSecondsLeft(String jwt) {
         if (jwt == null) return Long.MAX_VALUE;
         try {
@@ -167,3 +204,4 @@ public final class FlashSessionStore {
         }
     }
 }
+

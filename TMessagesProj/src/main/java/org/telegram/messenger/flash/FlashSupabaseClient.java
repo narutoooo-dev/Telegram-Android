@@ -115,13 +115,20 @@ public final class FlashSupabaseClient {
         accessToken = store.get("access_token");
         refreshToken = store.get("refresh_token");
         userId = store.get("user_id");
+        if (userId == null && accessToken != null) {
+            // Partial read (one value undecryptable): recover identity
+            // from the access token instead of demanding a fresh login
+            // while a valid refresh token sits in the store.
+            userId = FlashSessionStore.jwtSubject(accessToken);
+        }
         // Migrate legacy plaintext values to Keystore ciphertext (and
         // keep the session across the update that introduced this).
         // Only when the WHOLE session read back: saveSession writes
         // nulls as removals, so migrating a partial read (one value
         // undecryptable/type-drifted) would delete the surviving
         // user_id/refresh token and strand a live session at login.
-        if (accessToken != null && refreshToken != null && userId != null) {
+        if (accessToken != null && refreshToken != null && userId != null
+                && store.hasLegacyPlaintext("access_token", "refresh_token", "user_id")) {
             saveSession(accessToken, refreshToken, userId);
         }
     }
@@ -166,7 +173,12 @@ public final class FlashSupabaseClient {
         if (accessToken != null
                 && FlashSessionStore.jwtSecondsLeft(accessToken) > 60) return;
         final String stale = accessToken;
-        pool.execute(() -> refreshOnce(stale));
+        try {
+            pool.execute(() -> refreshOnce(stale));
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            // Pool unavailable: session kept, next 401 retries refresh.
+        }
     }
 
     /** Generic JSON request. path is absolute URL. body may be null. */
@@ -317,21 +329,32 @@ public final class FlashSupabaseClient {
                 && FlashSessionStore.jwtSecondsLeft(accessToken) > 0) {
             return true; // another thread already refreshed
         }
+        final String usedRefreshToken = refreshToken;
         try {
-            JSONObject body = new JSONObject().put("refresh_token", refreshToken);
+            JSONObject body = new JSONObject().put("refresh_token", usedRefreshToken);
             String text = rawRequest("POST",
                     FlashServerConfig.AUTH_URL + "/token?grant_type=refresh_token",
                     body.toString().getBytes(StandardCharsets.UTF_8),
                     "application/json", false);
             JSONObject json = new JSONObject(text);
+            if (!usedRefreshToken.equals(refreshToken)) {
+                // A logout or a fresh login replaced the session while
+                // this refresh was in flight: never resurrect/overwrite it.
+                return refreshToken != null;
+            }
             saveSession(json.getString("access_token"), json.getString("refresh_token"),
                     json.getJSONObject("user").getString("id"));
             return true;
         } catch (HttpError e) {
             String msg = e.getMessage() == null ? "" : e.getMessage();
-            boolean rejected = e.code == 400 || e.code == 401
+            // Only a definitive grant rejection ends the session. A bare
+            // 400 (proxy/shape/rate-limit) or a rejection of a token that
+            // a newer login already replaced must not wipe a live session.
+            boolean rejected = msg.contains("invalid_grant")
+                    || msg.contains("refresh_token_not_found")
+                    || msg.contains("refresh_token_already_used")
                     || (e.code == 403 && msg.contains("banned"));
-            if (rejected) clearSession();
+            if (rejected && usedRefreshToken.equals(refreshToken)) clearSession();
             return false;
         } catch (Exception e) {
             return false; // transient: session preserved
@@ -516,5 +539,6 @@ public final class FlashSupabaseClient {
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, false, callback);
     }
 }
+
 
 
