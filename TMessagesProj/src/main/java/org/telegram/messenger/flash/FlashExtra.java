@@ -26,6 +26,10 @@ final class FlashExtra {
     private FlashExtra() {}
 
     static boolean handle(int account, TLObject request, RequestDelegate cb) {
+        // Business/Settings audit handlers first (hours/location/intro/
+        // greet/away/links/chatbots/quick replies + settings paths that
+        // used to fall through to FLASH_UNSUPPORTED / Unknown).
+        if (FlashBusiness.handle(request, cb)) return true;
         // Themes/colors/icons first: FlashThemes owns chat/app themes,
         // wallpapers, peer colors, emoji-status/reply/avatar icons and
         // sticker/custom-emoji pack documents (see FlashThemes doc).
@@ -214,7 +218,7 @@ final class FlashExtra {
         }
         if (request instanceof TL_account.resetNotifySettings) {
             try {
-                saveSettings("notify", new JSONObject(),
+                saveSettingsReplace("notify", new JSONObject(),
                         () -> FlashBridge.ok(cb, new TLRPC.TL_boolTrue()), cb);
             } catch (Exception e) {
                 FlashBridge.err(cb, 500, "FLASH_ERROR");
@@ -942,8 +946,8 @@ final class FlashExtra {
                 || request instanceof TLRPC.TL_langpack_getStrings
                 || request instanceof TLRPC.TL_langpack_getDifference
                 || request instanceof TLRPC.TL_langpack_getLanguages) {
-            // Built-in language packs only; no server pack to download.
-            FlashBridge.err(cb, 501, "FLASH_UNSUPPORTED");
+            // FlashBusiness answers langpack above; this is unreachable.
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
             return true;
         }
         return false;
@@ -969,8 +973,27 @@ final class FlashExtra {
                 });
     }
 
+    /** Merge keys into the stored section: callers that build a fresh
+     *  object for one feature (global privacy, content, sponsored...)
+     *  used to wipe sibling keys (auto-download, account TTL, notify
+     *  exceptions) in the same section. */
     static void saveSettings(String section, JSONObject json, Runnable done,
                              RequestDelegate cb) {
+        getSettings(section, stored -> {
+            try {
+                java.util.Iterator<String> keys = json.keys();
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    stored.put(key, json.opt(key));
+                }
+            } catch (Exception ignored) {}
+            saveSettingsReplace(section, stored, done, cb);
+        });
+    }
+
+    /** True replace (reset-notify, private business json). */
+    static void saveSettingsReplace(String section, JSONObject json,
+                                    Runnable done, RequestDelegate cb) {
         String me = FlashBridge.client().getUserId();
         if (me == null) { FlashBridge.err(cb, 401, "AUTH_KEY_UNREGISTERED"); return; }
         try {
@@ -1029,6 +1052,7 @@ final class FlashExtra {
     }
 
     // ---------- profile ----------
+
 
     private static void getFullUser(TLRPC.TL_users_getFullUser req, RequestDelegate cb) {
         String userId = req.id instanceof TLRPC.TL_inputUserSelf
@@ -1121,7 +1145,10 @@ final class FlashExtra {
                                                 res.users.add(FlashBridge
                                                         .toUser(profile,
                                                                 self));
-                                                FlashBridge.ok(cb, res);
+                                                FlashBusiness.applyToFullUser(
+                                                        full, profile, self,
+                                                        () -> FlashBridge
+                                                                .ok(cb, res));
                                             }));
                         });
                     }
@@ -1694,7 +1721,13 @@ final class FlashExtra {
         if (key instanceof TLRPC.TL_inputPrivacyKeyPhoneCall) return "calls";
         if (key instanceof TLRPC.TL_inputPrivacyKeyAbout) return "about";
         if (key instanceof TLRPC.TL_inputPrivacyKeyBirthday) return "birthday";
-        return "other";
+        if (key instanceof TLRPC.TL_inputPrivacyKeyVoiceMessages) return "voice_messages";
+        if (key instanceof TLRPC.TL_inputPrivacyKeyPhoneP2P) return "phone_p2p";
+        if (key instanceof TLRPC.TL_inputPrivacyKeyAddedByPhone) return "added_by_phone";
+        if (key instanceof TLRPC.TL_inputPrivacyKeyNoPaidMessages) return "no_paid_messages";
+        if (key instanceof TLRPC.TL_inputPrivacyKeySavedMusic) return "saved_music";
+        if (key instanceof TLRPC.TL_inputPrivacyKeyStarGiftsAutoSave) return "gifts_autosave";
+        return "other_" + key.getClass().getSimpleName();
     }
 
     private static void getPrivacy(TL_account.getPrivacy req, RequestDelegate cb) {

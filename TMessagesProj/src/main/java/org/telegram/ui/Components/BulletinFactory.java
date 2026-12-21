@@ -106,6 +106,17 @@ public final class BulletinFactory {
         if ("STARGIFT_ALREADY_TRANSFERRED".equals(code)) {
             return LocaleController.getString(R.string.GiftErrorAlreadyTransferred);
         }
+        // Flash server errors must never render as
+        // "Unknown error code: FLASH_..." in original screens.
+        if (code != null && (code.startsWith("FLASH_")
+                || code.endsWith("_INVALID") || code.endsWith("_FORBIDDEN")
+                || code.endsWith("_NOT_FOUND")
+                || code.endsWith("_NOT_CONFIGURED")
+                || "PASSWORD_NOT_SET".equals(code)
+                || "PAYMENT_NOT_FOUND".equals(code))) {
+            org.telegram.messenger.FileLog.d("Flash error: " + code);
+            return LocaleController.getString(R.string.ErrorOccurred);
+        }
         return LocaleController.formatString(R.string.UnknownErrorCode, code);
     }
 
@@ -1686,3 +1697,4 @@ public final class BulletinFactory {
         public Runnable onAction;
     }
 }
+

@@ -480,6 +480,19 @@ final class FlashEconomy {
         pattern.document = gift.sticker;
         pattern.rarity = rarity;
         gift.attributes.add(pattern);
+        // PeerColorActivity (My Gifts / Apply Style) only accepts a
+        // gift whose peer_color is a TL_peerColorCollectible; without
+        // it tapping an owned collectible silently did nothing.
+        TLRPC.TL_peerColorCollectible peerColor =
+                new TLRPC.TL_peerColorCollectible();
+        peerColor.collectible_id = gift.id;
+        peerColor.gift_emoji_id = gift.sticker == null ? 0 : gift.sticker.id;
+        peerColor.colors = new ArrayList<>();
+        peerColor.colors.add(backdrop.center_color);
+        peerColor.colors.add(backdrop.edge_color);
+        peerColor.colors.add(backdrop.pattern_color);
+        peerColor.dark_colors = new ArrayList<>(peerColor.colors);
+        gift.peer_color = peerColor;
         return gift;
     }
 

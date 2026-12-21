@@ -423,6 +423,8 @@ public final class FlashBridge {
                 TLRPC.TL_messages_getHistory req = (TLRPC.TL_messages_getHistory) object;
                 loadHistory(req.peer, req.limit <= 0 ? 50 : req.limit,
                         req.offset_id, cb);
+            } else if (FlashBusiness.handleQuickReplySend(object, cb)) {
+                // quick-reply template creation (shortcut set)
             } else if (object instanceof TLRPC.TL_messages_sendMessage) {
                 TLRPC.TL_messages_sendMessage req = (TLRPC.TL_messages_sendMessage) object;
                 sendMessageFull(req.peer, req.message, req.reply_to, req.entities,
@@ -652,7 +654,7 @@ public final class FlashBridge {
             } else {
                 FileLog.d("FlashBridge unsupported TL request: "
                         + object.getClass().getSimpleName());
-                err(cb, 501, "FLASH_UNSUPPORTED");
+                err(cb, 500, "FLASH_ERROR");
             }
         } catch (Throwable e) {
             // Error (NoClassDefFound/VerifyError/...) must fail the request,
@@ -865,7 +867,7 @@ public final class FlashBridge {
             + "is_scam,is_fake,last_seen_at,birthday,color_index,profile_color_index,"
             + "emoji_status_document_id,background_emoji_id,"
             + "profile_background_emoji_id,personal_channel_id,"
-            + "created_at,updated_at";
+            + "business,collectible_style,created_at,updated_at";
 
     static String profileLinkBase() { return profileLinkBase; }
 
@@ -1059,17 +1061,11 @@ public final class FlashBridge {
         String phone = phoneByUser.get(uid);
         if (self && (phone == null || phone.isEmpty())) phone = selfPhone;
         if (phone != null && !phone.isEmpty()) user.phone = phone;
-        user.color = peerColor(profile, "color_index", "background_emoji_id");
+        user.color = peerColor(profile, "color_index", "background_emoji_id",
+                "name");
         user.profile_color = peerColor(profile, "profile_color_index",
-                "profile_background_emoji_id");
-        String emojiStatus = profile.optString("emoji_status_document_id", "");
-        if (emojiStatus != null && !emojiStatus.isEmpty() && !"null".equals(emojiStatus)) {
-            try {
-                TLRPC.TL_emojiStatus status = new TLRPC.TL_emojiStatus();
-                status.document_id = Long.parseLong(emojiStatus);
-                user.emoji_status = status;
-            } catch (Exception ignored) {}
-        }
+                "profile_background_emoji_id", "profile");
+        user.emoji_status = emojiStatusOf(profile);
         Integer storyMax = storiesMaxByUser.get(uid);
         if (storyMax != null && storyMax > 0) {
             TLRPC.TL_recentStory recent = new TLRPC.TL_recentStory();
@@ -1096,8 +1092,26 @@ public final class FlashBridge {
     /** Name/profile color + reply/profile background emoji icon.
      *  Background columns arrive via dialogs RPC (to_jsonb) after the
      *  v28 migration; absent keys simply mean no icon yet. */
-    static TLRPC.TL_peerColor peerColor(JSONObject row, String colorKey,
-                                        String backgroundKey) {
+    static TLRPC.PeerColor peerColor(JSONObject row, String colorKey,
+                                        String backgroundKey,
+                                        String styleKey) {
+        // Applied collectible style (My Gifts > Apply Style) wins over
+        // the plain color/icon, exactly as the original screen treats
+        // a TL_peerColorCollectible as the whole name/profile style.
+        JSONObject style = row.optJSONObject("collectible_style");
+        JSONObject applied = style == null ? null : style.optJSONObject(styleKey);
+        if (applied != null && applied.optLong("collectible_id", 0) != 0) {
+            TLRPC.TL_peerColorCollectible collectible =
+                    new TLRPC.TL_peerColorCollectible();
+            collectible.collectible_id = applied.optLong("collectible_id", 0);
+            collectible.gift_emoji_id = applied.optLong("gift_emoji_id", 0);
+            collectible.colors = intList(applied.optJSONArray("colors"));
+            collectible.dark_colors = intList(applied.optJSONArray("dark_colors"));
+            if (collectible.dark_colors.isEmpty()) {
+                collectible.dark_colors = new ArrayList<>(collectible.colors);
+            }
+            if (!collectible.colors.isEmpty()) return collectible;
+        }
         boolean hasColor = row.has(colorKey) && !row.isNull(colorKey);
         String background = row.optString(backgroundKey, "");
         boolean hasBackground = background != null && !background.isEmpty()
@@ -1115,6 +1129,45 @@ public final class FlashBridge {
             } catch (Exception ignored) {}
         }
         return color.flags == 0 ? null : color;
+    }
+
+    private static ArrayList<Integer> intList(JSONArray array) {
+        ArrayList<Integer> result = new ArrayList<>();
+        if (array != null) {
+            for (int i = 0; i < array.length(); i++) result.add(array.optInt(i, 0));
+        }
+        return result;
+    }
+
+    /** Emoji status: collectible form when a gift style is applied. */
+    static TLRPC.EmojiStatus emojiStatusOf(JSONObject row) {
+        JSONObject style = row.optJSONObject("collectible_style");
+        JSONObject applied = style == null ? null
+                : style.optJSONObject("emoji_status");
+        if (applied != null && applied.optLong("collectible_id", 0) != 0) {
+            TLRPC.TL_emojiStatusCollectible status =
+                    new TLRPC.TL_emojiStatusCollectible();
+            status.collectible_id = applied.optLong("collectible_id", 0);
+            status.document_id = applied.optLong("document_id", 0);
+            status.pattern_document_id =
+                    applied.optLong("pattern_document_id", status.document_id);
+            status.center_color = applied.optInt("center_color", 0);
+            status.edge_color = applied.optInt("edge_color", status.center_color);
+            status.pattern_color =
+                    applied.optInt("pattern_color", status.center_color);
+            status.text_color = applied.optInt("text_color", 0xFFFFFF);
+            return status;
+        }
+        String emojiStatus = row.optString("emoji_status_document_id", "");
+        if (emojiStatus != null && !emojiStatus.isEmpty()
+                && !"null".equals(emojiStatus)) {
+            try {
+                TLRPC.TL_emojiStatus status = new TLRPC.TL_emojiStatus();
+                status.document_id = Long.parseLong(emojiStatus);
+                return status;
+            } catch (Exception ignored) {}
+        }
+        return null;
     }
 
     /**
@@ -1269,17 +1322,11 @@ public final class FlashBridge {
         }
         result.photo = FlashFiles.chatPhoto(chat.optString("avatar_url", null), chatId);
         result.date = (int) epochSeconds(chat.optString("created_at", null));
-        result.color = peerColor(chat, "color_index", "background_emoji_id");
+        result.color = peerColor(chat, "color_index", "background_emoji_id",
+                "name");
         result.profile_color = peerColor(chat, "profile_color_index",
-                "profile_background_emoji_id");
-        String emojiStatus = chat.optString("emoji_status_document_id", "");
-        if (emojiStatus != null && !emojiStatus.isEmpty() && !"null".equals(emojiStatus)) {
-            try {
-                TLRPC.TL_emojiStatus status = new TLRPC.TL_emojiStatus();
-                status.document_id = Long.parseLong(emojiStatus);
-                result.emoji_status = status;
-            } catch (Exception ignored) {}
-        }
+                "profile_background_emoji_id", "profile");
+        result.emoji_status = emojiStatusOf(chat);
         result.admin_rights = adminRights(result.creator || result.moderator);
         result.banned_rights = bannedRights(false);
         result.default_banned_rights =

@@ -1073,7 +1073,13 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
                 @Override
                 protected void onEmojiSelected(View emojiView, Long documentId, TLRPC.Document document, TL_stars.TL_starGiftUnique gift, Integer until) {
                     if (gift != null) {
-                        if (type == PAGE_PROFILE) {
+                        // profile-emoji: was swapped vs the My Gifts
+                        // list tap below and vs apply(): Replies page
+                        // wears the peer-color collectible, Profile
+                        // page wears the emoji-status (cover)
+                        // collectible. The swap made Apply save the
+                        // wrong slot / nothing.
+                        if (type == PAGE_NAME) {
                             if (!(gift.peer_color instanceof TLRPC.TL_peerColorCollectible)) return;
                             selectedPeerCollectible = (TLRPC.TL_peerColorCollectible) gift.peer_color;
                             selectedEmojiCollectible = null;
@@ -1964,6 +1970,24 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
         }
 
         if (isChannel) {
+            // profile-emoji: was finishFragment() only -- Apply
+            // Style on a channel/group saved nothing at all.
+            final TLRPC.Chat chat = getMessagesController().getChat(-dialogId);
+            if (chat != null) {
+                applyingName = true;
+                applyingProfile = true;
+                sendChannelColor(chat, false, namePage);
+                sendChannelColor(chat, true, profilePage);
+                if (profilePage.selectedEmojiCollectible != null) {
+                    TLRPC.TL_inputEmojiStatusCollectible status =
+                            new TLRPC.TL_inputEmojiStatusCollectible();
+                    status.collectible_id =
+                            profilePage.selectedEmojiCollectible.collectible_id;
+                    getMessagesController().updateEmojiStatus(
+                            dialogId, status, null);
+                }
+                getMessagesController().putChat(chat, true);
+            }
             finishFragment();
         } else {
             final TLRPC.User me = getUserConfig().getCurrentUser();
@@ -2000,6 +2024,13 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
                         req.color.flags |= 2;
                         req.color.background_emoji_id = me.color.background_emoji_id = namePage.selectedEmoji;
                     } else {
+                        // profile-emoji: send the clear explicitly
+                        // (flag 1 + background 0); omitting it left
+                        // the old reply icon on the server/second
+                        // account forever.
+                        req.flags |= 1;
+                        req.color.flags |= 2;
+                        req.color.background_emoji_id = 0;
                         me.color.flags &= ~2;
                         me.color.background_emoji_id = 0;
                     }
@@ -2019,6 +2050,13 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
                 req.for_profile = true;
                 me.flags2 |= 512;
                 if (profilePage.selectedColor < 0) {
+                    // profile-emoji: explicit reset (color -1) so
+                    // the server clears instead of keeping the old
+                    // profile colour for other accounts.
+                    req.flags |= 4;
+                    req.color = new TLRPC.TL_peerColor();
+                    req.color.flags |= 1;
+                    req.color.color = -1;
                     me.profile_color.flags &=~ 1;
                 } else {
                     if (req.color == null) {
@@ -2040,6 +2078,13 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
                     req.color.flags |= 2;
                     req.color.background_emoji_id = me.profile_color.background_emoji_id = profilePage.selectedEmoji;
                 } else {
+                    req.flags |= 1;
+                    if (req.color == null) {
+                        req.flags |= 4;
+                        req.color = new TLRPC.TL_peerColor();
+                    }
+                    req.color.flags |= 2;
+                    req.color.background_emoji_id = 0;
                     me.profile_color.flags &=~ 2;
                     me.profile_color.background_emoji_id = 0;
                 }
@@ -2082,6 +2127,38 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
         }
         applying = true;
         getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_EMOJI_STATUS);
+    }
+
+    private void sendChannelColor(TLRPC.Chat chat, boolean forProfile, Page page) {
+        TLRPC.TL_channels_updateColor req = new TLRPC.TL_channels_updateColor();
+        req.for_profile = forProfile;
+        req.channel = getMessagesController().getInputChannel(chat);
+        req.flags |= 4; // color present (incl. -1 reset)
+        req.color = page.selectedColor;
+        req.flags |= 1; // background emoji present (incl. 0 clear)
+        req.background_emoji_id = page.selectedEmoji;
+        if (forProfile) {
+            if (chat.profile_color == null) chat.profile_color = new TLRPC.TL_peerColor();
+            chat.profile_color.color = page.selectedColor;
+            chat.profile_color.background_emoji_id = page.selectedEmoji;
+            chat.profile_color.flags = (page.selectedColor >= 0 ? 1 : 0)
+                    | (page.selectedEmoji != 0 ? 2 : 0);
+            chat.flags2 |= 256; // profile_color (ChannelColorActivity)
+        } else {
+            if (page.selectedPeerCollectible != null) {
+                chat.color = page.selectedPeerCollectible;
+            } else {
+                if (chat.color == null || chat.color instanceof TLRPC.TL_peerColorCollectible) {
+                    chat.color = new TLRPC.TL_peerColor();
+                }
+                chat.color.color = page.selectedColor;
+                chat.color.background_emoji_id = page.selectedEmoji;
+                chat.color.flags = (page.selectedColor >= 0 ? 1 : 0)
+                        | (page.selectedEmoji != 0 ? 2 : 0);
+            }
+            chat.flags2 |= 128; // color (ChannelColorActivity)
+        }
+        getConnectionsManager().sendRequest(req, (res, err) -> {});
     }
 
     /** An own change: answers that race it do not bring the user back as it was, see MessagesController.beginSelfEdit. */

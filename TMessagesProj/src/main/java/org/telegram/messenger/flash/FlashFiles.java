@@ -300,6 +300,21 @@ public final class FlashFiles {
                     new TLRPC.TL_documentAttributeCustomEmoji();
             emoji.alt = media.optString("emoji", "");
             emoji.free = media.optBoolean("free", true);
+            // profile-emoji: without text_color the original
+            // Add-Icons (TYPE_SET_REPLY_ICON) picker filters the whole
+            // pack out (MessageObject.isTextColorSet), and without a
+            // stickerset the attribute serializes a null set.
+            emoji.text_color = media.optBoolean("text_color", false);
+            long setId = media.optLong("stickerset_id", 0);
+            if (setId != 0) {
+                TLRPC.TL_inputStickerSetID set =
+                        new TLRPC.TL_inputStickerSetID();
+                set.id = setId;
+                set.access_hash = setId;
+                emoji.stickerset = set;
+            } else {
+                emoji.stickerset = new TLRPC.TL_inputStickerSetEmpty();
+            }
             document.attributes.add(emoji);
         }
         if (!name.isEmpty()) {

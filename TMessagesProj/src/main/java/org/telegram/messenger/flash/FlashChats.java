@@ -386,6 +386,9 @@ final class FlashChats {
             forwardMessages((TLRPC.TL_messages_forwardMessages) request, cb);
             return true;
         }
+        if (FlashBusiness.handleQuickReplySend(request, cb)) {
+            return true;
+        }
         if (request instanceof TLRPC.TL_messages_sendMedia) {
             TLRPC.TL_messages_sendMedia req = (TLRPC.TL_messages_sendMedia) request;
             sendMedia(req.peer, req.media, req.message, req.reply_to, req.entities,
