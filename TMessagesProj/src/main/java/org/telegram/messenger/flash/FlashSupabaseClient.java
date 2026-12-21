@@ -1,7 +1,6 @@
 package org.telegram.messenger.flash;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 
 import org.json.JSONArray;
 import org.telegram.messenger.FileLog;
@@ -25,9 +24,14 @@ import java.util.concurrent.Executors;
  * pool thread — post to the UI thread in the calling screen code
  * (AndroidUtilities.runOnUIThread in the original app).
  *
- * Session (access/refresh token, user id) persists in SharedPreferences.
- * RLS on the server is the security boundary; this client only carries the
- * user's own JWT.
+ * Session (access/refresh token, user id) persists encrypted in the
+ * Android Keystore via FlashSessionStore, committed synchronously so a
+ * rotated refresh token survives process death. The access token is
+ * short-lived by design; the refresh token restores the session
+ * automatically after reopen/restart/update, and only an explicit
+ * logout or a server-side revocation/force-logout/ban ends it — a
+ * network failure never does. RLS on the server is the security
+ * boundary; this client only carries the user's own JWT.
  */
 public final class FlashSupabaseClient {
     public interface Callback<T> {
@@ -63,16 +67,21 @@ public final class FlashSupabaseClient {
 
     private static FlashSupabaseClient instance;
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
-    private final SharedPreferences prefs;
-    private String accessToken;
-    private String refreshToken;
-    private String userId;
+    private final FlashSessionStore store;
+    private volatile String accessToken;
+    private volatile String refreshToken;
+    private volatile String userId;
 
     private FlashSupabaseClient(Context context) {
-        prefs = context.getSharedPreferences("flash_server_session", Context.MODE_PRIVATE);
-        accessToken = prefs.getString("access_token", null);
-        refreshToken = prefs.getString("refresh_token", null);
-        userId = prefs.getString("user_id", null);
+        store = new FlashSessionStore(context, "flash_server_session");
+        accessToken = store.get("access_token");
+        refreshToken = store.get("refresh_token");
+        userId = store.get("user_id");
+        // Migrate legacy plaintext values to Keystore ciphertext (and
+        // keep the session across the update that introduced this).
+        if (accessToken != null || refreshToken != null) {
+            saveSession(accessToken, refreshToken, userId);
+        }
     }
 
     public static synchronized FlashSupabaseClient get(Context context) {
@@ -80,26 +89,54 @@ public final class FlashSupabaseClient {
         return instance;
     }
 
-    public boolean isLoggedIn() { return accessToken != null && userId != null; }
+    /** A valid refresh token alone is a live session: the access token
+     *  is re-minted automatically, expiry never means "log in again". */
+    public boolean isLoggedIn() {
+        return (accessToken != null || refreshToken != null) && userId != null;
+    }
     public String getUserId() { return userId; }
     public String getAccessToken() { return accessToken; }
 
     void saveSession(String access, String refresh, String uid) {
         accessToken = access; refreshToken = refresh; userId = uid;
-        prefs.edit().putString("access_token", access)
-                .putString("refresh_token", refresh)
-                .putString("user_id", uid).apply();
+        java.util.Map<String, String> session = new java.util.LinkedHashMap<>();
+        session.put("access_token", access);
+        session.put("refresh_token", refresh);
+        session.put("user_id", uid);
+        // Synchronous commit: rotation revokes the old refresh token
+        // server-side, so the new pair must be on disk before use.
+        store.putAll(session);
     }
 
     public void clearSession() {
         accessToken = refreshToken = userId = null;
-        prefs.edit().clear().apply();
+        store.clear("access_token", "refresh_token", "user_id");
+    }
+
+    /**
+     * Proactively refresh when the access token is expired or about to
+     * expire (reopen/restart/update, realtime reconnect). No-op when
+     * fresh or logged out; a transient failure keeps the session and
+     * the next 401 retries the refresh once.
+     */
+    public void ensureFreshSession() {
+        if (refreshToken == null) return;
+        if (accessToken != null
+                && FlashSessionStore.jwtSecondsLeft(accessToken) > 60) return;
+        final String stale = accessToken;
+        pool.execute(() -> refreshOnce(stale));
     }
 
     /** Generic JSON request. path is absolute URL. body may be null. */
     public void request(String method, String url, JSONObject body, boolean auth,
                         Callback<JSONObject> callback) {
+        request(method, url, body, auth, callback, false);
+    }
+
+    private void request(String method, String url, JSONObject body, boolean auth,
+                         Callback<JSONObject> callback, boolean retried) {
         pool.execute(() -> {
+            String sentToken = accessToken;
             try {
                 String text = rawRequest(method, url,
                         body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
@@ -109,8 +146,11 @@ public final class FlashSupabaseClient {
                         ? new JSONObject() : new JSONObject(text));
             } catch (HttpError e) {
                 reportHttp(e.code);
-                if (e.code == 401 && auth && refreshToken != null && refreshOnce()) {
-                    request(method, url, body, auth, callback); // retry once
+                // Expired access token: refresh (rotating) and retry the
+                // SAME request exactly once. Never loop, never log out.
+                if (e.code == 401 && auth && !retried
+                        && refreshToken != null && refreshOnce(sentToken)) {
+                    request(method, url, body, auth, callback, true);
                 } else {
                     safeError(callback, e.code, e.getMessage());
                 }
@@ -139,7 +179,13 @@ public final class FlashSupabaseClient {
 
     public void requestArray(String method, String url, JSONObject body, boolean auth,
                              Callback<JSONArray> callback) {
+        requestArray(method, url, body, auth, callback, false);
+    }
+
+    private void requestArray(String method, String url, JSONObject body, boolean auth,
+                              Callback<JSONArray> callback, boolean retried) {
         pool.execute(() -> {
+            String sentToken = accessToken;
             try {
                 String text = rawRequest(method, url,
                         body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
@@ -156,8 +202,9 @@ public final class FlashSupabaseClient {
                 }
             } catch (HttpError e) {
                 reportHttp(e.code);
-                if (auth && e.code == 401 && refreshToken != null && refreshOnce()) {
-                    requestArray(method, url, body, true, callback);
+                if (auth && e.code == 401 && !retried
+                        && refreshToken != null && refreshOnce(sentToken)) {
+                    requestArray(method, url, body, true, callback, true);
                 } else {
                     safeError(callback, e.code, e.getMessage());
                 }
@@ -204,7 +251,24 @@ public final class FlashSupabaseClient {
         return sb.toString();
     }
 
-    private synchronized boolean refreshOnce() {
+    /**
+     * Single-flight refresh-token rotation. Concurrent 401s queue here;
+     * the first rotates and commits the new pair, the rest see the
+     * access token already changed and reuse it instead of presenting
+     * the same refresh token twice (reuse can revoke the whole session
+     * family server-side). Returns true when a fresh access token is
+     * ready. A definitive server rejection (revoked / force-logged-out
+     * / banned) clears the session — that, explicit logout, and
+     * permission removal are the only ways a session ends. A network
+     * or 5xx failure keeps the session untouched for the next attempt.
+     */
+    private synchronized boolean refreshOnce(String staleAccessToken) {
+        if (refreshToken == null) return false;
+        if (staleAccessToken != null && !staleAccessToken.equals(accessToken)
+                && accessToken != null
+                && FlashSessionStore.jwtSecondsLeft(accessToken) > 0) {
+            return true; // another thread already refreshed
+        }
         try {
             JSONObject body = new JSONObject().put("refresh_token", refreshToken);
             String text = rawRequest("POST",
@@ -215,8 +279,14 @@ public final class FlashSupabaseClient {
             saveSession(json.getString("access_token"), json.getString("refresh_token"),
                     json.getJSONObject("user").getString("id"));
             return true;
-        } catch (Exception e) {
+        } catch (HttpError e) {
+            String msg = e.getMessage() == null ? "" : e.getMessage();
+            boolean rejected = e.code == 400 || e.code == 401
+                    || (e.code == 403 && msg.contains("banned"));
+            if (rejected) clearSession();
             return false;
+        } catch (Exception e) {
+            return false; // transient: session preserved
         }
     }
 
@@ -268,9 +338,27 @@ public final class FlashSupabaseClient {
         requestArray("DELETE", FlashServerConfig.REST_URL + "/" + table + "?" + query, null, callback);
     }
 
-    /** Blocking binary request for Storage upload/download. Range may be null. */
+    /** Blocking binary request for Storage upload/download. Range may be
+     *  null. An expired access token refreshes and retries exactly once,
+     *  same as the JSON paths (this path used to fail uploads/downloads
+     *  outright after the access token expired). */
     byte[] rawBytes(String method, String url, byte[] body, String contentType,
                     boolean auth, String range) throws Exception {
+        String sentToken = accessToken;
+        try {
+            return rawBytesOnce(method, url, body, contentType, auth, range);
+        } catch (HttpError e) {
+            if (auth && e.code == 401 && refreshToken != null
+                    && refreshOnce(sentToken)) {
+                return rawBytesOnce(method, url, body, contentType, auth, range);
+            }
+            throw e;
+        }
+    }
+
+    private byte[] rawBytesOnce(String method, String url, byte[] body,
+                                String contentType, boolean auth, String range)
+            throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setRequestMethod(method);
         conn.setConnectTimeout(20000);
@@ -303,7 +391,13 @@ public final class FlashSupabaseClient {
     /** PostgREST upsert insert (Prefer merge-duplicates). */
     public void upsert(String table, String onConflict, JSONObject row,
                        Callback<JSONArray> callback) {
+        upsert(table, onConflict, row, callback, false);
+    }
+
+    private void upsert(String table, String onConflict, JSONObject row,
+                        Callback<JSONArray> callback, boolean retried) {
         pool.execute(() -> {
+            String sentToken = accessToken;
             try {
                 String url = FlashServerConfig.REST_URL + "/" + table
                         + (onConflict == null ? "" : "?on_conflict=" + onConflict);
@@ -341,7 +435,12 @@ public final class FlashSupabaseClient {
                                 : new JSONObject(text)));
             } catch (HttpError e) {
                 reportHttp(e.code);
-                safeError(callback, e.code, e.getMessage());
+                if (e.code == 401 && !retried && refreshToken != null
+                        && refreshOnce(sentToken)) {
+                    upsert(table, onConflict, row, callback, true);
+                } else {
+                    safeError(callback, e.code, e.getMessage());
+                }
             } catch (Exception e) {
                 FlashConnection.onTransportFailure();
                 safeError(callback, -1, String.valueOf(e.getMessage()));

@@ -145,6 +145,21 @@ public final class FlashFiles {
         });
     }
 
+    /** Best-effort storage delete (own-folder objects only, per RLS). */
+    public static void delete(String bucket, String path) {
+        if (path == null || path.isEmpty()) return;
+        POOL.execute(() -> {
+            try {
+                FlashBridge.client().rawBytes("DELETE",
+                        FlashServerConfig.STORAGE_URL + "/object/" + bucket
+                                + "/" + path,
+                        null, null, true, null);
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+        });
+    }
+
     public static String newPath(String prefix, String name, String mime) {
         return prefix + "/" + UUID.randomUUID() + extension(name, mime);
     }

@@ -118,7 +118,11 @@ public final class FlashAuth {
 
     public void signOut() {
         try { FlashPush.unregisterCurrent(); } catch (Exception ignored) {}
-        client.request("POST", FlashServerConfig.AUTH_URL + "/logout", new JSONObject(), true,
+        // scope=local: end THIS app's session only. The default global
+        // scope revoked every session of the account, including Flash
+        // Admin's, so logging out here forced a fresh Admin login too.
+        client.request("POST", FlashServerConfig.AUTH_URL + "/logout?scope=local",
+                new JSONObject(), true,
                 new FlashSupabaseClient.Callback<JSONObject>() {
                     @Override public void onSuccess(JSONObject r) { client.clearSession(); }
                     @Override public void onError(int c, String m) { client.clearSession(); }

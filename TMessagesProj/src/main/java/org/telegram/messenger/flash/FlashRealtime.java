@@ -38,6 +38,7 @@ public final class FlashRealtime {
     /** Join frame subscribing to one chat's messages + reactions + receipts,
      *  plus typing broadcast/presence on the same topic. Send after WS open. */
     public String joinChatFrame(String chatId) throws Exception {
+        client.ensureFreshSession();
         JSONArray changes = new JSONArray()
                 .put(change("messages", "chat_id=eq." + chatId))
                 .put(change("message_reactions", "chat_id=eq." + chatId))
@@ -54,6 +55,7 @@ public final class FlashRealtime {
 
     /** Join frame for the chat-list screen: any message/member change for me. */
     public String joinInboxFrame() throws Exception {
+        client.ensureFreshSession();
         JSONArray changes = new JSONArray()
                 .put(change("messages", null))
                 .put(change("chat_members", "user_id=eq." + client.getUserId()))

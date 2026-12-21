@@ -668,7 +668,12 @@ public final class FlashBridge {
                 state.date = (int) (System.currentTimeMillis() / 1000);
                 state.unread_count = 0;
                 ok(cb, state);
-                if (client().isLoggedIn()) loadDialogs(null);
+                if (client().isLoggedIn()) {
+                    // Reopen/restart/update: silently re-mint an expired
+                    // access token from the stored refresh token.
+                    client().ensureFreshSession();
+                    loadDialogs(null);
+                }
             } else if (object instanceof TLRPC.TL_updates_getDifference) {
                 TLRPC.TL_updates_getDifference req =
                         (TLRPC.TL_updates_getDifference) object;

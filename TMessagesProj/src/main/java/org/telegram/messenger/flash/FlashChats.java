@@ -1344,6 +1344,14 @@ final class FlashChats {
         FlashBridge.client().update("chats", "id=eq." + chatId, patch,
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
+                        // PostgREST answers an RLS-denied PATCH with 200
+                        // and zero rows; that is a denial, not a success
+                        // (it made photo/title edits look applied while
+                        // nothing changed on the server).
+                        if (rows.length() == 0) {
+                            FlashBridge.err(cb, 403, "CHAT_ADMIN_REQUIRED");
+                            return;
+                        }
                         if (boolResult) {
                             FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
                         } else {
@@ -1369,40 +1377,160 @@ final class FlashChats {
         }
         if (photo instanceof TLRPC.TL_inputChatPhotoEmpty) {
             // Delete photo from the original edit screen.
-            try {
-                editChat(chatId, new JSONObject().put("avatar_url",
-                        JSONObject.NULL), cb);
-            } catch (Exception e) {
-                FlashBridge.err(cb, 500, "FLASH_ERROR");
-            }
+            setChatPhoto(chatId, null, null, cb);
             return;
         }
         if (photo instanceof TLRPC.TL_inputChatPhoto
                 && ((TLRPC.TL_inputChatPhoto) photo).id != null) {
             String[] ref = FlashFiles.parseReference(
                     ((TLRPC.TL_inputChatPhoto) photo).id.file_reference);
-            if (ref != null) {
-                editChat(chatId, patch("avatar_url", ref[1]), cb);
+            if (ref != null && "avatars".equals(ref[0])) {
+                // Reuse an earlier chat photo from the original picker.
+                setChatPhoto(chatId, ref[1], null, cb);
                 return;
             }
         }
         TLRPC.InputFile photoFile = photo instanceof TLRPC.TL_inputChatUploadedPhoto
                 ? ((TLRPC.TL_inputChatUploadedPhoto) photo).file : null;
         if (photoFile == null) {
+            // Video/emoji-markup-only avatars have no still image to
+            // store in avatar_url yet; say so instead of faking success.
             FlashBridge.err(cb, 400, "PHOTO_INVALID");
             return;
         }
         byte[] bytes = FlashFiles.assemble(photoFile);
-        if (bytes == null) {
+        if (bytes == null || bytes.length == 0) {
             FlashBridge.err(cb, 400, "PHOTO_INVALID");
             return;
         }
-        String mime = FlashFiles.mime(photoFile.name, "image/jpeg");
-        String path = FlashFiles.newPath(chatId, photoFile.name, mime);
+        String me = FlashBridge.client().getUserId();
+        if (me == null) {
+            FlashBridge.err(cb, 403, "CHAT_ADMIN_REQUIRED");
+            return;
+        }
+        String mime = FlashFiles.mime(photoFile.name, null);
+        if (!mime.startsWith("image/")) mime = "image/jpeg";
+        // ROOT CAUSE of "group/channel photo never sets": the avatars
+        // bucket write policy requires the first folder to be the
+        // uploader's own uid (avatars_write_own), but chat photos were
+        // uploaded under "<chatId>/..." so Storage denied every upload
+        // (creation and edit alike) while user photos under "<uid>/..."
+        // worked. Keep the chat id as the second folder for ownership
+        // checks in set_chat_photo (v38) and cleanup.
+        String path = FlashFiles.newPath(me + "/chat-" + chatId,
+                photoFile.name, mime);
         FlashFiles.upload("avatars", path, bytes, mime, () -> {
             FlashFiles.forget(photoFile);
-            editChat(chatId, patch("avatar_url", path), cb);
+            setChatPhoto(chatId, path, path, cb);
         }, () -> FlashBridge.err(cb, 500, "FLASH_ERROR"));
+    }
+
+    /**
+     * Persist avatar_url (null = remove). Preferred path is the v38
+     * set_chat_photo RPC, which lets the chat owner and admins with
+     * change_info edit the photo and validates the storage path. Until
+     * v38 is applied the RPC is missing, so fall back to the direct
+     * chats update (chat owner / platform admin under current RLS).
+     * A denied write is reported as CHAT_ADMIN_REQUIRED and the just
+     * uploaded file is removed again; the previous own-folder file is
+     * deleted after a successful replace/remove.
+     */
+    private static void setChatPhoto(String chatId, String newPath,
+                                     String uploadedPath, RequestDelegate cb) {
+        FlashBridge.client().select("chats",
+                "id=eq." + chatId + "&select=avatar_url",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject row = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        String old = row == null ? null
+                                : FlashFiles.avatarPath(
+                                        row.optString("avatar_url", null));
+                        setChatPhotoRpc(chatId, newPath, uploadedPath, old, cb);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        setChatPhotoRpc(chatId, newPath, uploadedPath, null, cb);
+                    }
+                });
+    }
+
+    private static void setChatPhotoRpc(String chatId, String newPath,
+                                        String uploadedPath, String oldPath,
+                                        RequestDelegate cb) {
+        try {
+            JSONObject args = new JSONObject().put("p_chat", chatId)
+                    .put("p_avatar_url", newPath == null
+                            ? JSONObject.NULL : newPath);
+            FlashBridge.client().rpc("set_chat_photo", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            if (rows.length() > 0) {
+                                chatPhotoDone(rows.optJSONObject(0),
+                                        newPath, oldPath, cb);
+                            } else {
+                                setChatPhotoDirect(chatId, newPath,
+                                        uploadedPath, oldPath, cb);
+                            }
+                        }
+                        @Override public void onError(int code, String msg) {
+                            // RPC missing (pre-v38) or permission denied:
+                            // the direct update decides under current RLS.
+                            setChatPhotoDirect(chatId, newPath,
+                                    uploadedPath, oldPath, cb);
+                        }
+                    });
+        } catch (Exception e) {
+            setChatPhotoDirect(chatId, newPath, uploadedPath, oldPath, cb);
+        }
+    }
+
+    private static void setChatPhotoDirect(String chatId, String newPath,
+                                           String uploadedPath,
+                                           String oldPath,
+                                           RequestDelegate cb) {
+        try {
+            JSONObject patch = new JSONObject().put("avatar_url",
+                    newPath == null ? JSONObject.NULL : newPath);
+            FlashBridge.client().update("chats", "id=eq." + chatId, patch,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            if (rows.length() == 0) {
+                                // RLS denial (non-admin): honest error,
+                                // and do not leave the upload behind.
+                                if (uploadedPath != null) {
+                                    FlashFiles.delete("avatars",
+                                            uploadedPath);
+                                }
+                                FlashBridge.err(cb, 403,
+                                        "CHAT_ADMIN_REQUIRED");
+                                return;
+                            }
+                            chatPhotoDone(rows.optJSONObject(0),
+                                    newPath, oldPath, cb);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            if (uploadedPath != null) {
+                                FlashFiles.delete("avatars", uploadedPath);
+                            }
+                            FlashBridge.err(cb, 403, "CHAT_ADMIN_REQUIRED");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static void chatPhotoDone(JSONObject chat, String newPath,
+                                      String oldPath, RequestDelegate cb) {
+        TLRPC.TL_updates res = new TLRPC.TL_updates();
+        if (chat != null) res.chats.add(FlashBridge.toChat(chat, 0));
+        FlashBridge.ok(cb, res);
+        FlashBridge.loadDialogs(null);
+        String me = FlashBridge.client().getUserId();
+        if (oldPath != null && !oldPath.equals(newPath) && me != null
+                && oldPath.startsWith(me + "/")) {
+            FlashFiles.delete("avatars", oldPath);
+        }
     }
 
     private static void deleteHistory(String chatId, RequestDelegate cb) {

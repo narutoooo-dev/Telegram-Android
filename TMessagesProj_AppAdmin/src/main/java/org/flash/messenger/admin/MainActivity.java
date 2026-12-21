@@ -1,7 +1,6 @@
 package org.flash.messenger.admin;
 
 import android.app.Activity;
-import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.text.InputType;
 import android.util.TypedValue;
@@ -20,6 +19,7 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.R;
+import org.telegram.messenger.flash.FlashSessionStore;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.ActionBarMenuItem;
@@ -73,7 +73,18 @@ public class MainActivity extends Activity {
     private static final String BASE = "https://iupoiaczrjmuuiqawziy.supabase.co";
     private static final String KEY =
             "sb_publishable_nr1INyH3v42i7nRHU4eyAw_Ou6bCYnA";
-    private String token;
+    // Session: short-lived access token + rotating refresh token,
+    // Keystore-encrypted and committed synchronously (FlashSessionStore).
+    // After one phone+bot login the session restores itself on reopen,
+    // process death, restart and update; it ends only on explicit
+    // logout, server revocation/force-logout/ban, or permission
+    // removal confirmed by admin_me. Access-token expiry alone never
+    // sends Naruto back to the login screen.
+    private volatile String token;
+    private volatile String refreshToken;
+    private FlashSessionStore store;
+    private final Object refreshLock = new Object();
+    private boolean sessionEnded;
     private LinearLayout root;
     private final java.util.concurrent.ExecutorService pool =
             Executors.newFixedThreadPool(3);
@@ -104,12 +115,58 @@ public class MainActivity extends Activity {
         // Theme.dialogs_verifiedDrawable / dialogs_scamDrawable).
         Theme.createCommonChatResources();
         Theme.createDialogsResources(this);
-        token = prefs().getString("token", null);
-        if (token == null) showLogin(); else verifyAdmin();
+        store = new FlashSessionStore(this, "flash_admin");
+        token = store.get("token");
+        refreshToken = store.get("refresh");
+        // Migrate legacy plaintext tokens to Keystore ciphertext so the
+        // update itself does not log the admin out.
+        if (token != null || refreshToken != null) saveSession(token, refreshToken);
+        if (token == null && refreshToken == null) showLogin();
+        else verifyAdmin();
     }
 
-    private SharedPreferences prefs() {
-        return getSharedPreferences("flash_admin", MODE_PRIVATE);
+    @Override protected void onResume() {
+        super.onResume();
+        // Returning to Admin after a while: silently rotate an expired
+        // or expiring access token before the next action needs it.
+        if (store == null || refreshToken == null) return;
+        if (token != null && FlashSessionStore.jwtSecondsLeft(token) > 60) return;
+        final String stale = token;
+        pool.execute(() -> {
+            if (refreshSession(stale) == REFRESH_REJECTED) {
+                ui(() -> endSession("انتهت الجلسة، سجّل الدخول من جديد"));
+            }
+        });
+    }
+
+    private void saveSession(String access, String refresh) {
+        token = access;
+        refreshToken = refresh;
+        java.util.Map<String, String> session = new java.util.LinkedHashMap<>();
+        session.put("token", access);
+        session.put("refresh", refresh);
+        // Synchronous commit: rotation revokes the old refresh token
+        // server-side, so the new pair must reach disk before use or
+        // process death strands the app with a dead refresh token.
+        store.putAll(session);
+    }
+
+    private void clearSessionLocal() {
+        token = null;
+        refreshToken = null;
+        store.clear("token", "refresh");
+    }
+
+    /** The ONLY path back to login besides explicit logout: the server
+     *  definitively rejected the refresh token (revoked, force-logged
+     *  out, banned) or admin_me confirmed the role is gone. Idempotent
+     *  so concurrent failures cannot stack login screens/toasts. */
+    private void endSession(String message) {
+        if (sessionEnded) return;
+        sessionEnded = true;
+        clearSessionLocal();
+        toast(message);
+        showLogin();
     }
 
     // ---------- original-component screen scaffolding ----------
@@ -750,8 +807,30 @@ public class MainActivity extends Activity {
 
 
     // ---------- network ----------
+    interface Cb2 { void run(JSONArray rows, String error, int code); }
+
+    private static final int REFRESH_OK = 0;
+    private static final int REFRESH_REJECTED = 1;
+    private static final int REFRESH_TRANSIENT = 2;
+
     private void request(String method, String url, JSONObject body, boolean auth, Cb cb) {
+        requestInternal(method, url, body, auth, false,
+                (rows, error, code) -> cb.run(rows, error));
+    }
+
+    /**
+     * Every authenticated Admin request: on 401 (expired access token)
+     * refresh once — rotating the refresh token — and retry the SAME
+     * request exactly once. This used to exist only on the reopen path,
+     * so an hour after login every action failed with "session ended".
+     * A transient refresh failure (network/5xx) surfaces the original
+     * error and KEEPS the session; only a definitive server rejection
+     * ends it.
+     */
+    private void requestInternal(String method, String url, JSONObject body,
+                                 boolean auth, boolean retried, Cb2 cb) {
         pool.execute(() -> {
+            String sentToken = token;
             try {
                 HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
                 conn.setRequestMethod(method);
@@ -780,16 +859,89 @@ public class MainActivity extends Activity {
                     }
                 }
                 String text = sb.toString().trim();
-                if (code < 200 || code >= 300) cb.run(null, text);
-                else if (text.isEmpty()) cb.run(new JSONArray(), null);
-                else if (text.startsWith("[")) cb.run(new JSONArray(text), null);
+                if (code == 401 && auth && !retried && refreshToken != null) {
+                    int outcome = refreshSession(sentToken);
+                    if (outcome == REFRESH_OK) {
+                        requestInternal(method, url, body, auth, true, cb);
+                        return;
+                    }
+                    if (outcome == REFRESH_REJECTED) {
+                        ui(() -> endSession("انتهت الجلسة، سجّل الدخول من جديد"));
+                    }
+                    cb.run(null, text, code);
+                    return;
+                }
+                if (code < 200 || code >= 300) cb.run(null, text, code);
+                else if (text.isEmpty()) cb.run(new JSONArray(), null, code);
+                else if (text.startsWith("[")) cb.run(new JSONArray(text), null, code);
                 else if (text.startsWith("{"))
-                    cb.run(new JSONArray().put(new JSONObject(text)), null);
-                else cb.run(new JSONArray().put(text), null);
+                    cb.run(new JSONArray().put(new JSONObject(text)), null, code);
+                else cb.run(new JSONArray().put(text), null, code);
             } catch (Exception e) {
-                cb.run(null, String.valueOf(e.getMessage()));
+                cb.run(null, String.valueOf(e.getMessage()), -1);
             }
         });
+    }
+
+    /**
+     * Single-flight refresh-token rotation, blocking: call off the UI
+     * thread. Concurrent 401s queue on refreshLock; the first rotates
+     * and commits the new pair, the rest reuse the fresh access token
+     * instead of presenting the same refresh token twice (reuse can
+     * revoke the whole session family server-side).
+     */
+    private int refreshSession(String staleAccessToken) {
+        synchronized (refreshLock) {
+            if (refreshToken == null) return REFRESH_REJECTED;
+            if (staleAccessToken != null && !staleAccessToken.equals(token)
+                    && token != null
+                    && FlashSessionStore.jwtSecondsLeft(token) > 0) {
+                return REFRESH_OK; // another thread already refreshed
+            }
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(
+                        BASE + "/auth/v1/token?grant_type=refresh_token")
+                        .openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("apikey", KEY);
+                conn.setRequestProperty("Authorization", "Bearer " + KEY);
+                conn.setRequestProperty("Content-Type", "application/json");
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(obj("refresh_token", refreshToken).toString()
+                            .getBytes(StandardCharsets.UTF_8));
+                }
+                int code = conn.getResponseCode();
+                InputStream in = code >= 200 && code < 300
+                        ? conn.getInputStream() : conn.getErrorStream();
+                StringBuilder sb = new StringBuilder();
+                if (in != null) {
+                    try (BufferedReader r = new BufferedReader(
+                            new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = r.readLine()) != null) sb.append(line);
+                    }
+                }
+                String text = sb.toString().trim();
+                if (code >= 200 && code < 300) {
+                    JSONObject session = new JSONObject(text);
+                    String fresh = session.optString("access_token", null);
+                    if (fresh == null || fresh.isEmpty()) return REFRESH_TRANSIENT;
+                    saveSession(fresh,
+                            session.optString("refresh_token", refreshToken));
+                    return REFRESH_OK;
+                }
+                if (code == 400 || code == 401
+                        || (code == 403 && text.contains("banned"))) {
+                    return REFRESH_REJECTED;
+                }
+                return REFRESH_TRANSIENT;
+            } catch (Exception e) {
+                return REFRESH_TRANSIENT; // network hiccup: keep session
+            }
+        }
     }
 
     private void rpc(String fn, JSONObject args, Cb cb) {
@@ -903,11 +1055,20 @@ public class MainActivity extends Activity {
                                 toast("لم يكتمل التحقق في البوت بعد");
                                 return;
                             }
-                            token = rows.optJSONObject(0).optString("access_token", null);
+                            String access = rows.optJSONObject(0)
+                                    .optString("access_token", null);
                             String refresh = rows.optJSONObject(0)
                                     .optString("refresh_token", null);
-                            prefs().edit().putString("token", token)
-                                    .putString("refresh", refresh).apply();
+                            if (access == null || access.isEmpty()) {
+                                toast("لم يكتمل التحقق في البوت بعد");
+                                return;
+                            }
+                            // One phone+bot login, then the refresh
+                            // token keeps this session alive across
+                            // reopen/restart/update until explicit
+                            // logout or server revocation.
+                            sessionEnded = false;
+                            saveSession(access, refresh);
                             pendingSessionId = null;
                             verifyAdmin();
                         });
@@ -920,48 +1081,70 @@ public class MainActivity extends Activity {
         request("POST", BASE + "/rest/v1/rpc/" + fn, args, false, cb);
     }
 
-    private boolean refreshTried;
-
+    /**
+     * Restore path on reopen/process death/restart/update, and the
+     * server role recheck: refresh first if the access token already
+     * expired, then admin_me re-reads the role from the server (never
+     * trusted from local storage). Outcomes:
+     *  - owner/admin and not banned -> home, no login asked;
+     *  - server answered but role is gone / account banned -> session
+     *    ends (permission removal), back to login;
+     *  - network/5xx -> session KEPT, retry surface with the original
+     *    components. The old code wiped the session on ANY failure,
+     *    including a flaky connection at open — the reported bug.
+     */
     private void verifyAdmin() {
-        rpc("admin_me", new JSONObject(), (rows, error) -> ui(() -> {
-            JSONObject me = rows != null && rows.length() > 0 ? rows.optJSONObject(0) : null;
-            String role = me == null ? "" : me.optString("role", "");
-            if ("owner".equals(role) || "admin".equals(role)) {
-                refreshTried = false;
-                showHome(me);
-                return;
+        pool.execute(() -> {
+            if (refreshToken != null
+                    && (token == null
+                        || FlashSessionStore.jwtSecondsLeft(token) <= 60)) {
+                int outcome = refreshSession(token);
+                if (outcome == REFRESH_REJECTED) {
+                    ui(() -> endSession("انتهت الجلسة، سجّل الدخول من جديد"));
+                    return;
+                }
+                if (outcome == REFRESH_TRANSIENT && token == null) {
+                    ui(this::showRestoreRetry);
+                    return;
+                }
             }
-            String refresh = prefs().getString("refresh", null);
-            if (!refreshTried && refresh != null && !refresh.isEmpty()) {
-                refreshTried = true;
-                request("POST", BASE + "/auth/v1/token?grant_type=refresh_token",
-                        obj("refresh_token", refresh), false, (r2, e2) -> {
-                            JSONObject session = r2 != null && r2.length() > 0
-                                    ? r2.optJSONObject(0) : null;
-                            String fresh = session == null ? null
-                                    : session.optString("access_token", null);
-                            if (fresh != null && !fresh.isEmpty()) {
-                                token = fresh;
-                                prefs().edit().putString("token", token)
-                                        .putString("refresh",
-                                                session.optString("refresh_token", refresh))
-                                        .apply();
-                                verifyAdmin();
-                            } else {
-                                token = null;
-                                prefs().edit().remove("token").remove("refresh").apply();
-                                toast("انتهت الجلسة، سجّل الدخول من جديد");
-                                ui(this::showLogin);
-                            }
-                        });
-                return;
-            }
-            token = null;
-            prefs().edit().remove("token").remove("refresh").apply();
-            toast(error != null ? friendlyError(error)
-                    : "هذا الحساب ليس له صلاحية إدارة");
+            requestInternal("POST", BASE + "/rest/v1/rpc/admin_me",
+                    new JSONObject(), true, false, (rows, error, code) -> ui(() -> {
+                JSONObject me = rows != null && rows.length() > 0
+                        ? rows.optJSONObject(0) : null;
+                String role = me == null ? "" : me.optString("role", "");
+                if (error == null
+                        && ("owner".equals(role) || "admin".equals(role))
+                        && !me.optBoolean("is_banned")) {
+                    sessionEnded = false;
+                    showHome(me);
+                } else if (error == null) {
+                    endSession(me != null && me.optBoolean("is_banned")
+                            ? "هذا الحساب محظور."
+                            : "هذا الحساب ليس له صلاحية إدارة");
+                } else if (token == null && refreshToken == null) {
+                    // Refresh was definitively rejected and endSession
+                    // already routed to login.
+                } else {
+                    showRestoreRetry();
+                }
+            }));
+        });
+    }
+
+    /** Original-component retry surface while the saved session waits
+     *  for connectivity; it never demands a fresh login. */
+    private void showRestoreRetry() {
+        screen("إدارة Flash", false);
+        info("تعذّر الاتصال بالسيرفر الآن. جلستك محفوظة على هذا الجهاز، "
+                + "ولن تحتاج إلى تسجيل الدخول من جديد.");
+        shadow();
+        row("إعادة المحاولة", null, false, v -> verifyAdmin());
+        row("تسجيل الخروج", null, false, v -> {
+            sessionEnded = true;
+            clearSessionLocal();
             showLogin();
-        }));
+        });
     }
 
     // ---------- home: owner profile preview + stats detail cells + icon menu ----------
@@ -1006,13 +1189,17 @@ public class MainActivity extends Activity {
                         new String[]{"الحساب", "الإجراء"},
                         new String[]{me.optString("display_name", ""), "إنهاء جلسة الإدارة على هذا الجهاز"},
                         "تسجيل الخروج", true, () -> {
-                            request("POST", BASE + "/auth/v1/logout",
-                                    new JSONObject(), true, (rows, error) -> {
-                                        token = null;
-                                        prefs().edit().remove("token")
-                                                .remove("refresh").apply();
-                                        ui(this::showLogin);
-                                    });
+                            // scope=local: end Admin's session only;
+                            // the default global scope also revoked
+                            // the main app's session. Explicit logout
+                            // clears locally whatever the server says.
+                            request("POST", BASE + "/auth/v1/logout?scope=local",
+                                    new JSONObject(), true, (rows, error) -> ui(() -> {
+                                        if (sessionEnded) return;
+                                        sessionEnded = true;
+                                        clearSessionLocal();
+                                        showLogin();
+                                    }));
                         }));
         logout.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         shadow();
@@ -3336,6 +3523,40 @@ public class MainActivity extends Activity {
         startActivityForResult(intent, 4242);
     }
 
+    /** Storage upload with the same expired-token contract as every
+     *  other Admin request: refresh once, retry once, keep the session
+     *  on transient failure. */
+    private void uploadBytes(String path, byte[] bytes,
+                             java.util.function.Consumer<String> done,
+                             boolean retried) throws Exception {
+        String sentToken = token;
+        HttpURLConnection conn = (HttpURLConnection) new URL(
+                BASE + "/storage/v1/object/content/" + path).openConnection();
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setRequestProperty("apikey", KEY);
+        conn.setRequestProperty("Authorization", "Bearer " + token);
+        conn.setRequestProperty("Content-Type", "application/octet-stream");
+        conn.setRequestProperty("x-upsert", "true");
+        try (OutputStream out = conn.getOutputStream()) { out.write(bytes); }
+        int code = conn.getResponseCode();
+        if (code >= 200 && code < 300) {
+            done.accept(BASE + "/storage/v1/object/public/content/" + path);
+        } else if (code == 401 && !retried && refreshToken != null) {
+            int outcome = refreshSession(sentToken);
+            if (outcome == REFRESH_OK) {
+                uploadBytes(path, bytes, done, true);
+            } else if (outcome == REFRESH_REJECTED) {
+                ui(() -> endSession("انتهت الجلسة، سجّل الدخول من جديد"));
+            } else {
+                toast("فشل الرفع، حاول مرة أخرى");
+            }
+        } else {
+            toast(code == 403 ? "ليست لديك صلاحية الرفع"
+                    : "فشل الرفع، حاول مرة أخرى");
+        }
+    }
+
     @Override protected void onActivityResult(int requestCode, int resultCode,
                                               android.content.Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -3366,21 +3587,7 @@ public class MainActivity extends Activity {
                     while (in != null && (n = in.read(buf)) > 0) out.write(buf, 0, n);
                     bytes = out.toByteArray();
                 }
-                HttpURLConnection conn = (HttpURLConnection) new URL(
-                        BASE + "/storage/v1/object/content/" + path).openConnection();
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setRequestProperty("apikey", KEY);
-                conn.setRequestProperty("Authorization", "Bearer " + token);
-                conn.setRequestProperty("Content-Type", "application/octet-stream");
-                conn.setRequestProperty("x-upsert", "true");
-                try (OutputStream out = conn.getOutputStream()) { out.write(bytes); }
-                int code = conn.getResponseCode();
-                if (code >= 200 && code < 300) {
-                    done.accept(BASE + "/storage/v1/object/public/content/" + path);
-                } else {
-                    toast(code == 401 || code == 403 ? "انتهت الجلسة أو ليست لديك صلاحية الرفع" : "فشل الرفع، حاول مرة أخرى");
-                }
+                uploadBytes(path, bytes, done, false);
             } catch (Exception e) {
                 toast(friendlyError(String.valueOf(e.getMessage())));
             }
