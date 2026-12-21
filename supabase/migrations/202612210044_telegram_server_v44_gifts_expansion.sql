@@ -1,0 +1,82 @@
+-- v44: gifts expansion (17 original animated gifts, server catalog only).
+-- Original programmatic Lottie artwork (no copied Telegram assets) in the
+-- public `content` bucket under gifts/<slug>.tgs (+ .png preview), same
+-- convention as the v27 12-gift catalog. The client reads gifts_catalog
+-- generically (getStarGifts / saved gifts / unique collectibles), and
+-- Admin edits/publishes/grants generically, so no app change is needed:
+-- original profile Gifts grid, Send a Gift sheet, gift detail and the
+-- resale market render these rows as-is. convert_stars = 80% of price,
+-- upgrade_stars = 50% (v27 convention). Idempotent upsert by slug:
+-- rerunning refreshes catalog fields but never resets supply_minted,
+-- never deletes existing gifts, and leaves RLS untouched.
+insert into public.gifts_catalog
+  (slug, name, description, stars_price, supply_total, rarity,
+   media_url, animation_url, animation_type, preview_url,
+   convert_stars, upgrade_stars, animation_size, is_active)
+values
+  ('carrot_patch','Carrot Patch','Three bright carrots with leafy tops in rich soil.',100,10000,'rare',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/carrot_patch.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/carrot_patch.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/carrot_patch.png',
+   80,50,1469,true),
+  ('butterfly_egg','Butterfly Egg','A speckled egg with a pink butterfly waiting inside.',150,8000,'rare',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/butterfly_egg.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/butterfly_egg.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/butterfly_egg.png',
+   120,75,2284,true),
+  ('strawberry_dessert_box','Strawberry Dessert Box','A ribboned box of glossy strawberries.',200,6000,'rare',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/strawberry_dessert_box.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/strawberry_dessert_box.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/strawberry_dessert_box.png',
+   160,100,4288,true),
+  ('ornate_lantern','Ornate Lantern','A golden lantern with a warm flickering flame.',250,5000,'rare',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/ornate_lantern.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/ornate_lantern.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/ornate_lantern.png',
+   200,125,1365,true),
+  ('rainbow_nest_egg','Rainbow Nest Egg','A rainbow-banded egg resting in a woven nest.',300,4000,'rare',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/rainbow_nest_egg.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/rainbow_nest_egg.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/rainbow_nest_egg.png',
+   240,150,2136,true),
+  ('golden_butterfly_bloom','Golden Butterfly Bloom','A golden flower visited by two butterflies.',350,3000,'epic',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/golden_butterfly_bloom.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/golden_butterfly_bloom.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/golden_butterfly_bloom.png',
+   280,175,2087,true),
+  ('magic_torch','Magic Torch','A torch burning with violet magic flame.',400,3000,'epic',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/magic_torch.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/magic_torch.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/magic_torch.png',
+   320,200,1467,true),
+  ('eternal_rose_dome','Eternal Rose Dome','A rose preserved forever under a glass dome.',450,2500,'epic',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/eternal_rose_dome.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/eternal_rose_dome.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/eternal_rose_dome.png',
+   360,225,1884,true),
+  ('sapphire_key','Sapphire Key','A sapphire crystal key with a shining star core.',500,2000,'epic',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/sapphire_key.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/sapphire_key.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/sapphire_key.png',
+   400,250,1302,true),
+  ('pocket_timer','Pocket Timer','A golden pocket watch with moving hands.',550,2000,'epic',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/pocket_timer.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/pocket_timer.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/pocket_timer.png',
+   440,275,1316,true),
+  ('pink_gem_slipper','Pink Gem Slipper','A pink slipper crowned with a shining gem.',600,1500,'epic',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/pink_gem_slipper.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/pink_gem_slipper.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/pink_gem_slipper.png',
+   480,300,1426,true),
+  ('azure_crystal_key','Azure Crystal Key','An azure crystal key, rare backdrop variant.',750,1000,'epic',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/azure_crystal_key.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/azure_crystal_key.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/azure_crystal_key.png',
+   600,375,1295,true),
+  ('serpent_statue','Serpent Statue','A teal serpent statue coiled on a stone base.',800,1000,'epic',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/serpent_statue.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/serpent_statue.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/serpent_statue.png',
+   640,400,1585,true),
+  ('starry_night_creature','Starry Night Creature','A midnight creature sprinkled with golden stars.',900,750,'legendary',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/starry_night_creature.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/starry_night_creature.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/starry_night_creature.png',
+   720,450,1826,true),
+  ('violet_crystal_key','Violet Crystal Key','A violet crystal key, rarest backdrop variant.',1000,500,'legendary',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/violet_crystal_key.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/violet_crystal_key.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/violet_crystal_key.png',
+   800,500,1302,true),
+  ('gold_bar','Gold Bar','A stack of shining gold bars.',1500,300,'legendary',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/gold_bar.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/gold_bar.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/gold_bar.png',
+   1200,750,1250,true),
+  ('golden_mace','Golden Mace','A golden mace set with a red gem.',2000,200,'legendary',
+   'https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/golden_mace.png','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/golden_mace.tgs','tgs','https://iupoiaczrjmuuiqawziy.supabase.co/storage/v1/object/public/content/gifts/golden_mace.png',
+   1600,1000,1480,true)
+on conflict (slug) do update set
+  name = excluded.name,
+  description = excluded.description,
+  stars_price = excluded.stars_price,
+  supply_total = excluded.supply_total,
+  rarity = excluded.rarity,
+  media_url = excluded.media_url,
+  animation_url = excluded.animation_url,
+  animation_type = excluded.animation_type,
+  preview_url = excluded.preview_url,
+  convert_stars = excluded.convert_stars,
+  upgrade_stars = excluded.upgrade_stars,
+  animation_size = excluded.animation_size,
+  is_active = true,
+  updated_at = now();
