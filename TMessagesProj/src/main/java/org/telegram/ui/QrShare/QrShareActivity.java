@@ -87,6 +87,23 @@ public class QrShareActivity extends BaseFragment {
 
     @Override
     public View createView(Context context) {
+        // Local boundary: a QR/theme/palette failure closes only this
+        // screen with the original error bulletin; it must not exit the
+        // whole app or touch the session. The bug stays in FileLog.
+        try {
+            return createViewInner(context);
+        } catch (VirtualMachineError e) {
+            throw e;
+        } catch (Throwable e) {
+            FileLog.e("QrShareActivity createView");
+            FileLog.e(e);
+            BulletinFactory.showError("FLASH_ERROR");
+            finishFragment();
+            return new FrameLayout(context);
+        }
+    }
+
+    private View createViewInner(Context context) {
         // the palette of the last time; a refreshed one is used from the next opening
         final QrBackdrops backdrops = QrBackdrops.get(currentAccount);
         Backdrops.apply(backdrops.getList());
@@ -101,7 +118,7 @@ public class QrShareActivity extends BaseFragment {
         lockPortrait();
         final QrShareServer.Link link = QrShareServer.resolveLink(currentAccount, userId, chatId);
         frame = new FrameLayout(context);
-        view = new QrShareView(context, currentAccount, link.url, link.caption, link.captionIsUsername, new QrShareView.Delegate() {
+        view = new QrShareView(context, currentAccount, link == null ? "" : link.url, link == null ? "" : link.caption, link != null && link.captionIsUsername, new QrShareView.Delegate() {
             @Override
             public void onClose() {finishFragment();}
 

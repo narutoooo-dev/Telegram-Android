@@ -106,6 +106,28 @@ public final class BulletinFactory {
         if ("STARGIFT_ALREADY_TRANSFERRED".equals(code)) {
             return LocaleController.getString(R.string.GiftErrorAlreadyTransferred);
         }
+        // Account-email flow (original Settings screen): specific friendly
+        // reasons, never a raw code. Arabic text is Fusha.
+        if ("FLASH_EMAIL_NOT_CONFIGURED".equals(code)) {
+            return LocaleController.isRTL
+                    ? "إرسال رمز البريد غير مفعّل بعد على الخادم. حاول لاحقًا."
+                    : "Email code sending is not enabled on the server yet. Try again later.";
+        }
+        if ("EMAIL_CODE_INVALID".equals(code)) {
+            return LocaleController.isRTL
+                    ? "رمز التحقق غير صحيح. راجعه وحاول مرة أخرى."
+                    : "The verification code is incorrect. Check it and try again.";
+        }
+        if ("EMAIL_CODE_EXPIRED".equals(code)) {
+            return LocaleController.isRTL
+                    ? "انتهت صلاحية رمز التحقق. اطلب رمزًا جديدًا."
+                    : "The verification code has expired. Request a new code.";
+        }
+        if ("EMAIL_INVALID".equals(code)) {
+            return LocaleController.isRTL
+                    ? "عنوان البريد الإلكتروني غير صحيح."
+                    : "The email address is invalid.";
+        }
         // Flash server errors must never render as
         // "Unknown error code: FLASH_..." in original screens.
         if (code != null && (code.startsWith("FLASH_")

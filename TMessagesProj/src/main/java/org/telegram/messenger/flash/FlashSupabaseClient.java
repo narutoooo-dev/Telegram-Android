@@ -38,12 +38,27 @@ public final class FlashSupabaseClient {
     // A throwing callback must never kill a pool thread (Android kills the
     // whole process on an uncaught thread exception) and must never be
     // re-reported as a network error (double callback into original code).
+    // It also must not vanish: log it and surface the original error
+    // bulletin (retry stays in the original screen, session untouched).
+    // VirtualMachineError is rethrown: continuing after OOM is unsafe.
     private static <T> void safeSuccess(Callback<T> cb, T result) {
-        try { cb.onSuccess(result); } catch (Throwable e) { FileLog.e(e); }
+        if (cb == null) return;
+        try { cb.onSuccess(result); } catch (VirtualMachineError e) { throw e; }
+        catch (Throwable e) {
+            FileLog.e("FlashSupabaseClient success callback");
+            FileLog.e(e);
+            FlashGuard.ui("supabase-callback", () ->
+                    org.telegram.ui.Components.BulletinFactory.showError("FLASH_ERROR"));
+        }
     }
 
     private static void safeError(Callback<?> cb, int code, String msg) {
-        try { cb.onError(code, msg); } catch (Throwable e) { FileLog.e(e); }
+        if (cb == null) return;
+        try { cb.onError(code, msg); } catch (VirtualMachineError e) { throw e; }
+        catch (Throwable e) {
+            FileLog.e("FlashSupabaseClient error callback http=" + code);
+            FileLog.e(e);
+        }
     }
 
     private static FlashSupabaseClient instance;

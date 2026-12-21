@@ -310,6 +310,11 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TL_account.getPassword) {
+            // Linked account email persists server-side (profiles.
+            // recovery_email, set only after code verification). The
+            // original Settings screen shows it via login_email_pattern;
+            // the server returns only a masked pattern, never the address
+            // (recovery_email column itself stays revoked for clients).
             TL_account.TL_password res = new TL_account.TL_password();
             res.has_password = false;
             res.has_recovery = false;
@@ -317,7 +322,36 @@ final class FlashExtra {
             res.hint = "";
             res.email_unconfirmed_pattern = "";
             res.login_email_pattern = "";
-            FlashBridge.ok(cb, res);
+            try {
+                FlashBridge.client().rpc("my_recovery_email_pattern",
+                        new JSONObject(),
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                JSONObject row = FlashGuard.first(rows);
+                                String pattern = row == null ? ""
+                                        : FlashGuard.str(row, "pattern");
+                                if (pattern.isEmpty() && rows != null
+                                        && rows.length() > 0) {
+                                    pattern = rows.optString(0, "");
+                                }
+                                res.login_email_pattern =
+                                        pattern == null ? "" : pattern;
+                                res.has_recovery =
+                                        !res.login_email_pattern.isEmpty();
+                                FlashBridge.ok(cb, res);
+                            }
+                            @Override public void onError(int code, String msg) {
+                                // Settings must still open (no crash, no
+                                // logout) if the pattern lookup fails.
+                                org.telegram.messenger.FileLog.e(
+                                        "getPassword email pattern http=" + code);
+                                FlashBridge.ok(cb, res);
+                            }
+                        });
+            } catch (Exception e) {
+                org.telegram.messenger.FileLog.e(e);
+                FlashBridge.ok(cb, res);
+            }
             return true;
         }
         if (request instanceof TL_account.deleteAccount) {

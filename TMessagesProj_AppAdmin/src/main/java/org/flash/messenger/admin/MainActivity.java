@@ -237,7 +237,30 @@ public class MainActivity extends Activity {
     }
 
     private void toast(String text) {
-        runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
+        ui(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
+    }
+
+    /**
+     * Local boundary for every Admin UI update: an exception while
+     * rendering one Admin screen/result shows a friendly toast and keeps
+     * Admin (and its saved session) alive instead of exiting the whole
+     * app. Logged, never silent; VirtualMachineError still propagates.
+     */
+    private void ui(Runnable r) {
+        runOnUiThread(() -> {
+            try {
+                r.run();
+            } catch (VirtualMachineError e) {
+                throw e;
+            } catch (Throwable e) {
+                android.util.Log.e("FlashAdmin", "ui update failed", e);
+                try {
+                    Toast.makeText(this,
+                            "حدث خطأ في هذه الشاشة. حاول مرة أخرى.",
+                            Toast.LENGTH_LONG).show();
+                } catch (Throwable ignored) {}
+            }
+        });
     }
 
     /** Server/PostgREST errors are NEVER shown raw (no JSON, no SQLSTATE,
@@ -846,7 +869,7 @@ public class MainActivity extends Activity {
                 // Step 1: start bot verification, open @FlashMessengerVerifyBot.
                 rpcAnon("start_phone_verification",
                         obj("p_phone", phone.getText().toString().trim()),
-                        (rows, error) -> runOnUiThread(() -> {
+                        (rows, error) -> ui(() -> {
                             JSONObject r = rows != null && rows.length() > 0
                                     ? rows.optJSONObject(0) : null;
                             if (r == null || r.has("error")) {
@@ -900,7 +923,7 @@ public class MainActivity extends Activity {
     private boolean refreshTried;
 
     private void verifyAdmin() {
-        rpc("admin_me", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
+        rpc("admin_me", new JSONObject(), (rows, error) -> ui(() -> {
             JSONObject me = rows != null && rows.length() > 0 ? rows.optJSONObject(0) : null;
             String role = me == null ? "" : me.optString("role", "");
             if ("owner".equals(role) || "admin".equals(role)) {
@@ -928,7 +951,7 @@ public class MainActivity extends Activity {
                                 token = null;
                                 prefs().edit().remove("token").remove("refresh").apply();
                                 toast("انتهت الجلسة، سجّل الدخول من جديد");
-                                runOnUiThread(this::showLogin);
+                                ui(this::showLogin);
                             }
                         });
                 return;
@@ -988,12 +1011,12 @@ public class MainActivity extends Activity {
                                         token = null;
                                         prefs().edit().remove("token")
                                                 .remove("refresh").apply();
-                                        runOnUiThread(this::showLogin);
+                                        ui(this::showLogin);
                                     });
                         }));
         logout.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         shadow();
-        rpc("admin_stats", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
+        rpc("admin_stats", new JSONObject(), (rows, error) -> ui(() -> {
             statsBox.removeAllViews();
             if (rows != null && rows.length() > 0) {
                 JSONObject st = rows.optJSONObject(0);
@@ -1030,7 +1053,7 @@ public class MainActivity extends Activity {
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
         select("sticker_packs", "select=id,slug,title,short_name,kind,description,cover_url,is_official,is_active,is_scam&order=created_at.desc&limit=100",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
                         TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
@@ -1211,7 +1234,7 @@ public class MainActivity extends Activity {
                         "p_cover_url", cover.getText().toString().trim().isEmpty()
                                 ? JSONObject.NULL : cover.getText().toString().trim(),
                         "p_official", true, "p_active", false, "p_scam", false),
-                        (rows, error) -> runOnUiThread(() -> {
+                        (rows, error) -> ui(() -> {
                             toast(error == null ? "تم حفظ الحزمة كمسودة"
                                     : friendlyError(error));
                             if (error == null) showStickers();
@@ -1224,7 +1247,7 @@ public class MainActivity extends Activity {
         String path = url.substring(url.indexOf("/content/") + "/content/".length());
         boolean animated = url.endsWith(".tgs") || url.endsWith(".json");
         boolean video = url.endsWith(".webm");
-        runOnUiThread(() -> confirmSummary("إضافة ملصق",
+        ui(() -> confirmSummary("إضافة ملصق",
                 new String[]{"الحزمة", "الملف", "النوع"},
                 new String[]{pack.optString("title", ""), path,
                         video ? "فيديو" : animated ? "متحرك" : "ثابت"},
@@ -1251,7 +1274,7 @@ public class MainActivity extends Activity {
         shadow();
         select("sticker_items", "select=id,pack_id,document_id,emoji,path,mime_type&pack_id=eq." + pack.optString("id")
                         + "&order=sort_order,created_at&limit=200",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
                         TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
@@ -1296,7 +1319,7 @@ public class MainActivity extends Activity {
         row("حفظ بدون إجبار", null, false, v -> confirmMinVersion(code, name, url, message, false));
         shadow();
         select("app_config", "select=key,value&key=in.(min_app_version,min_version_name,update_url,force_update)",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject c = rows.optJSONObject(i);
                         if (c == null) continue;
@@ -1355,7 +1378,7 @@ public class MainActivity extends Activity {
                             java.util.function.Consumer<JSONObject> onTap) {
         screen(title, true);
         info("جارٍ التحميل…");
-        select(table, query, (rows, error) -> runOnUiThread(() -> {
+        select(table, query, (rows, error) -> ui(() -> {
             screen(title, true);
             if (rows == null || rows.length() == 0)
                 info(error != null ? "تعذّر التحميل" : "لا توجد عناصر");
@@ -1400,7 +1423,7 @@ public class MainActivity extends Activity {
                 + (q.isEmpty() ? "" : "&or=(display_name.ilike.*" + encoded
                 + "*,username.ilike.*" + encoded + "*)");
         final int seq = ++usersRequestSeq;
-        select("profiles", query, (rows, error) -> runOnUiThread(() -> {
+        select("profiles", query, (rows, error) -> ui(() -> {
             if (usersListBox == null || seq != usersRequestSeq) return;
             usersListBox.removeAllViews();
             if (rows == null || rows.length() == 0) {
@@ -1552,7 +1575,7 @@ public class MainActivity extends Activity {
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
         select("reports", "select=id,target_type,target_user_id,target_chat_id,target_message_id,target_ref,category,details,status,created_at&order=created_at.desc&limit=50",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
                         TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
@@ -1640,7 +1663,7 @@ public class MainActivity extends Activity {
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
         select("chats", "select=id,type,title,username,description,avatar_url,is_public,is_verified,is_scam,is_fake,is_closed&type=in.(group,channel)&order=created_at.desc&limit=50",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
                         TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
@@ -1704,7 +1727,7 @@ public class MainActivity extends Activity {
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
         select("bots", "select=id,username,display_name,description,photo_url,is_active,is_verified,is_official,is_scam,is_fake,suspended_until&order=created_at.desc&limit=50",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
                         TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
@@ -1825,7 +1848,7 @@ public class MainActivity extends Activity {
                             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                         }
                     }
-                    runOnUiThread(() -> {
+                    ui(() -> {
                         try {
                             anim.setAnimation(new org.telegram.ui.Components.RLottieDrawable(
                                     file, null, AndroidUtilities.dp(140),
@@ -1898,7 +1921,7 @@ public class MainActivity extends Activity {
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
         select("gifts_catalog", "select=id,slug,name,description,stars_price,supply_total,supply_minted,rarity,media_url,animation_url,animation_type,preview_url,convert_stars,upgrade_stars,is_active&order=stars_price.asc&limit=100",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
                         TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
@@ -2029,7 +2052,7 @@ public class MainActivity extends Activity {
         animation.addTextChangedListener(watcher);
         refreshPreview.run();
         row("رفع ملف أنيميشن من الجهاز", null, true,
-                v -> uploadContent("gifts", url -> runOnUiThread(() -> {
+                v -> uploadContent("gifts", url -> ui(() -> {
                     animation.setText(url);
                     toast("تم الرفع — عاين الهدية في الأعلى ثم احفظ");
                 })));
@@ -2118,7 +2141,7 @@ public class MainActivity extends Activity {
                     null, giftPreview(draft),
                     active ? "حفظ ونشر للبيع" : "حفظ كمسودة", false,
                     () -> rpc("admin_upsert_gift_v3", args, (rows, error) ->
-                            runOnUiThread(() -> {
+                            ui(() -> {
                                 toast(error == null ? "تم حفظ الهدية"
                                         : friendlyError(error));
                                 if (error == null) showGifts();
@@ -2142,7 +2165,7 @@ public class MainActivity extends Activity {
         select("profiles", "select=id,username,display_name,avatar_url,is_verified,"
                         + "is_official,is_premium,is_scam,is_fake,is_banned,role"
                         + "&order=created_at.desc&limit=50",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null) return;
                     for (int i = 0; i < rows.length(); i++) {
@@ -2236,7 +2259,7 @@ public class MainActivity extends Activity {
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
         select("premium_usernames", "select=username,kind,status,price_stars,created_at&order=created_at.desc&limit=50",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
                         TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
@@ -2348,7 +2371,7 @@ public class MainActivity extends Activity {
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
         select("feature_flags", "select=key,is_enabled,rollout_percent,audience&order=key",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
                         TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
@@ -2408,7 +2431,7 @@ public class MainActivity extends Activity {
         EditTextBoldCursor photo = field("رابط الصورة", false);
         EditTextBoldCursor maintenance = field("رسالة الصيانة عند الإيقاف", false);
         select("bots", "select=id,username,display_name,description,photo_url,welcome_message,commands_text,maintenance_message,is_active,is_verified,is_official&username=eq.botfather", (rows, error) ->
-                runOnUiThread(() -> {
+                ui(() -> {
                     JSONObject b = rows != null && rows.length() > 0
                             ? rows.optJSONObject(0) : null;
                     if (b != null) {
@@ -2509,7 +2532,7 @@ public class MainActivity extends Activity {
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
         select("app_limits", "select=key,free_value,premium_value&order=key",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
                         TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
@@ -2597,7 +2620,7 @@ public class MainActivity extends Activity {
                             toast("الحد لا يمكن أن يكون سالبًا"); return;
                         }
                         rpc("admin_set_limit", args, (rows, error) ->
-                                runOnUiThread(() -> {
+                                ui(() -> {
                                     toast(error == null
                                             ? "تم حفظ الحد ووصل لحظيًا"
                                             : friendlyError(error));
@@ -2614,7 +2637,7 @@ public class MainActivity extends Activity {
         screen("الدفع والأسعار", true);
         info("جارٍ التحميل…");
         rpc("admin_payment_overview", new JSONObject(), (rows, error) ->
-                runOnUiThread(() -> {
+                ui(() -> {
                     JSONObject root = rows != null && rows.length() > 0
                             ? rows.optJSONObject(0) : null;
                     screen("الدفع والأسعار", true);
@@ -2705,7 +2728,7 @@ public class MainActivity extends Activity {
                                 "p_enabled", c.optBoolean("is_enabled"),
                                 "p_mode", c.optString("mode", "test"),
                                 "p_public_config", config),
-                                (rows, error) -> runOnUiThread(() -> {
+                                (rows, error) -> ui(() -> {
                                     toast(error == null ? "تم الحفظ"
                                             : friendlyError(error));
                                     if (error == null) showPayments();
@@ -2725,7 +2748,7 @@ public class MainActivity extends Activity {
                     () -> rpc("admin_set_payment_provider", obj(
                     "p_provider", provider, "p_enabled", enabled,
                     "p_mode", mode, "p_public_config", JSONObject.NULL),
-                    (rows, error) -> runOnUiThread(() -> {
+                    (rows, error) -> ui(() -> {
                         toast(error == null ? "تم التنفيذ على السيرفر"
                                 : friendlyError(error));
                         if (error == null) showPayments();
@@ -2827,7 +2850,7 @@ public class MainActivity extends Activity {
                             active ? "نشطة — تظهر للمشترين" : "متوقفة"},
                     active ? "حفظ وتفعيل" : "حفظ وإيقاف", !active,
                     () -> rpc("admin_upsert_payment_plan", args, (rows, error) ->
-                            runOnUiThread(() -> {
+                            ui(() -> {
                                 toast(error == null ? "تم حفظ الخطة"
                                         : friendlyError(error));
                                 if (error == null) showPayments();
@@ -3017,7 +3040,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) { toast("راجع الأرقام"); }
         });
         shadow();
-        rpc("admin_ai_usage", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
+        rpc("admin_ai_usage", new JSONObject(), (rows, error) -> ui(() -> {
             if (rows != null && rows.length() > 0) {
                 JSONObject u = rows.optJSONObject(0);
                 status.setTextAndValue("استخدام اليوم / غرف حية / دفع معلّق",
@@ -3029,7 +3052,7 @@ public class MainActivity extends Activity {
                 status.setTextAndValue("الحالة", "غير متاحة الآن", true);
             }
         }));
-        rpc("get_call_config", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
+        rpc("get_call_config", new JSONObject(), (rows, error) -> ui(() -> {
             if (rows != null && rows.length() > 0) {
                 JSONObject cfg = rows.optJSONObject(0);
                 JSONObject sfu = cfg.optJSONObject("sfu");
@@ -3043,7 +3066,7 @@ public class MainActivity extends Activity {
     private void showStatus() {
         screen("حالة السيرفر", true);
         info("جارٍ التحميل…");
-        rpc("admin_status", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
+        rpc("admin_status", new JSONObject(), (rows, error) -> ui(() -> {
             screen("حالة السيرفر والإيرادات والتخزين", true);
             if (rows == null || rows.length() == 0) {
                 info(friendlyError(error));
@@ -3098,7 +3121,7 @@ public class MainActivity extends Activity {
         row("حفظ حزم النجوم", null, false, v -> savePricing("stars_packages", stars));
         shadow();
         select("app_config", "select=key,value&key=in.(premium_plans,stars_packages)",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject c = rows.optJSONObject(i);
                         if (c == null) continue;
@@ -3161,7 +3184,7 @@ public class MainActivity extends Activity {
         shadow();
         header("المزادات الحالية");
         select("username_auctions", "select=id,username,status,ends_at,min_bid_stars,current_bid_stars,created_at&order=created_at.desc&limit=50",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject a = rows.optJSONObject(i);
                         if (a != null) row("@" + a.optString("username"),
@@ -3205,7 +3228,7 @@ public class MainActivity extends Activity {
         select("profiles", "select=id,username,display_name,avatar_url,is_verified,"
                         + "is_official,is_premium,is_scam,is_fake,is_banned,role"
                         + "&order=created_at.desc&limit=50",
-                (rows, error) -> runOnUiThread(() -> {
+                (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null) return;
                     for (int i = 0; i < rows.length(); i++) {

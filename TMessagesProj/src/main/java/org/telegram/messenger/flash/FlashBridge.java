@@ -396,7 +396,17 @@ public final class FlashBridge {
 
     static void ok(RequestDelegate cb, TLObject res) {
         if (cb == null) return;
-        try { cb.run(res, null); } catch (Throwable e) { FileLog.e(e); }
+        // A throwing original-screen callback must not kill the process
+        // (pool/UI thread), but it must not vanish either: log it and show
+        // the original error bulletin so the user sees a failure + can
+        // retry, instead of a silently stuck screen. Session untouched.
+        try { cb.run(res, null); } catch (VirtualMachineError e) { throw e; }
+        catch (Throwable e) {
+            FileLog.e("FlashBridge ok callback");
+            FileLog.e(e);
+            FlashGuard.ui("ok-callback", () ->
+                    org.telegram.ui.Components.BulletinFactory.showError("FLASH_ERROR"));
+        }
     }
 
     static void err(RequestDelegate cb, int code, String text) {
@@ -404,11 +414,43 @@ public final class FlashBridge {
         TLRPC.TL_error e = new TLRPC.TL_error();
         e.code = code;
         e.text = text;
-        try { cb.run(null, e); } catch (Throwable t) { FileLog.e(t); }
+        try { cb.run(null, e); } catch (VirtualMachineError t) { throw t; }
+        catch (Throwable t) {
+            FileLog.e("FlashBridge err callback " + text);
+            FileLog.e(t);
+        }
+    }
+
+    /**
+     * One request = exactly one callback delivery. Async Flash paths could
+     * answer twice (retry + late success, error after success); original
+     * screens assume a single answer and a second one can crash them
+     * (double fragment finish / cast on a consumed state), exiting the
+     * whole app. Extra deliveries are logged and dropped, never hidden
+     * silently and never re-delivered.
+     */
+    private static RequestDelegate once(RequestDelegate cb, TLObject object) {
+        if (cb == null) return null;
+        final java.util.concurrent.atomic.AtomicBoolean delivered =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final String what = object == null ? "null"
+                : object.getClass().getSimpleName();
+        return (res, error) -> {
+            if (!delivered.compareAndSet(false, true)) {
+                FileLog.e("FlashBridge duplicate callback dropped: " + what);
+                return;
+            }
+            cb.run(res, error);
+        };
     }
 
     /** Returns true always: every TL request is handled here or fails closed. */
-    public static boolean handle(TLObject object, RequestDelegate cb) {
+    public static boolean handle(TLObject object, RequestDelegate rawCb) {
+        final RequestDelegate cb = once(rawCb, object);
+        if (object == null) {
+            err(cb, 400, "FLASH_ERROR");
+            return true;
+        }
         FlashConnection.refresh();
         try {
             if (object instanceof TLRPC.TL_auth_sendCode) {
@@ -466,30 +508,21 @@ public final class FlashBridge {
                 ok(cb, new TLRPC.TL_boolTrue());
             } else if (object instanceof TL_account.sendVerifyEmailCode) {
                 // Original Telegram email surface (recovery/login email in
-                // settings) preserved exactly; NOT registration/login.
-                TL_account.sentEmailCode res = new TL_account.sentEmailCode();
-                pendingRecoveryEmail = ((TL_account.sendVerifyEmailCode) object).email;
-                res.email_pattern = pendingRecoveryEmail;
-                res.length = 6;
-                ok(cb, res);
+                // settings) preserved exactly; NOT registration/login
+                // (phone + bot login unchanged). REAL send: the server
+                // (flash-email-verify Edge Function) mails a 6-digit code
+                // via the configured provider and stores only its hash.
+                // Previously this returned sentEmailCode without sending
+                // anything, so no code ever reached Gmail.
+                TL_account.sendVerifyEmailCode req =
+                        (TL_account.sendVerifyEmailCode) object;
+                sendEmailCode(req.email, emailPurpose(req.purpose), cb);
             } else if (object instanceof TL_account.verifyEmail) {
+                // Server checks the typed code (hash, expiry, attempts)
+                // and only then stores recovery_email. Previously any
+                // code was accepted and the unverified address stored.
                 TL_account.verifyEmail req = (TL_account.verifyEmail) object;
-                String uid = client().getUserId();
-                if (uid == null) { err(cb, 401, "AUTH_KEY_UNREGISTERED"); return true; }
-                try {
-                    client().update("profiles", "id=eq." + uid,
-                            new JSONObject().put("recovery_email", pendingRecoveryEmail),
-                            new FlashSupabaseClient.Callback<JSONArray>() {
-                                @Override public void onSuccess(JSONArray rows) {
-                                    ok(cb, new TL_account.TL_emailVerified());
-                                }
-                                @Override public void onError(int code, String msg) {
-                                    err(cb, 500, "FLASH_ERROR");
-                                }
-                            });
-                } catch (Exception e) {
-                    err(cb, 500, "FLASH_ERROR");
-                }
+                verifyEmailCode(emailCodeOf(req), emailPurpose(req.purpose), cb);
             } else if (object instanceof TLRPC.TL_messages_sendReaction) {
                 TLRPC.TL_messages_sendReaction req =
                         (TLRPC.TL_messages_sendReaction) object;
@@ -670,13 +703,137 @@ public final class FlashBridge {
                         + object.getClass().getSimpleName());
                 err(cb, 500, "FLASH_ERROR");
             }
+        } catch (VirtualMachineError e) {
+            throw e;
         } catch (Throwable e) {
-            // Error (NoClassDefFound/VerifyError/...) must fail the request,
-            // not kill the process on the stage/pool thread at launch.
+            // Local failure (bad server shape, cast, NPE in one handler)
+            // fails ONLY this request with the original TL_error surface;
+            // the screen keeps its retry and the session is preserved.
+            // Logged with the request type so the bug stays visible.
+            FileLog.e("FlashBridge handle " + object.getClass().getSimpleName());
             FileLog.e(e);
             err(cb, 500, "FLASH_ERROR");
         }
         return true;
+    }
+
+    // ---------- account email (original settings surface) ----------
+
+    private static String emailPurpose(Object purpose) {
+        // TL purpose class name (LoginSetup/LoginChange/Passport); sent as
+        // a plain string so a TL rename cannot break compilation here.
+        return purpose == null ? "" : purpose.getClass().getSimpleName();
+    }
+
+    private static String emailCodeOf(TL_account.verifyEmail req) {
+        // verification is TL_emailVerificationCode{String code}; read by
+        // reflection for the same compile-safety reason as emailPurpose.
+        try {
+            if (req == null || req.verification == null) return "";
+            Object code = req.verification.getClass()
+                    .getField("code").get(req.verification);
+            return code == null ? "" : String.valueOf(code).trim();
+        } catch (Exception e) {
+            FileLog.e(e);
+            return "";
+        }
+    }
+
+    private static void emailError(RequestDelegate cb, int http, String msg) {
+        String m = msg == null ? "" : msg;
+        if (m.contains("FLASH_EMAIL_NOT_CONFIGURED")) {
+            err(cb, 503, "FLASH_EMAIL_NOT_CONFIGURED");
+        } else if (m.contains("EMAIL_CODE_EXPIRED")) {
+            err(cb, 400, "EMAIL_CODE_EXPIRED");
+        } else if (m.contains("EMAIL_CODE_INVALID")) {
+            err(cb, 400, "EMAIL_CODE_INVALID");
+        } else if (m.contains("EMAIL_INVALID")) {
+            err(cb, 400, "EMAIL_INVALID");
+        } else if (m.contains("FLOOD_WAIT")) {
+            err(cb, 420, "FLOOD_WAIT_60");
+        } else if (http == 401 || http == 403) {
+            // Session problem is reported, never "fixed" by logging out.
+            err(cb, 401, "AUTH_KEY_UNREGISTERED");
+        } else {
+            FileLog.e("FlashBridge email http=" + http);
+            err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static void sendEmailCode(String email, String purpose,
+            RequestDelegate cb) {
+        if (client().getUserId() == null) {
+            err(cb, 401, "AUTH_KEY_UNREGISTERED");
+            return;
+        }
+        String addr = email == null ? "" : email.trim();
+        if (addr.isEmpty() || !addr.contains("@")) {
+            err(cb, 400, "EMAIL_INVALID");
+            return;
+        }
+        pendingRecoveryEmail = addr;
+        try {
+            JSONObject body = new JSONObject()
+                    .put("action", "send")
+                    .put("email", addr)
+                    .put("purpose", purpose);
+            client().request("POST",
+                    FlashServerConfig.FUNCTIONS_URL + "/flash-email-verify",
+                    body, true, new FlashSupabaseClient.Callback<JSONObject>() {
+                        @Override public void onSuccess(JSONObject json) {
+                            TL_account.sentEmailCode res =
+                                    new TL_account.sentEmailCode();
+                            res.email_pattern = FlashGuard.str(json, "email_pattern");
+                            if (res.email_pattern.isEmpty()) {
+                                res.email_pattern = addr;
+                            }
+                            res.length = json == null ? 6
+                                    : json.optInt("length", 6);
+                            ok(cb, res);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            emailError(cb, code, msg);
+                        }
+                    });
+        } catch (Exception e) {
+            FileLog.e(e);
+            err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static void verifyEmailCode(String code, String purpose,
+            RequestDelegate cb) {
+        if (client().getUserId() == null) {
+            err(cb, 401, "AUTH_KEY_UNREGISTERED");
+            return;
+        }
+        if (code == null || code.isEmpty() || pendingRecoveryEmail.isEmpty()) {
+            err(cb, 400, "EMAIL_CODE_INVALID");
+            return;
+        }
+        try {
+            JSONObject body = new JSONObject()
+                    .put("action", "verify")
+                    .put("email", pendingRecoveryEmail)
+                    .put("code", code)
+                    .put("purpose", purpose);
+            client().request("POST",
+                    FlashServerConfig.FUNCTIONS_URL + "/flash-email-verify",
+                    body, true, new FlashSupabaseClient.Callback<JSONObject>() {
+                        @Override public void onSuccess(JSONObject json) {
+                            TL_account.TL_emailVerified res =
+                                    new TL_account.TL_emailVerified();
+                            res.email = pendingRecoveryEmail;
+                            ok(cb, res);
+                        }
+                        @Override public void onError(int code2, String msg) {
+                            emailError(cb, code2, msg);
+                        }
+                    });
+        } catch (Exception e) {
+            FileLog.e(e);
+            err(cb, 500, "FLASH_ERROR");
+        }
     }
 
     // ---------- auth ----------
@@ -747,9 +904,8 @@ public final class FlashBridge {
             err(cb, 500, "FLASH_ERROR");
             return;
         }
-        new android.os.Handler(android.os.Looper.getMainLooper())
-                .postDelayed(() -> startPhoneVerification(cb, attempt + 1),
-                        1500L * (attempt + 1));
+        FlashGuard.delayed("retry-start-phone", 1500L * (attempt + 1),
+                () -> startPhoneVerification(cb, attempt + 1));
     }
 
     /** Poll until the bot verification lands, then exchange for a session. */
@@ -769,9 +925,9 @@ public final class FlashBridge {
                             if ("verified".equals(status)) {
                                 exchangePhoneSession(cb);
                             } else if ("pending".equals(status) && attempt < 60) {
-                                new android.os.Handler(android.os.Looper.getMainLooper())
-                                        .postDelayed(() -> claimPhoneVerification(
-                                                typedCode, cb, attempt + 1), 3000);
+                                FlashGuard.delayed("claim-phone", 3000,
+                                        () -> claimPhoneVerification(
+                                                typedCode, cb, attempt + 1));
                             } else {
                                 err(cb, 400, "PHONE_CODE_EXPIRED");
                             }
@@ -825,9 +981,8 @@ public final class FlashBridge {
             err(cb, 500, "FLASH_ERROR");
             return;
         }
-        new android.os.Handler(android.os.Looper.getMainLooper())
-                .postDelayed(() -> exchangePhoneSession(cb, attempt + 1),
-                        1500L * (attempt + 1));
+        FlashGuard.delayed("retry-exchange", 1500L * (attempt + 1),
+                () -> exchangePhoneSession(cb, attempt + 1));
     }
 
     private static void afterSession(RequestDelegate cb) {
@@ -867,9 +1022,9 @@ public final class FlashBridge {
                         if (attempt >= 4) {
                             err(cb, 500, "FLASH_ERROR");
                         } else {
-                            new android.os.Handler(android.os.Looper.getMainLooper())
-                                    .postDelayed(() -> afterSession(cb, attempt + 1),
-                                            1500L * (attempt + 1));
+                            FlashGuard.delayed("retry-after-session",
+                                    1500L * (attempt + 1),
+                                    () -> afterSession(cb, attempt + 1));
                         }
                     }
                 });
@@ -3572,23 +3727,23 @@ public final class FlashBridge {
                             String status = r == null ? "" : r.optString("status", "");
                             if ("verified".equals(status)) {
                                 pollingSessionId = "";
-                                new android.os.Handler(android.os.Looper.getMainLooper())
-                                        .post(() -> NotificationCenter.getGlobalInstance()
+                                FlashGuard.ui("bot-code-notification", () ->
+                                        NotificationCenter.getGlobalInstance()
                                                 .postNotificationName(
                                                         NotificationCenter.didReceiveSmsCode,
                                                         code));
                             } else if ("pending".equals(status)) {
-                                new android.os.Handler(android.os.Looper.getMainLooper())
-                                        .postDelayed(() -> pollBotVerification(
-                                                sessionId, code, attempt + 1), 2000);
+                                FlashGuard.delayed("poll-bot", 2000,
+                                        () -> pollBotVerification(
+                                                sessionId, code, attempt + 1));
                             } else {
                                 pollingSessionId = "";
                             }
                         }
                         @Override public void onError(int code2, String msg) {
-                            new android.os.Handler(android.os.Looper.getMainLooper())
-                                    .postDelayed(() -> pollBotVerification(
-                                            sessionId, code, attempt + 1), 3000);
+                            FlashGuard.delayed("poll-bot-error", 3000,
+                                    () -> pollBotVerification(
+                                            sessionId, code, attempt + 1));
                         }
                     });
         } catch (Exception e) {
