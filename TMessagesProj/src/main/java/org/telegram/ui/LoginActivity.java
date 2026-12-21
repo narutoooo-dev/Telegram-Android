@@ -231,7 +231,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 @SuppressLint("HardwareIds")
 public class LoginActivity extends BaseFragment implements NotificationCenter.NotificationCenterDelegate {
-    public final static boolean ENABLE_PASTED_TEXT_PROCESSING = false;
+    public final static boolean ENABLE_PASTED_TEXT_PROCESSING = true;
     private final static int SHOW_DELAY = SharedConfig.getDevicePerformanceClass() <= SharedConfig.PERFORMANCE_CLASS_AVERAGE ? 150 : 100;
 
     public static final boolean TEST_BACKEND_IN_STORE = false;
@@ -272,7 +272,10 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
 
     public final static int COUNTRY_STATE_NOT_SET_OR_VALID = 0,
             COUNTRY_STATE_EMPTY = 1,
-            COUNTRY_STATE_INVALID = 2;
+            COUNTRY_STATE_INVALID = 2,
+            // Typed digits are a strict prefix of a real calling code
+            // (e.g. "2" on the way to "20"): not invalid, just unfinished.
+            COUNTRY_STATE_INCOMPLETE = 3;
 
     @Retention(RetentionPolicy.SOURCE)
     @IntDef({
@@ -323,7 +326,8 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     @IntDef({
             COUNTRY_STATE_NOT_SET_OR_VALID,
             COUNTRY_STATE_EMPTY,
-            COUNTRY_STATE_INVALID
+            COUNTRY_STATE_INVALID,
+            COUNTRY_STATE_INCOMPLETE
     })
     private @interface CountryState {}
 
@@ -2203,12 +2207,13 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                         return;
                     }
                     ignoreOnTextChange = true;
-                    String text = PhoneFormat.stripExceptNumbers(codeField.getText().toString());
+                    String rawText = codeField.getText().toString();
+                    int selection = Math.max(0, Math.min(codeField.getSelectionStart(), rawText.length()));
+                    int cursorDigits = PhoneFormat.stripExceptNumbers(rawText.substring(0, selection)).length();
+                    String text = PhoneFormat.stripExceptNumbers(rawText);
                     codeField.setText(text);
                     if (text.length() == 0) {
-                        setCountryButtonText(null);
-                        phoneField.setHintText(null);
-                        countryState = COUNTRY_STATE_EMPTY;
+                        clearCountrySelection(COUNTRY_STATE_EMPTY);
                     } else {
                         CountrySelectActivity.Country country;
                         boolean ok = false;
@@ -2293,13 +2298,15 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                             currentCountry = country;
                             setCountryHint(text, country);
                             countryState = COUNTRY_STATE_NOT_SET_OR_VALID;
+                        } else if (matchedCountries > 0) {
+                            // Strict prefix of a real code: keep the field
+                            // blank without flagging "Invalid country code".
+                            clearCountrySelection(COUNTRY_STATE_INCOMPLETE);
                         } else {
-                            setCountryButtonText(null);
-                            phoneField.setHintText(null);
-                            countryState = COUNTRY_STATE_INVALID;
+                            clearCountrySelection(COUNTRY_STATE_INVALID);
                         }
-                        if (!ok) {
-                            codeField.setSelection(codeField.getText().length());
+                        if (!ok && textToSet == null) {
+                            codeField.setSelection(Math.min(cursorDigits, codeField.getText().length()));
                         }
                         if (textToSet != null) {
                             phoneField.requestFocus();
@@ -2412,7 +2419,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                     }
 
                     ignoreOnPhoneChangePaste = true;
-                    for (int i = Math.min(3, str.length()); i >= 0; i--) {
+                    for (int i = Math.min(4, str.length()); i >= 1; i--) {
                         String code = str.substring(0, i);
 
                         List<CountrySelectActivity.Country> list = codesMap.get(code);
@@ -2426,10 +2433,11 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                             for (String pattern : patterns) {
                                 String pat = pattern.replace(" ", "");
                                 if (pat.length() == str.length() - i) {
-                                    codeField.setText(code);
                                     ignoreOnTextChange = true;
+                                    codeField.setText(code);
                                     phoneField.setText(str.substring(i));
                                     ignoreOnTextChange = false;
+                                    refreshCountryFromCode();
 
                                     afterTextChanged(phoneField.getText());
                                     phoneField.setSelection(phoneField.getText().length(), phoneField.getText().length());
@@ -2594,7 +2602,10 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             try {
                 TelephonyManager telephonyManager = (TelephonyManager) ApplicationLoader.applicationContext.getSystemService(Context.TELEPHONY_SERVICE);
                 if (telephonyManager != null) {
-                    country = null;//telephonyManager.getSimCountryIso().toUpperCase();
+                    String simCountry = telephonyManager.getSimCountryIso();
+                    if (!TextUtils.isEmpty(simCountry)) {
+                        country = simCountry.toUpperCase();
+                    }
                 }
             } catch (Exception e) {
                 FileLog.e(e);
@@ -2635,40 +2646,56 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             req.lang_code = LocaleController.getInstance().getCurrentLocaleInfo() != null ? LocaleController.getInstance().getCurrentLocaleInfo().getLangCode() : Locale.getDefault().getCountry();
             getConnectionsManager().sendRequest(req, (response, error) -> {
                 AndroidUtilities.runOnUIThread(() -> {
-                    if (error == null) {
-                        countriesArray.clear();
-                        codesMap.clear();
-                        phoneFormatMap.clear();
-
+                    if (error == null && response instanceof TLRPC.TL_help_countriesList) {
+                        // Build the replacement first and swap only when it
+                        // is non-empty: an empty response must not wipe the
+                        // local countries.txt data the code watcher matches
+                        // against (that broke +20 auto-recognition).
+                        ArrayList<CountrySelectActivity.Country> newCountries = new ArrayList<>();
+                        HashMap<String, List<CountrySelectActivity.Country>> newCodesMap = new HashMap<>();
+                        HashMap<String, List<String>> newPhoneFormatMap = new HashMap<>();
                         TLRPC.TL_help_countriesList help_countriesList = (TLRPC.TL_help_countriesList) response;
                         for (int i = 0; i < help_countriesList.countries.size(); i++) {
                             TLRPC.TL_help_country c = help_countriesList.countries.get(i);
                             for (int k = 0; k < c.country_codes.size(); k++) {
                                 TLRPC.TL_help_countryCode countryCode = c.country_codes.get(k);
                                 if (countryCode != null) {
-                                    CountrySelectActivity.Country countryWithCode = new CountrySelectActivity.Country();
-                                    countryWithCode.name = c.name;
-                                    countryWithCode.defaultName = c.default_name;
-                                    if (countryWithCode.name == null && countryWithCode.defaultName != null) {
-                                        countryWithCode.name = countryWithCode.defaultName;
+                                    String code = PhoneFormat.stripExceptNumbers(
+                                            countryCode.country_code == null ? "" : countryCode.country_code);
+                                    String name = c.name != null ? c.name : c.default_name;
+                                    if (code.isEmpty() || TextUtils.isEmpty(name) || TextUtils.isEmpty(c.iso2)) {
+                                        continue;
                                     }
-                                    countryWithCode.code = countryCode.country_code;
+                                    CountrySelectActivity.Country countryWithCode = new CountrySelectActivity.Country();
+                                    countryWithCode.name = name;
+                                    countryWithCode.defaultName = c.default_name;
+                                    countryWithCode.code = code;
                                     countryWithCode.shortname = c.iso2;
 
-                                    countriesArray.add(countryWithCode);
-                                    List<CountrySelectActivity.Country> countryList = codesMap.get(countryCode.country_code);
+                                    newCountries.add(countryWithCode);
+                                    List<CountrySelectActivity.Country> countryList = newCodesMap.get(code);
                                     if (countryList == null) {
-                                        codesMap.put(countryCode.country_code, countryList = new ArrayList<>());
+                                        newCodesMap.put(code, countryList = new ArrayList<>());
                                     }
                                     countryList.add(countryWithCode);
                                     if (countryCode.patterns.size() > 0) {
-                                        phoneFormatMap.put(countryCode.country_code, countryCode.patterns);
+                                        newPhoneFormatMap.put(code, countryCode.patterns);
                                     }
                                 }
                             }
                         }
+                        if (!newCountries.isEmpty()) {
+                            for (HashMap.Entry<String, List<String>> entry : phoneFormatMap.entrySet()) {
+                                if (!newPhoneFormatMap.containsKey(entry.getKey())) {
+                                    newPhoneFormatMap.put(entry.getKey(), entry.getValue());
+                                }
+                            }
+                            countriesArray = newCountries;
+                            codesMap = newCodesMap;
+                            phoneFormatMap = newPhoneFormatMap;
+                        }
 
-                        if (activityMode == MODE_CHANGE_PHONE_NUMBER) {
+                        if (activityMode == MODE_CHANGE_PHONE_NUMBER && codeField.length() == 0) {
                             String number = PhoneFormat.stripExceptNumbers(UserConfig.getInstance(currentAccount).getClientPhone());
                             boolean ok = false;
                             if (!TextUtils.isEmpty(number)) {
@@ -2712,6 +2739,9 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                             }
                         }
                     }
+                    // Whatever the response was, re-match what is already
+                    // typed against the data now in place.
+                    refreshCountryFromCode();
                 });
             }, ConnectionsManager.RequestFlagWithoutLogin | ConnectionsManager.RequestFlagFailOnServerErrors);
         }
@@ -2769,6 +2799,59 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();
             NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.emojiLoaded);
+        }
+
+        private void clearCountrySelection(@CountryState int state) {
+            currentCountry = null;
+            countryCodeForHint = null;
+            wasCountryHintIndex = -1;
+            setCountryButtonText(null);
+            phoneField.setHintText(null);
+            countryState = state;
+        }
+
+        // Re-match the already-typed calling code against the current
+        // countries data without touching either field's text, cursor
+        // or focus. Used after the countries list (re)loads and after
+        // a pasted full number is split into code + local parts.
+        private void refreshCountryFromCode() {
+            String text = PhoneFormat.stripExceptNumbers(codeField.getText().toString());
+            if (text.length() == 0) {
+                clearCountrySelection(COUNTRY_STATE_EMPTY);
+                return;
+            }
+            CountrySelectActivity.Country country = null;
+            List<CountrySelectActivity.Country> list = codesMap.get(text);
+            if (list != null && !list.isEmpty()) {
+                if (list.size() > 1) {
+                    String lastMatched = MessagesController.getGlobalMainSettings()
+                            .getString("phone_code_last_matched_" + text, null);
+                    country = list.get(list.size() - 1);
+                    if (lastMatched != null) {
+                        for (CountrySelectActivity.Country c : countriesArray) {
+                            if (Objects.equals(c.shortname, lastMatched) && text.equals(c.code)) {
+                                country = c;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    country = list.get(0);
+                }
+            }
+            if (country != null) {
+                currentCountry = country;
+                setCountryHint(text, country);
+                countryState = COUNTRY_STATE_NOT_SET_OR_VALID;
+                return;
+            }
+            for (CountrySelectActivity.Country c : countriesArray) {
+                if (c.code != null && c.code.startsWith(text)) {
+                    clearCountrySelection(COUNTRY_STATE_INCOMPLETE);
+                    return;
+                }
+            }
+            clearCountrySelection(COUNTRY_STATE_INVALID);
         }
 
         public void selectCountry(CountrySelectActivity.Country country) {
@@ -2869,7 +2952,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             if (name != null && countriesArray != null) {
                 CountrySelectActivity.Country countryWithCode = null;
                 for (int i = 0; i < countriesArray.size(); i++) {
-                    if (countriesArray.get(i) != null && countriesArray.get(i).name.equals(country)) {
+                    if (countriesArray.get(i) != null && (country.equalsIgnoreCase(countriesArray.get(i).shortname) || name.equals(countriesArray.get(i).name))) {
                         countryWithCode = countriesArray.get(i);
                         break;
                     }
@@ -3090,7 +3173,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                 needShowAlert(getString(R.string.RestorePasswordNoEmailTitle), getString("ChooseCountry", R.string.ChooseCountry));
                 needHideProgress(false);
                 return;
-            } else if (countryState == COUNTRY_STATE_INVALID && !BuildVars.DEBUG_VERSION && !(TEST_BACKEND_IN_STORE && !BuildConfig.BUNDLE)) {
+            } else if ((countryState == COUNTRY_STATE_INVALID || countryState == COUNTRY_STATE_INCOMPLETE) && !BuildVars.DEBUG_VERSION && !(TEST_BACKEND_IN_STORE && !BuildConfig.BUNDLE)) {
                 needShowAlert(getString(R.string.RestorePasswordNoEmailTitle), getString(R.string.WrongCountry));
                 needHideProgress(false);
                 return;
@@ -10711,4 +10794,5 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         parentLayout = null;
     }
 }
+
 

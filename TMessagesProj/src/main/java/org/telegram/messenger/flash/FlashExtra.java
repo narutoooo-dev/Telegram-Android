@@ -11,8 +11,11 @@ import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_feed;
 import org.telegram.tgnet.tl.TL_bots;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.URLEncoder;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
@@ -942,14 +945,18 @@ final class FlashExtra {
         }
         if (request instanceof TLRPC.TL_help_getNearestDc) {
             TLRPC.TL_nearestDc res = new TLRPC.TL_nearestDc();
-            res.country = "";
+            res.country = nearestCountryIso();
             res.this_dc = 1;
             res.nearest_dc = 1;
             FlashBridge.ok(cb, res);
             return true;
         }
         if (request instanceof TLRPC.TL_help_getCountriesList) {
-            FlashBridge.ok(cb, new TLRPC.TL_help_countriesList());
+            // Full original country data from assets/countries.txt.
+            // Returning an empty list here made LoginActivity clear its
+            // local countries/codes maps, so typing a calling code
+            // (e.g. +20) could never auto-match a country.
+            FlashBridge.ok(cb, countriesList());
             return true;
         }
         if (request instanceof TLRPC.TL_help_getSupport) {
@@ -2517,5 +2524,61 @@ final class FlashExtra {
         } catch (Exception e) {
             return value;
         }
+    }
+
+    private static TLRPC.TL_help_countriesList cachedCountriesList;
+
+    private static synchronized TLRPC.TL_help_countriesList countriesList() {
+        if (cachedCountriesList != null) {
+            return cachedCountriesList;
+        }
+        TLRPC.TL_help_countriesList res = new TLRPC.TL_help_countriesList();
+        LinkedHashMap<String, TLRPC.TL_help_country> byIso = new LinkedHashMap<>();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                org.telegram.messenger.ApplicationLoader.applicationContext
+                        .getAssets().open("countries.txt")))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String[] args = line.split(";");
+                if (args.length < 3 || args[0].isEmpty() || args[1].isEmpty()) {
+                    continue;
+                }
+                TLRPC.TL_help_country country = byIso.get(args[1]);
+                if (country == null) {
+                    country = new TLRPC.TL_help_country();
+                    country.iso2 = args[1];
+                    country.default_name = args[2];
+                    country.name = args[2];
+                    byIso.put(args[1], country);
+                }
+                TLRPC.TL_help_countryCode countryCode = new TLRPC.TL_help_countryCode();
+                countryCode.country_code = args[0];
+                if (args.length > 3 && !args[3].isEmpty()) {
+                    countryCode.patterns.add(args[3]);
+                }
+                country.country_codes.add(countryCode);
+            }
+        } catch (Exception ignored) {
+        }
+        res.countries.addAll(byIso.values());
+        cachedCountriesList = res;
+        return res;
+    }
+
+    private static String nearestCountryIso() {
+        try {
+            android.telephony.TelephonyManager telephonyManager =
+                    (android.telephony.TelephonyManager) org.telegram.messenger.ApplicationLoader
+                            .applicationContext.getSystemService(android.content.Context.TELEPHONY_SERVICE);
+            if (telephonyManager != null) {
+                String simCountry = telephonyManager.getSimCountryIso();
+                if (simCountry != null && !simCountry.isEmpty()) {
+                    return simCountry.toUpperCase(java.util.Locale.US);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        String localeCountry = java.util.Locale.getDefault().getCountry();
+        return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
