@@ -514,7 +514,9 @@ public class MainActivity extends Activity {
     }
 
     private TLRPC.Chat tlChat(JSONObject c) {
-        TLRPC.Chat chat = "channel".equals(c.optString("type"))
+        TLRPC.Chat chat = "community".equals(c.optString("type"))
+                ? new TLRPC.TL_community()
+                : "channel".equals(c.optString("type"))
                 ? new TLRPC.TL_channel() : new TLRPC.TL_chat();
         chat.id = peerId(c.optString("id"));
         chat.title = c.optString("title", "");
@@ -663,7 +665,8 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout chatPreview(JSONObject c) {
-        String kind = "channel".equals(c.optString("type")) ? "قناة" : "مجموعة";
+        String kind = "community".equals(c.optString("type")) ? "مجتمع"
+                : "channel".equals(c.optString("type")) ? "قناة" : "مجموعة";
         String status = kind
                 + (c.optBoolean("is_closed") ? " • مغلقة" : "")
                 + (c.optBoolean("is_scam") ? " • SCAM" : "")
@@ -1204,6 +1207,7 @@ public class MainActivity extends Activity {
         iconRow("المستخدمون", R.drawable.msg_contacts, true, v -> showUsers());
         iconRow("البلاغات", R.drawable.msg_report, true, v -> showReports());
         iconRow("المجموعات والقنوات", R.drawable.msg_groups, true, v -> showChats());
+        iconRow("المجتمعات", R.drawable.msg_groups, true, v -> showCommunities());
         iconRow("البوتات", R.drawable.msg_bots, true, v -> showBots());
         iconRow("تعديل BotFather (المالك فقط)", R.drawable.msg_bot, true, v -> editBotFather());
         iconRow("الهدايا وإنشاء هدية", R.drawable.msg_gift_premium, true, v -> showGifts());
@@ -2260,6 +2264,128 @@ public class MainActivity extends Activity {
                         "توثيق رسمي من ممثلي التطبيق", false,
                         () -> flag("admin_set_chat_flag", c.optString("id"),
                                 "is_official", !c.optBoolean("is_official"))));
+        shadow();
+    }
+
+    // Communities moderation (v45): same original components as
+    // groups/channels; data/actions via admin_communities /
+    // admin_community_action (audit-logged server-side).
+    private void showCommunities() {
+        screen("المجتمعات", true);
+        header("المجتمعات — كما تظهر في التطبيق");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        root.addView(box, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        shadow();
+        rpc("admin_communities", obj(), (rows, error) -> ui(() -> {
+            box.removeAllViews();
+            if (rows == null || rows.length() == 0) {
+                TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
+                empty.setText(error != null
+                        ? "تعذّر التحميل — تأكد من تطبيق تحديث الخادم"
+                        : "لا توجد مجتمعات بعد");
+                addTo(box, empty);
+                return;
+            }
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject c = rows.optJSONObject(i);
+                if (c == null) continue;
+                final JSONObject community = c;
+                try { community.put("type", "community"); }
+                catch (Exception ignored) {}
+                String status = "مجتمع • "
+                        + community.optInt("peers_count") + " محادثة مرتبطة • "
+                        + community.optInt("members_count") + " عضو"
+                        + (community.optInt("requests_pending") > 0
+                                ? " • " + community.optInt("requests_pending")
+                                        + " طلب معلّق" : "")
+                        + (community.optInt("open_reports") > 0
+                                ? " • " + community.optInt("open_reports")
+                                        + " بلاغ مفتوح" : "")
+                        + (community.optBoolean("is_scam") ? " • SCAM" : "")
+                        + (community.optBoolean("is_fake") ? " • FAKE" : "")
+                        + (community.optBoolean("is_closed")
+                                ? " • مغلق" : "");
+                addPeerRow(box, tlChat(community),
+                        community.optString("title", ""), status,
+                        i < rows.length() - 1,
+                        v -> communityDetail(community));
+            }
+        }));
+    }
+
+    private void communityDetail(JSONObject c) {
+        screen(c.optString("title", ""), true);
+        addTo(root, chatPreview(c));
+        shadow();
+        header("بيانات المجتمع");
+        detailRow("المالك", c.optString("owner_name", ""), true, null);
+        detailRow("المحادثات المرتبطة",
+                String.valueOf(c.optInt("peers_count")), true, null);
+        detailRow("الأعضاء", String.valueOf(c.optInt("members_count")),
+                true, null);
+        detailRow("المشرفون", String.valueOf(c.optInt("admins_count")),
+                true, null);
+        detailRow("المحظورون", String.valueOf(c.optInt("banned_count")),
+                true, null);
+        detailRow("طلبات الربط المعلّقة",
+                String.valueOf(c.optInt("requests_pending")), true, null);
+        detailRow("البلاغات المفتوحة",
+                String.valueOf(c.optInt("open_reports")), false, null);
+        shadow();
+        header("إجراءات");
+        String[] fields = {"is_verified", "is_official", "is_scam",
+                "is_fake", "is_closed"};
+        String[] labels = {
+                c.optBoolean("is_verified")
+                        ? "إلغاء الشارة الزرقاء" : "الشارة الزرقاء (توثيق)",
+                c.optBoolean("is_official")
+                        ? "إلغاء التوثيق الرسمي" : "التوثيق الرسمي",
+                c.optBoolean("is_scam")
+                        ? "إزالة تحذير SCAM" : "وضع تحذير SCAM",
+                c.optBoolean("is_fake")
+                        ? "إزالة تحذير FAKE" : "وضع تحذير FAKE",
+                c.optBoolean("is_closed") ? "فتح المجتمع" : "إغلاق المجتمع"};
+        for (int i = 0; i < fields.length; i++) {
+            final int w = i;
+            boolean value = !c.optBoolean(fields[w]);
+            boolean danger = value && w >= 2;
+            TextSettingsCell cell = row(labels[i], null, true,
+                    v -> confirmPreview(labels[w], chatPreview(c),
+                            chatPreview(cloneWith(c, fields[w], value)),
+                            labels[w], danger,
+                            () -> rpcDone("admin_community_action",
+                                    obj("p_community", c.optString("id"),
+                                            "p_action", fields[w],
+                                            "p_value", value))));
+            if (danger) {
+                cell.setTextColor(
+                        Theme.getColor(Theme.key_text_RedRegular));
+            }
+        }
+        TextSettingsCell unlink = row("فك ربط جميع المحادثات", null, true,
+                v -> confirmSummary("فك ربط جميع المحادثات",
+                        new String[]{"المجتمع", "المحادثات المرتبطة"},
+                        new String[]{c.optString("title", ""),
+                                String.valueOf(c.optInt("peers_count"))},
+                        "فك الربط", true,
+                        () -> rpcDone("admin_community_action",
+                                obj("p_community", c.optString("id"),
+                                        "p_action", "unlink_all",
+                                        "p_value", true))));
+        unlink.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
+        TextSettingsCell delete = row("حذف المجتمع", null, false,
+                v -> confirmSummary("حذف المجتمع",
+                        new String[]{"المجتمع", "المالك"},
+                        new String[]{c.optString("title", ""),
+                                c.optString("owner_name", "")},
+                        "حذف", true,
+                        () -> rpcDone("admin_community_action",
+                                obj("p_community", c.optString("id"),
+                                        "p_action", "delete",
+                                        "p_value", true))));
+        delete.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         shadow();
     }
 

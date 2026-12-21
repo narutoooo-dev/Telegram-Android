@@ -363,6 +363,17 @@ public final class FlashBridge {
         return (int) seq;
     }
 
+    /** Topic root service message: TL topic id = its seq (v45). */
+    static void registerTopicRoot(String rootUuid, int rootSeq) {
+        if (rootUuid == null || rootSeq <= 0) return;
+        idMap().edit().putInt("m" + rootUuid, rootSeq)
+                .putString("i" + rootSeq, rootUuid).apply();
+    }
+
+    static void markReadMessage(String chatUuid, String messageUuid) {
+        markReadOnServer(chatUuid, messageUuid, null);
+    }
+
     static int messageIdOf(JSONObject msg) {
         int seq = registerMessageRow(msg);
         return seq > 0 ? seq : intId(msg.optString("id"));
@@ -856,7 +867,8 @@ public final class FlashBridge {
                 updates.chats.add(chat);
                 String type = record.optString("type", "group");
                 if ("channel".equals(type) || "megagroup".equals(type)
-                        || "forum".equals(type)) {
+                        || "forum".equals(type)
+                        || "community".equals(type)) {
                     TL_update.TL_updateChannel update =
                             new TL_update.TL_updateChannel();
                     update.channel_id = chat.id;
@@ -906,10 +918,29 @@ public final class FlashBridge {
                 // and regressing markers from a stale snapshot.
             } else if ("message_receipts".equals(table)) {
                 handleReceiptChange(record, oldRecord);
+            } else if ("forum_topics".equals(table)) {
+                // Topic created/edited/closed/pinned/deleted on another
+                // account: the original reload update refetches the
+                // topic list with counters (dialog reload alone left
+                // an open TopicsFragment stale). The create/edit
+                // service message itself arrives via messages realtime.
+                JSONObject changed = record != null ? record : oldRecord;
+                String topicChat = changed == null ? null
+                        : cleanText(changed.optString("chat_id", null));
+                TLRPC.Peer topicPeer = topicChat == null ? null
+                        : peerCache.get(topicChat);
+                if (topicPeer != null) {
+                    TL_update.TL_updatePinnedForumTopics update =
+                            new TL_update.TL_updatePinnedForumTopics();
+                    update.peer = topicPeer;
+                    TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                    updates.updates.add(update);
+                    pushUpdates(updates);
+                }
+                loadDialogs(null);
             } else if ("chat_members".equals(table)
                     || "chat_invites".equals(table)
                     || "chat_join_requests".equals(table)
-                    || "forum_topics".equals(table)
                     || "contacts".equals(table)
                     || "blocks".equals(table) || "chat_folders".equals(table)
                     || "pinned_messages".equals(table)) {
@@ -935,6 +966,11 @@ public final class FlashBridge {
                 FlashEconomy.realtimeCall(record);
             } else if ("announcements".equals(table) && record != null) {
                 loadDialogs(null);
+            } else if (table != null && table.startsWith("community_")) {
+                // Link/unlink/request/ban/collapsed changed on another
+                // device or by an admin: refresh linked_community_id +
+                // dialogs so the sheet/profile/chat list repaint live.
+                FlashCommunities.realtime(table);
             } else if ("gift_ownership".equals(table)
                     || "gifts_catalog".equals(table)
                     || "gift_transfers".equals(table)) {
@@ -1350,16 +1386,6 @@ public final class FlashBridge {
                 pollResults((TLRPC.TL_messages_getPollResults) object, cb);
             } else if (object instanceof TLRPC.TL_messages_getPollVotes) {
                 pollVotes((TLRPC.TL_messages_getPollVotes) object, cb);
-            } else if (object instanceof TLRPC.TL_messages_readPollVotes
-                    || object instanceof TLRPC.TL_messages_getUnreadPollVotes) {
-                // No unread-vote tracking table yet; answering the
-                // original empty shape keeps the poll bubble badge
-                // logic from erroring (results themselves are live).
-                if (object instanceof TLRPC.TL_messages_getUnreadPollVotes) {
-                    ok(cb, new TLRPC.TL_messages_messages());
-                } else {
-                    ok(cb, new TLRPC.TL_boolTrue());
-                }
             } else if (object instanceof TLRPC.TL_messages_sendScheduledMessages) {
                 sendScheduledNow(
                         (TLRPC.TL_messages_sendScheduledMessages) object, cb);
@@ -1477,6 +1503,8 @@ public final class FlashBridge {
                 // upload/download parts
             } else if (FlashStories.handle(object, cb)) {
                 // original Stories UI
+            } else if (FlashCommunities.handle(object, cb)) {
+                // original Communities screens (TL_communities_*)
             } else if (FlashExtra.handle(0, object, cb)) {
                 // profile/account/news/settings/chats/contacts/media/stickers/
                 // economy/botfather/calls/transcription/translation/help
@@ -2015,6 +2043,9 @@ public final class FlashBridge {
         user.bot = "botfather".equals(username)
                 || profile.optBoolean("is_bot", false);
         user.bot_can_edit = user.bot && viewerIsOwner();
+        FlashCommunities.noteRow(profile);
+        user.linked_community_id =
+                FlashCommunities.linkedCommunityLong(profile);
         user.contact = self || profile.optBoolean("_contact", false);
         user.mutual_contact = profile.optBoolean("_mutual_contact", false);
         user.close_friend = profile.optBoolean("_close_friend", false);
@@ -2202,6 +2233,8 @@ public final class FlashBridge {
         // flags2 bit 14 = bot_verification_icon on the wire; without it
         // the representative mark vanished on the local DB round-trip.
         if (user.bot_verification_icon != 0) user.flags2 |= 1 << 14;
+        // TL_user flags2 bit 21 = linked_community_id (bot/user peer).
+        if (user.linked_community_id != 0) user.flags2 |= 1 << 21;
     }
 
 
@@ -2287,6 +2320,9 @@ public final class FlashBridge {
             user.usernames.add(active);
             rememberBot(botId, username);
         }
+        FlashCommunities.noteRow(bot);
+        user.linked_community_id =
+                FlashCommunities.linkedCommunityLong(bot);
         user.bot = true;
         user.self = false;
         user.bot_chat_history = true;
@@ -2406,8 +2442,11 @@ public final class FlashBridge {
 
     static TLRPC.Chat toChat(JSONObject chat, int participants) {
         String type = chat.optString("type", "group");
+        FlashCommunities.noteRow(chat);
         TLRPC.Chat result;
-        if ("channel".equals(type) || "megagroup".equals(type) || "forum".equals(type)) {
+        if ("community".equals(type)) {
+            result = new TLRPC.TL_community();
+        } else if ("channel".equals(type) || "megagroup".equals(type) || "forum".equals(type)) {
             TLRPC.TL_channel channel = new TLRPC.TL_channel();
             channel.broadcast = "channel".equals(type);
             channel.megagroup = !"channel".equals(type);
@@ -2430,7 +2469,11 @@ public final class FlashBridge {
                         chat.optBoolean("signatures", false));
             }
         }
-        result.participants_count = participants;
+        // Server count wins: community dialog members are truncated to
+        // self+admins, so members.size() understated the real count.
+        result.participants_count = chat.has("_participants_count")
+                ? chat.optInt("_participants_count", participants)
+                : participants;
         result.verified = chat.optBoolean("is_verified", false);
         if (chat.optBoolean("is_official", false)) {
             result.bot_verification_icon = officialIconId();
@@ -2459,6 +2502,16 @@ public final class FlashBridge {
             active.active = true;
             active.editable = result.creator;
             result.usernames.add(active);
+        }
+        result.linked_community_id =
+                FlashCommunities.linkedCommunityLong(chat);
+        if (result instanceof TLRPC.TL_community) {
+            result.collapsed_in_dialogs =
+                    chat.optBoolean("_collapsed", false);
+            // TL_community wire: FLAG_13 access_hash, FLAG_14
+            // admin_rights, FLAG_18 default_banned_rights (set below
+            // with the other rights), flags2 FLAG_20 collapsed.
+            result.flags |= 1 << 13;
         }
         result.photo = FlashFiles.chatPhoto(chat.optString("avatar_url", null), chatId);
         result.date = (int) epochSeconds(chat.optString("created_at", null));
@@ -2492,8 +2545,14 @@ public final class FlashBridge {
                 chat.optBoolean("signature_profiles", false);
         result.autotranslation =
                 !chat.optBoolean("translations_disabled", false);
-        result.forum_tabs = chat.optBoolean("forum_tabs", false);
-        result.forum_sidebar = chat.optBoolean("forum_sidebar", false);
+        // Tabs/sidebar are per-account (v45 chat_members); the chats
+        // columns are only the legacy shared fallback.
+        result.forum_tabs = chat.has("_my_forum_tabs")
+                ? chat.optBoolean("_my_forum_tabs", false)
+                : chat.optBoolean("forum_tabs", false);
+        result.forum_sidebar = chat.has("_my_forum_sidebar")
+                ? chat.optBoolean("_my_forum_sidebar", false)
+                : chat.optBoolean("forum_sidebar", false);
         result.default_banned_rights =
                 bannedRightsFromJson(chat.optJSONObject("permissions"));
         if (result instanceof TLRPC.TL_channel) {
@@ -2509,7 +2568,16 @@ public final class FlashBridge {
         // access_hash, admin/banned/default rights, participants_count,
         // usernames, color and emoji status (null rights/photo fields
         // then crashed original group/channel screens on re-entry).
-        if (result instanceof TLRPC.TL_channel) {
+        if (result instanceof TLRPC.TL_community) {
+            // Only creator/left/min/collapsed/admin/default-banned are
+            // on the TL_community wire; username/color/etc. do not exist
+            // upstream for communities and must not be flagged.
+            result.flags |= 1 << 13; // access_hash
+            if (result.admin_rights != null) result.flags |= 1 << 14;
+            if (result.default_banned_rights != null) {
+                result.flags |= 1 << 18;
+            }
+        } else if (result instanceof TLRPC.TL_channel) {
             result.flags |= 1 << 13; // access_hash
             if (result.username != null) result.flags |= 1 << 6;
             result.flags |= 1 << 14; // admin_rights
@@ -2523,6 +2591,10 @@ public final class FlashBridge {
             if (result.emoji_status != null) result.flags2 |= 1 << 9;
             // TL_channel flags2 bit 13 = bot_verification_icon.
             if (result.bot_verification_icon != 0) result.flags2 |= 1 << 13;
+            // TL_channel flags2 bit 20 = linked_community_id; without
+            // it the DB round-trip dropped the community link and the
+            // profile/sheet entry vanished on re-entry.
+            if (result.linked_community_id != 0) result.flags2 |= 1 << 20;
         } else {
             if (result.admin_rights != null) result.flags |= 1 << 14;
             if (result.default_banned_rights != null) result.flags |= 1 << 18;
@@ -2550,6 +2622,7 @@ public final class FlashBridge {
         rights.edit_stories = all;
         rights.delete_stories = all;
         rights.manage_direct_messages = all;
+        rights.manage_linked_peers = all;
         return rights;
     }
 
@@ -2573,6 +2646,8 @@ public final class FlashBridge {
         rights.delete_stories = json.optBoolean("delete_stories", false);
         rights.manage_direct_messages =
                 json.optBoolean("manage_direct_messages", false);
+        rights.manage_linked_peers =
+                json.optBoolean("manage_linked_peers", false);
         return rights;
     }
 
@@ -2625,6 +2700,10 @@ public final class FlashBridge {
         rights.send_voices = json.optBoolean("send_voices", false);
         rights.send_docs = json.optBoolean("send_docs", false);
         rights.send_plain = json.optBoolean("send_plain", false);
+        rights.edit_rank = json.optBoolean("edit_rank", false);
+        rights.send_reactions = json.optBoolean("send_reactions", false);
+        rights.manage_linked_peers =
+                json.optBoolean("manage_linked_peers", false);
         return rights;
     }
 
@@ -2651,7 +2730,10 @@ public final class FlashBridge {
                 .put("send_audios", rights.send_audios)
                 .put("send_voices", rights.send_voices)
                 .put("send_docs", rights.send_docs)
-                .put("send_plain", rights.send_plain);
+                .put("send_plain", rights.send_plain)
+                .put("edit_rank", rights.edit_rank)
+                .put("send_reactions", rights.send_reactions)
+                .put("manage_linked_peers", rights.manage_linked_peers);
         } catch (Exception ignored) {}
         return json;
     }
@@ -2663,7 +2745,7 @@ public final class FlashBridge {
             return peer;
         }
         if ("channel".equals(type) || "megagroup".equals(type)
-                || "forum".equals(type)) {
+                || "forum".equals(type) || "community".equals(type)) {
             // toChat() builds a TL_channel for these types; the dialog /
             // message peer must be TL_peerChannel too, or original code
             // looks up a basic chat that does not exist.
@@ -2762,6 +2844,88 @@ public final class FlashBridge {
             // peer_id serializes unconditionally; a null peer crashed
             // storage/UI. Fall back to the chat peer from the row.
             peer = peerFor("group", msg.optString("chat_id", ""), null);
+        }
+        // Topic create/edit service rows (v45): the create row IS the
+        // topic (its seq is the TL topic id), the edit row carries the
+        // original "renamed / closed / hid the topic" service line.
+        // Without this they rendered as empty text bubbles and
+        // TopicsController never learned the topic from realtime.
+        JSONObject topicMedia = msg.optJSONObject("media");
+        String topicMediaType = topicMedia == null ? ""
+                : topicMedia.optString("type", "");
+        if ("service".equals(msg.optString("kind", ""))
+                && ("forum_topic_create".equals(topicMediaType)
+                        || "forum_topic_edit".equals(topicMediaType))) {
+            TLRPC.TL_messageService service = new TLRPC.TL_messageService();
+            service.id = messageIdOf(msg);
+            service.peer_id = peer;
+            service.date = (int) epochSeconds(msg.optString("created_at", null));
+            service.message = "";
+            String topicSender = cleanText(msg.optString("sender_id", null));
+            if (topicSender != null) {
+                TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
+                from.user_id = longId(topicSender);
+                service.from_id = from;
+                service.flags |= 1 << 8;
+                service.out = topicSender.equals(client().getUserId());
+            }
+            long topicSeq = msg.optLong("topic_seq", 0);
+            if ("forum_topic_create".equals(topicMediaType)) {
+                TLRPC.TL_messageActionTopicCreate action =
+                        new TLRPC.TL_messageActionTopicCreate();
+                String title = cleanText(topicMedia.optString("title", null));
+                action.title = title == null ? "" : title;
+                action.icon_color = topicMedia.optInt("icon_color", 0);
+                String emoji = cleanText(
+                        topicMedia.optString("icon_emoji_id", null));
+                if (emoji != null) {
+                    try {
+                        action.icon_emoji_id = Long.parseLong(emoji);
+                        action.flags |= 1;
+                    } catch (Exception ignored) {}
+                }
+                service.action = action;
+            } else {
+                TLRPC.TL_messageActionTopicEdit action =
+                        new TLRPC.TL_messageActionTopicEdit();
+                if (topicMedia.has("title")
+                        && !topicMedia.isNull("title")) {
+                    action.title = topicMedia.optString("title", "");
+                    action.flags |= 1;
+                }
+                if (topicMedia.has("icon_emoji_id")) {
+                    String emoji = cleanText(
+                            topicMedia.optString("icon_emoji_id", null));
+                    if (emoji != null) {
+                        try {
+                            action.icon_emoji_id = Long.parseLong(emoji);
+                        } catch (Exception ignored) {}
+                    }
+                    action.flags |= 1 << 1;
+                }
+                if (topicMedia.has("closed")) {
+                    action.closed = topicMedia.optBoolean("closed", false);
+                    action.flags |= 1 << 2;
+                }
+                if (topicMedia.has("hidden")) {
+                    action.hidden = topicMedia.optBoolean("hidden", false);
+                    action.flags |= 1 << 3;
+                }
+                service.action = action;
+                if (topicSeq > 1) {
+                    TLRPC.TL_messageReplyHeader header =
+                            new TLRPC.TL_messageReplyHeader();
+                    header.forum_topic = true;
+                    header.flags |= 1 << 3;
+                    header.reply_to_msg_id = (int) topicSeq;
+                    header.flags |= 1 << 4;
+                    header.reply_to_peer_id = peer;
+                    header.flags |= 1;
+                    service.reply_to = header;
+                    service.flags |= 1 << 3;
+                }
+            }
+            return service;
         }
         TLRPC.TL_message message = new TLRPC.TL_message();
         message.id = messageIdOf(msg);
@@ -2955,20 +3119,42 @@ public final class FlashBridge {
         }
         String replyTo = cleanText(msg.optString("reply_to_id", null));
         String replyStory = cleanText(msg.optString("reply_to_story_id", null));
+        // Forum topic threading (v45 topic_seq = root service seq,
+        // 1 = General): original header shape is forum_topic with
+        // reply_to_msg_id = topic id for a plain topic message, and
+        // reply_to_top_id = topic id for a reply inside the topic.
+        // Without it MessageObject.getTopicId filed every topic
+        // message under General and topic history/unread never moved.
+        long topicSeq = msg.optLong("topic_seq", 0);
+        String threadRoot = cleanText(msg.optString("thread_root_id", null));
+        if (topicSeq > 1 && threadRoot != null
+                && topicSeq <= Integer.MAX_VALUE) {
+            idMap().edit().putInt("m" + threadRoot, (int) topicSeq)
+                    .putString("i" + topicSeq, threadRoot).apply();
+        }
         if (replyStory != null) {
             TLRPC.TL_messageReplyStoryHeader header =
                     new TLRPC.TL_messageReplyStoryHeader();
             header.story_id = intId(replyStory);
             header.peer = peer;
             message.reply_to = header;
-        } else if (replyTo != null) {
+        } else if (replyTo != null || topicSeq > 1) {
             TLRPC.TL_messageReplyHeader header = new TLRPC.TL_messageReplyHeader();
-            header.reply_to_msg_id = intId(replyTo);
+            header.reply_to_msg_id = replyTo != null ? intId(replyTo)
+                    : (int) topicSeq;
             header.reply_to_peer_id = peer;
             // Inner optional fields need their own flag bits or the DB
             // round-trip drops them (reply target became 0/null).
             header.flags |= 1 << 4; // reply_to_msg_id
             header.flags |= 1;      // reply_to_peer_id
+            if (topicSeq > 1 && topicSeq <= Integer.MAX_VALUE) {
+                header.forum_topic = true;
+                header.flags |= 1 << 3; // forum_topic
+                if (replyTo != null) {
+                    header.reply_to_top_id = (int) topicSeq;
+                    header.flags |= 1 << 1; // reply_to_top_id
+                }
+            }
             JSONObject quote = media == null ? null
                     : media.optJSONObject("quote");
             if (quote != null) {
@@ -3735,6 +3921,9 @@ public final class FlashBridge {
                             String me = client().getUserId();
                             Map<Long, TLRPC.User> users = new HashMap<>();
                             ArrayList<String> botIds = new ArrayList<>();
+                            Map<String, String> botCommunity =
+                                    new HashMap<>();
+                            Set<Long> seenCommunityChats = new HashSet<>();
                             Set<Long> seenDialogIds = new HashSet<>();
                             for (int i = 0; i < dialogs.length(); i++) {
                                 JSONObject entry = dialogs.optJSONObject(i);
@@ -3783,6 +3972,22 @@ public final class FlashBridge {
                                                         myRights != null
                                                         && myRights.optBoolean(
                                                                 "anonymous", false));
+                                                if (member.has("forum_tabs")) {
+                                                    chat.put("_my_forum_tabs",
+                                                            member.optBoolean(
+                                                                    "forum_tabs",
+                                                                    false));
+                                                    chat.put(
+                                                            "_my_forum_sidebar",
+                                                            member.optBoolean(
+                                                                    "forum_sidebar",
+                                                                    false));
+                                                    chat.put(
+                                                            "_my_view_forum_as_messages",
+                                                            member.optBoolean(
+                                                                    "view_forum_as_messages",
+                                                                    false));
+                                                }
                                             } catch (Exception ignored) {}
                                         } else if (memberId != null) {
                                             other = memberId;
@@ -3813,8 +4018,26 @@ public final class FlashBridge {
                                 if (membersComplete && chatUuid != null) {
                                     memberChatsLoaded.add(chatUuid);
                                 }
+                                JSONObject linkedCommunity = entry
+                                        .optJSONObject("linked_community");
+                                if (linkedCommunity != null) {
+                                    TLRPC.Chat communityChat = toChat(
+                                            linkedCommunity,
+                                            linkedCommunity.optInt(
+                                                    "_participants_count",
+                                                    0));
+                                    if (seenCommunityChats.add(
+                                            communityChat.id)) {
+                                        res.chats.add(communityChat);
+                                    }
+                                }
                                 String botId = cleanText(
                                         chat.optString("bot_id", null));
+                                String botLinked = cleanText(entry.optString(
+                                        "bot_linked_community_id", null));
+                                if (botId != null && botLinked != null) {
+                                    botCommunity.put(botId, botLinked);
+                                }
                                 if ("direct".equals(type) && botId != null) {
                                     other = botId;
                                     if (!botIds.contains(botId)) botIds.add(botId);
@@ -3822,7 +4045,20 @@ public final class FlashBridge {
                                 TLRPC.Peer peer = peerFor(type, chat.optString("id"),
                                         other == null && "direct".equals(type) ? me : other);
                                 cachePeer(chat.optString("id"), type, peer);
-                                TLRPC.TL_dialog dialog = new TLRPC.TL_dialog();
+                                // A community is not a chat dialog
+                                // upstream: TL_dialogCommunity is what
+                                // the collapsed grouping, sheet entry
+                                // and Show-as-one-chat toggle key on.
+                                TLRPC.Dialog dialog;
+                                if ("community".equals(type)) {
+                                    TLRPC.TL_dialogCommunity communityDialog =
+                                            new TLRPC.TL_dialogCommunity();
+                                    communityDialog.community_id =
+                                            longId(chatUuid);
+                                    dialog = communityDialog;
+                                } else {
+                                    dialog = new TLRPC.TL_dialog();
+                                }
                                 dialog.peer = peer;
                                 // Original code keys dialogs by dialog.id
                                 // everywhere; leaving it 0 collapsed every
@@ -3841,6 +4077,12 @@ public final class FlashBridge {
                                 dialog.unread_mark =
                                         entry.optBoolean("is_unread_marked", false);
                                 dialog.unread_count = (int) entry.optLong("unread_count", 0);
+                                dialog.unread_mentions_count = (int) entry
+                                        .optLong("unread_mentions_count", 0);
+                                dialog.unread_reactions_count = (int) entry
+                                        .optLong("unread_reactions_count", 0);
+                                dialog.unread_poll_votes_count = (int) entry
+                                        .optLong("unread_poll_votes_count", 0);
                                 // Archived is folder 1 in the original
                                 // list; is_archived was ignored, so
                                 // archived chats stayed in All chats and
@@ -3974,7 +4216,8 @@ public final class FlashBridge {
                                     // (distinct from a same-titled
                                     // channel) and sorts by creation.
                                     TLRPC.TL_messageService service =
-                                            serviceCreateMessage(chat, type,
+                                            "community".equals(type) ? null
+                                            : serviceCreateMessage(chat, type,
                                                     peer);
                                     if (service != null) {
                                         dialog.top_message = service.id;
@@ -3998,7 +4241,8 @@ public final class FlashBridge {
                                                                 : lastAt);
                                     }
                                 }
-                                if (peer instanceof TLRPC.TL_peerChannel) {
+                                if (peer instanceof TLRPC.TL_peerChannel
+                                        && !"community".equals(type)) {
                                     // DialogObject.isChannel() is flags&1
                                     // (pts present); without it channel
                                     // dialogs were sorted/typed as basic
@@ -4036,6 +4280,16 @@ public final class FlashBridge {
                             res.users.addAll(users.values());
                             res.count = res.dialogs.size();
                             loadBots(botIds, bots -> {
+                                for (TLRPC.User bot : bots) {
+                                    String botUuid = uuidForLong(bot.id);
+                                    String linked = botUuid == null ? null
+                                            : botCommunity.get(botUuid);
+                                    if (linked != null) {
+                                        bot.linked_community_id =
+                                                longId(linked);
+                                        bot.flags2 |= 1 << 21;
+                                    }
+                                }
                                 res.users.addAll(bots);
                                 // Every TL_peerUser dialog must have a
                                 // matching user object in the same
@@ -4088,6 +4342,7 @@ public final class FlashBridge {
                                 // built are the truth; overwrite the maps
                                 // before the original loader max()es them.
                                 healDialogReadMarkers(res);
+                                FlashCommunities.refresh(false);
                                 if (cb == null) {
                                     // Internal refresh (create/join/leave/
                                     // realtime resync/startup): feed the
@@ -5701,6 +5956,7 @@ public final class FlashBridge {
     // ---------- search / users / create ----------
 
     static void search(String query, RequestDelegate cb) {
+        FlashCommunities.refresh(false);
         // Strip PostgREST or=() metacharacters: a query with a comma,
         // parenthesis, % or * broke the whole or-filter and search
         // returned nothing (Arabic names with spaces included).
@@ -5836,7 +6092,7 @@ public final class FlashBridge {
                             }
                         }
                         if (ids.isEmpty()) {
-                            ok(cb, res);
+                            FlashCommunities.search(q, seenChatIds, res, cb);
                             return;
                         }
                         client().select("chats",
@@ -5856,20 +6112,24 @@ public final class FlashBridge {
                                                     && !username.contains(needle)) {
                                                 continue;
                                             }
+                                            seenChatIds.add(
+                                                    chat.optString("id"));
                                             res.chats.add(toChat(chat, 0));
                                             res.my_results.add(peerFor(
                                                     chat.optString("type", "group"),
                                                     chat.optString("id"), null));
                                         }
-                                        ok(cb, res);
+                                        FlashCommunities.search(q,
+                                                seenChatIds, res, cb);
                                     }
                                     @Override public void onError(int code, String msg) {
-                                        ok(cb, res);
+                                        FlashCommunities.search(q,
+                                                seenChatIds, res, cb);
                                     }
                                 });
                     }
                     @Override public void onError(int code, String msg) {
-                        ok(cb, res);
+                        FlashCommunities.search(q, seenChatIds, res, cb);
                     }
                 });
     }

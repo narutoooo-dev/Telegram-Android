@@ -193,6 +193,8 @@ public final class FlashPush {
             String body = data.getOrDefault("body", "");
             long userId = parseLong(data.get("sender_dialog_id"));
             long chatId = parseLong(data.get("chat_dialog_id"));
+            long topicId = parseLong(data.get("topic_id"));
+            long messageSeq = parseLong(data.get("message_seq"));
             String chatUuid = data.getOrDefault("chat_id", "");
 
             ensureChannels(context);
@@ -203,8 +205,15 @@ public final class FlashPush {
                     | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             if (chatId != 0) intent.putExtra("chatId", chatId);
             if (userId != 0) intent.putExtra("userId", userId);
+            // Original LaunchActivity openchat extras: land in the
+            // exact topic/message, not the forum topic list.
+            if (topicId != 0) intent.putExtra("topicId", topicId);
+            if (messageSeq != 0 && messageSeq <= Integer.MAX_VALUE) {
+                intent.putExtra("message_id", (int) messageSeq);
+            }
             intent.putExtra("currentAccount", 0);
-            int requestCode = (int) (chatUuid.hashCode() & 0x7fffffff);
+            int requestCode = (int) ((chatUuid + ":" + topicId)
+                        .hashCode() & 0x7fffffff);
             PendingIntent content = PendingIntent.getActivity(context,
                     requestCode, intent,
                     PendingIntent.FLAG_UPDATE_CURRENT
@@ -234,7 +243,10 @@ public final class FlashPush {
             if (manager != null) {
                 // One notification per chat: a newer message replaces the
                 // older one instead of stacking duplicates.
-                manager.notify(chatUuid.isEmpty() ? "flash" : chatUuid,
+                // One notification per topic so topics do not replace
+                // each other's alerts.
+                manager.notify(chatUuid.isEmpty() ? "flash"
+                                : chatUuid + ":" + topicId,
                         isCall ? 2001 : 1001, builder.build());
             }
         } catch (Exception e) {

@@ -2095,6 +2095,16 @@ final class FlashExtra {
     }
 
     private static String notifyKey(TLRPC.InputNotifyPeer peer) {
+        if (peer instanceof TLRPC.TL_inputNotifyForumTopic) {
+            // Per-topic mute: this used to fall through to "all", so
+            // muting one topic overwrote the global notify settings.
+            TLRPC.TL_inputNotifyForumTopic topic =
+                    (TLRPC.TL_inputNotifyForumTopic) peer;
+            long chatId = topic.peer == null ? 0
+                    : topic.peer.channel_id != 0 ? topic.peer.channel_id
+                    : topic.peer.chat_id;
+            return "topic_" + chatId + "_" + topic.top_msg_id;
+        }
         if (peer instanceof TLRPC.TL_inputNotifyUsers) return "users";
         if (peer instanceof TLRPC.TL_inputNotifyChats) return "chats";
         if (peer instanceof TLRPC.TL_inputNotifyBroadcasts) return "channels";
@@ -2139,6 +2149,31 @@ final class FlashExtra {
                          .put("stories_hide_sender", req.settings.stories_hide_sender);
                 }
                 json.put(key, value);
+                // Mirror topic notify to forum_topic_members (v45) so
+                // the topic list badge and killed-app push honor the
+                // mute, not only this device's settings copy.
+                if (req.peer instanceof TLRPC.TL_inputNotifyForumTopic) {
+                    TLRPC.TL_inputNotifyForumTopic topic =
+                            (TLRPC.TL_inputNotifyForumTopic) req.peer;
+                    FlashBridge.peerIds(topic.peer,
+                            (authorId, chatId, peerTl) -> {
+                        if (chatId == null) return;
+                        try {
+                            FlashBridge.client().rpc("flash_topic_notify",
+                                    new JSONObject().put("p_chat", chatId)
+                                            .put("p_topic_seq",
+                                                    topic.top_msg_id)
+                                            .put("p_settings", value),
+                                    new FlashSupabaseClient
+                                            .Callback<JSONArray>() {
+                                        @Override public void onSuccess(
+                                                JSONArray rows) {}
+                                        @Override public void onError(
+                                                int code, String msg) {}
+                                    });
+                        } catch (Exception ignored) {}
+                    });
+                }
                 saveSettings("notify", json,
                         () -> FlashBridge.ok(cb, new TLRPC.TL_boolTrue()), cb);
             } catch (Exception e) {

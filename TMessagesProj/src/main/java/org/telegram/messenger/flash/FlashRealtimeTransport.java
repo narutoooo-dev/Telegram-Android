@@ -44,7 +44,9 @@ public final class FlashRealtimeTransport {
             "app_config", "blocks", "contacts", "pinned_messages",
             "user_settings", "feed_hidden_channels", "feed_post_reactions",
             "stars_ledger", "chat_invites", "chat_join_requests",
-            "forum_topics"
+            "forum_topics",
+            "community_peers", "community_peer_requests",
+            "community_bans", "community_collapsed"
     };
 
     private static FlashRealtimeTransport instance;
