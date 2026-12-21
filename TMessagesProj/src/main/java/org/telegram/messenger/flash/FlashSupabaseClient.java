@@ -89,18 +89,31 @@ public final class FlashSupabaseClient {
                 String text = rawRequest(method, url,
                         body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
                         "application/json", auth);
+                FlashConnection.onHttpReached();
                 safeSuccess(callback, text == null || text.isEmpty()
                         ? new JSONObject() : new JSONObject(text));
             } catch (HttpError e) {
+                reportHttp(e.code);
                 if (e.code == 401 && auth && refreshToken != null && refreshOnce()) {
                     request(method, url, body, auth, callback); // retry once
                 } else {
                     safeError(callback, e.code, e.getMessage());
                 }
             } catch (Exception e) {
+                FlashConnection.onTransportFailure();
                 safeError(callback, -1, String.valueOf(e.getMessage()));
             }
         });
+    }
+
+    // Any HTTP status means our server was reached (header: Connected);
+    // gateway statuses mean it effectively was not.
+    private static void reportHttp(int code) {
+        if (code == 502 || code == 503 || code == 504) {
+            FlashConnection.onTransportFailure();
+        } else {
+            FlashConnection.onHttpReached();
+        }
     }
 
     /** Same as request() but the response is a JSON array (PostgREST lists). */
@@ -116,6 +129,7 @@ public final class FlashSupabaseClient {
                 String text = rawRequest(method, url,
                         body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
                         "application/json", auth);
+                FlashConnection.onHttpReached();
                 if (text == null || text.isEmpty()) {
                     safeSuccess(callback, new JSONArray());
                 } else {
@@ -126,12 +140,14 @@ public final class FlashSupabaseClient {
                             : new JSONArray().put(t.startsWith("{") ? new JSONObject(t) : t));
                 }
             } catch (HttpError e) {
+                reportHttp(e.code);
                 if (auth && e.code == 401 && refreshToken != null && refreshOnce()) {
                     requestArray(method, url, body, true, callback);
                 } else {
                     safeError(callback, e.code, e.getMessage());
                 }
             } catch (Exception e) {
+                FlashConnection.onTransportFailure();
                 safeError(callback, -1, String.valueOf(e.getMessage()));
             }
         });
@@ -301,13 +317,16 @@ public final class FlashSupabaseClient {
                     }
                 }
                 if (code < 200 || code >= 300) throw new HttpError(code, sb.toString());
+                FlashConnection.onHttpReached();
                 String text = sb.toString().trim();
                 safeSuccess(callback, text.startsWith("[") ? new JSONArray(text)
                         : new JSONArray().put(text.isEmpty() ? new JSONObject()
                                 : new JSONObject(text)));
             } catch (HttpError e) {
+                reportHttp(e.code);
                 safeError(callback, e.code, e.getMessage());
             } catch (Exception e) {
+                FlashConnection.onTransportFailure();
                 safeError(callback, -1, String.valueOf(e.getMessage()));
             }
         });

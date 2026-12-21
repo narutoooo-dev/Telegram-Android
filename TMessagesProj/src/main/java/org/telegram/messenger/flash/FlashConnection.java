@@ -1,0 +1,120 @@
+package org.telegram.messenger.flash;
+
+import android.os.Handler;
+import android.os.Looper;
+
+import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.UserConfig;
+import org.telegram.tgnet.ConnectionsManager;
+
+/**
+ * Truthful connection state for the ORIGINAL header/subtitle behaviour.
+ *
+ * The native MTProto stack has no datacenters in this fork (our server
+ * replaces it), so its state sits at "Connecting" forever and the original
+ * header showed a false "Connecting…" even with full internet and every
+ * request succeeding. The state the original screens read
+ * (ConnectionsManager.getConnectionState) is therefore derived here from
+ * OUR server instead:
+ *
+ *   - no network                       -> WaitingForNetwork
+ *   - Realtime socket open, or a Supabase HTTP response (any status: the
+ *     server was reached) in the last 90 s with no later transport
+ *     failure                          -> Connected
+ *   - online but nothing reached yet, or the last transport attempt
+ *     failed / Realtime dropped and no recent HTTP success
+ *                                      -> Connecting (reconnecting)
+ *
+ * No new UI: LaunchActivity / ChatAvatarContainer / DialogsActivity keep
+ * rendering exactly the original strings for these states, and the
+ * didUpdateConnectionState notification is posted through the original
+ * ConnectionsManager.onConnectionStateChanged path.
+ */
+public final class FlashConnection {
+
+    private static final long HTTP_FRESH_MS = 90_000;
+    private static volatile long lastHttpReachedAt;
+    private static volatile long lastTransportFailureAt;
+    private static volatile boolean realtimeOpen;
+    private static volatile int publishedState = -1;
+    private static volatile boolean timerStarted;
+
+    private FlashConnection() {}
+
+    /** A Supabase HTTP response arrived (any status code): server reached. */
+    static void onHttpReached() {
+        lastHttpReachedAt = System.currentTimeMillis();
+        publish();
+    }
+
+    /** Transport-level failure (DNS/connect/timeout/reset, or 502/503/504). */
+    static void onTransportFailure() {
+        lastTransportFailureAt = System.currentTimeMillis();
+        publish();
+    }
+
+    static void onRealtimeOpen() {
+        realtimeOpen = true;
+        publish();
+    }
+
+    static void onRealtimeClosed() {
+        realtimeOpen = false;
+        publish();
+    }
+
+    /** Re-evaluate (network may have changed); called on every TL request. */
+    public static void refresh() {
+        ensureTimer();
+        publish();
+    }
+
+    public static int state() {
+        try {
+            if (!ApplicationLoader.isNetworkOnline()) {
+                return ConnectionsManager.ConnectionStateWaitingForNetwork;
+            }
+        } catch (Throwable ignored) {
+            // Network probe unavailable very early: fall through to the
+            // server-reachability evidence below instead of guessing.
+        }
+        long now = System.currentTimeMillis();
+        if (realtimeOpen) {
+            return ConnectionsManager.ConnectionStateConnected;
+        }
+        if (lastHttpReachedAt > 0
+                && now - lastHttpReachedAt <= HTTP_FRESH_MS
+                && lastTransportFailureAt <= lastHttpReachedAt) {
+            return ConnectionsManager.ConnectionStateConnected;
+        }
+        return ConnectionsManager.ConnectionStateConnecting;
+    }
+
+    private static void publish() {
+        int state = state();
+        if (state == publishedState) return;
+        publishedState = state;
+        try {
+            ConnectionsManager.onConnectionStateChanged(
+                    state, UserConfig.selectedAccount);
+        } catch (Throwable ignored) {
+            // Header refresh must never break a request path.
+        }
+    }
+
+    // Staleness (Connected -> Connecting when Realtime is down and HTTP
+    // goes quiet, WaitingForNetwork on network loss) needs a clock, not
+    // just request events: re-evaluate every 15 s. publish() is a no-op
+    // unless the state actually changed.
+    private static void ensureTimer() {
+        if (timerStarted) return;
+        timerStarted = true;
+        Handler handler = new Handler(Looper.getMainLooper());
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                publish();
+                handler.postDelayed(this, 15_000);
+            }
+        }, 15_000);
+    }
+}

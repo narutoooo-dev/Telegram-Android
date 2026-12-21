@@ -74,6 +74,7 @@ public final class FlashRealtimeTransport {
     }
 
     public static synchronized void stop() {
+        FlashConnection.onRealtimeClosed();
         if (instance == null) return;
         instance.running = false;
         try {
@@ -122,6 +123,7 @@ public final class FlashRealtimeTransport {
                 ws.addListener(new WebSocketAdapter() {
                     @Override public void onConnected(WebSocket websocket,
                             Map<String, List<String>> headers) {
+                        FlashConnection.onRealtimeOpen();
                         backoffSeconds = 2;
                         sendJoinInbox();
                         for (String chatId : joinedChats) sendJoinChat(chatId);
@@ -136,6 +138,7 @@ public final class FlashRealtimeTransport {
                     @Override public void onDisconnected(WebSocket websocket,
                             WebSocketFrame serverCloseFrame,
                             WebSocketFrame clientCloseFrame, boolean closedByServer) {
+                        FlashConnection.onRealtimeClosed();
                         scheduleReconnect();
                     }
 
@@ -148,6 +151,7 @@ public final class FlashRealtimeTransport {
                 ws.connect();
             } catch (Exception e) {
                 FileLog.e(e);
+                FlashConnection.onRealtimeClosed();
                 scheduleReconnect();
             }
         }, "flash-realtime").start();

@@ -38,6 +38,7 @@ import org.telegram.messenger.FileLoadOperation;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.flash.FlashBridge;
+import org.telegram.messenger.flash.FlashConnection;
 import org.telegram.messenger.FileUploadOperation;
 import org.telegram.messenger.KeepAliveJob;
 import org.telegram.messenger.LocaleController;
@@ -662,10 +663,15 @@ public class ConnectionsManager extends BaseController {
     }
 
     public int getConnectionState() {
-        if (connectionState == ConnectionStateConnected && isUpdating) {
+        // Flash server fork: native MTProto has no datacenters here, so
+        // its state would sit at Connecting forever (false header).
+        // The original screens read the truthful state of OUR server /
+        // Realtime instead; rendering and strings stay original.
+        int flashState = FlashConnection.state();
+        if (flashState == ConnectionStateConnected && isUpdating) {
             return ConnectionStateUpdating;
         }
-        return connectionState;
+        return flashState;
     }
 
     public void setUserId(long id) {
@@ -1106,7 +1112,8 @@ public class ConnectionsManager extends BaseController {
                 return;
             }
             isUpdating = value;
-            if (connectionState == ConnectionStateConnected) {
+            if (getConnectionState() == ConnectionStateConnected
+                    || getConnectionState() == ConnectionStateUpdating) {
                 AccountInstance.getInstance(currentAccount).getNotificationCenter().postNotificationName(NotificationCenter.didUpdateConnectionState);
             }
         });
@@ -1615,4 +1622,5 @@ public class ConnectionsManager extends BaseController {
 
 
 }
+
 

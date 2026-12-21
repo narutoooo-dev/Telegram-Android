@@ -259,8 +259,8 @@ public final class FlashFiles {
         document.file_reference = reference(bucket, path, mime, size, width, height,
                 durationMs, name);
         document.date = (int) (System.currentTimeMillis() / 1000);
-        document.file_name = name;
-        document.mime_type = mime;
+        document.file_name = name == null ? "" : name;
+        document.mime_type = mime == null ? "application/octet-stream" : mime;
         document.size = Math.max(1, size);
         document.dc_id = 1;
         if (width > 0 && height > 0) {
@@ -290,6 +290,9 @@ public final class FlashFiles {
             TLRPC.TL_documentAttributeSticker sticker =
                     new TLRPC.TL_documentAttributeSticker();
             sticker.alt = media.optString("emoji", "");
+            // stickerset serializes unconditionally; null NPE'd on
+            // sticker messages in storage/UI.
+            sticker.stickerset = new TLRPC.TL_inputStickerSetEmpty();
             document.attributes.add(sticker);
         }
         if ("custom_emoji".equals(kind)) {
@@ -315,10 +318,12 @@ public final class FlashFiles {
                 && !"image/gif".equals(mime) && !"sticker".equals(kind)) {
             TLRPC.TL_messageMediaPhoto result = new TLRPC.TL_messageMediaPhoto();
             result.photo = photo(media);
+            if (result.photo != null) result.flags |= 1; // photo present
             return result.photo == null ? null : result;
         }
         TLRPC.TL_messageMediaDocument result = new TLRPC.TL_messageMediaDocument();
         result.document = document(media);
+        if (result.document != null) result.flags |= 1; // document present
         result.video = mime.startsWith("video/");
         result.round = "video_note".equals(kind);
         result.voice = "voice".equals(kind);

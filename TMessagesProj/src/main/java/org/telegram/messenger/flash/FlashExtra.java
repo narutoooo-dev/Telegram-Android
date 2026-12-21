@@ -874,6 +874,10 @@ final class FlashExtra {
                             full.stories_pinned_available = true;
                             full.display_gifts_button = true;
                             full.notify_settings = new TLRPC.TL_peerNotifySettings();
+                            // settings serializes unconditionally in
+                            // TL_userFull; leaving it null NPE'd when
+                            // entering private/bot profiles (storage).
+                            full.settings = new TLRPC.TL_peerSettings();
                             String avatar = profile.optString("avatar_url", null);
                             if (avatar != null && !avatar.isEmpty()
                                     && !"null".equals(avatar)) {
@@ -908,7 +912,9 @@ final class FlashExtra {
                             if (full.about != null && !full.about.isEmpty()) {
                                 full.flags |= 1 << 1;
                             }
-                            full.flags |= 1 << 4; // notify settings
+                            // flag 4 is phone_calls_available (boolean
+                            // field), not notify settings: notify_settings
+                            // and settings are unconditional fields.
                             res.full_user = full;
                             res.users.add(FlashBridge.toUser(profile, self));
                             FlashBridge.ok(cb, res);
@@ -946,15 +952,14 @@ final class FlashExtra {
                         full.phone_calls_available = false;
                         full.video_calls_available = false;
                         full.notify_settings = new TLRPC.TL_peerNotifySettings();
-                        full.flags |= 1 << 4;
+                        full.settings = new TLRPC.TL_peerSettings();
                         TL_bots.TL_botInfo info = new TL_bots.TL_botInfo();
                         info.user_id = full.id;
                         info.flags |= 1;
                         String desc = bot.optString("description", "");
-                        if (!desc.isEmpty() && !"null".equals(desc)) {
-                            info.description = desc;
-                            info.flags |= 2;
-                        }
+                        info.description = desc == null
+                                || "null".equals(desc) ? "" : desc;
+                        info.flags |= 2;
                         JSONArray commands = bot.optJSONArray("commands");
                         if (commands != null && commands.length() > 0) {
                             for (int i = 0; i < commands.length(); i++) {
@@ -1365,7 +1370,7 @@ final class FlashExtra {
 
     private static void resolveChatUsername(String name, RequestDelegate cb) {
                         FlashBridge.client().select("chats",
-                                "username=eq." + encode(name) + "&select=" + FlashBridge.PROFILE_SELECT,
+                                "username=eq." + encode(name) + "&select=*",
                                 new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray chats) {
                                         JSONObject chat = chats.length() > 0
