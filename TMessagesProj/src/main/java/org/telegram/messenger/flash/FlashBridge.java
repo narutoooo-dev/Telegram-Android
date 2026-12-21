@@ -224,6 +224,15 @@ public final class FlashBridge {
                 update.first_name = user.first_name;
                 update.last_name = user.last_name == null ? "" : user.last_name;
                 updates.updates.add(update);
+                // profile-emoji: status set/clear/timer moves beside
+                // the name on other devices without a dialog reload.
+                TL_update.TL_updateUserEmojiStatus statusUpdate =
+                        new TL_update.TL_updateUserEmojiStatus();
+                statusUpdate.user_id = user.id;
+                statusUpdate.emoji_status = user.emoji_status != null
+                        ? user.emoji_status
+                        : new TLRPC.TL_emojiStatusEmpty();
+                updates.updates.add(statusUpdate);
                 if (user.self) selfProfile = record;
                 pushUpdates(updates);
             } else if ("user_presence".equals(table) && record != null) {
@@ -489,6 +498,11 @@ public final class FlashBridge {
                     for (TLRPC.Reaction r : req.reaction) {
                         if (r instanceof TLRPC.TL_reactionEmoji) {
                             emojis.add(((TLRPC.TL_reactionEmoji) r).emoticon);
+                        } else if (r instanceof TLRPC.TL_reactionCustomEmoji) {
+                            // profile-emoji: custom/premium reactions
+                            // were dropped (empty = clear). Same
+                            // "custom:<id>" encoding as story reactions.
+                            emojis.add("custom:" + ((TLRPC.TL_reactionCustomEmoji) r).document_id);
                         }
                     }
                 }
@@ -867,7 +881,7 @@ public final class FlashBridge {
             + "is_scam,is_fake,last_seen_at,birthday,color_index,profile_color_index,"
             + "emoji_status_document_id,background_emoji_id,"
             + "profile_background_emoji_id,personal_channel_id,"
-            + "business,collectible_style,created_at,updated_at";
+            + "business,collectible_style,emoji_status_until,created_at,updated_at";
 
     static String profileLinkBase() { return profileLinkBase; }
 
@@ -1105,11 +1119,27 @@ public final class FlashBridge {
                     new TLRPC.TL_peerColorCollectible();
             collectible.collectible_id = applied.optLong("collectible_id", 0);
             collectible.gift_emoji_id = applied.optLong("gift_emoji_id", 0);
+            // profile-emoji: accent/background/dark flags were unset,
+            // so name/link colour rendered black on other accounts.
+            collectible.background_emoji_id =
+                    applied.optLong("background_emoji_id",
+                            collectible.gift_emoji_id);
+            collectible.accent_color = applied.optInt("accent_color",
+                    applied.optInt("center_color", 0));
             collectible.colors = intList(applied.optJSONArray("colors"));
+            if (collectible.accent_color == 0 && !collectible.colors.isEmpty()) {
+                collectible.accent_color = collectible.colors.get(0);
+            }
+            collectible.dark_accent_color =
+                    applied.optInt("dark_accent_color",
+                            applied.optInt("edge_color",
+                                    collectible.accent_color));
             collectible.dark_colors = intList(applied.optJSONArray("dark_colors"));
             if (collectible.dark_colors.isEmpty()) {
                 collectible.dark_colors = new ArrayList<>(collectible.colors);
             }
+            collectible.flags |= 1;      // dark_accent_color
+            collectible.flags |= 1 << 1; // dark_colors
             if (!collectible.colors.isEmpty()) return collectible;
         }
         boolean hasColor = row.has(colorKey) && !row.isNull(colorKey);
@@ -1141,6 +1171,12 @@ public final class FlashBridge {
 
     /** Emoji status: collectible form when a gift style is applied. */
     static TLRPC.EmojiStatus emojiStatusOf(JSONObject row) {
+        // profile-emoji: long-tap timer (until). Expired status is
+        // not shown beside the name anywhere.
+        long until = row.optLong("emoji_status_until", 0);
+        if (until > 0 && until <= System.currentTimeMillis() / 1000) {
+            return null;
+        }
         JSONObject style = row.optJSONObject("collectible_style");
         JSONObject applied = style == null ? null
                 : style.optJSONObject("emoji_status");
@@ -1156,6 +1192,12 @@ public final class FlashBridge {
             status.pattern_color =
                     applied.optInt("pattern_color", status.center_color);
             status.text_color = applied.optInt("text_color", 0xFFFFFF);
+            status.title = applied.optString("title", "");
+            status.slug = applied.optString("slug", "");
+            if (until > 0) {
+                status.until = (int) until;
+                status.flags |= 1;
+            }
             return status;
         }
         String emojiStatus = row.optString("emoji_status_document_id", "");
@@ -1164,6 +1206,10 @@ public final class FlashBridge {
             try {
                 TLRPC.TL_emojiStatus status = new TLRPC.TL_emojiStatus();
                 status.document_id = Long.parseLong(emojiStatus);
+                if (until > 0) {
+                    status.until = (int) until;
+                    status.flags |= 1; // until present (timer)
+                }
                 return status;
             } catch (Exception ignored) {}
         }

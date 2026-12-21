@@ -487,12 +487,20 @@ final class FlashEconomy {
                 new TLRPC.TL_peerColorCollectible();
         peerColor.collectible_id = gift.id;
         peerColor.gift_emoji_id = gift.sticker == null ? 0 : gift.sticker.id;
+        // profile-emoji: accent/background/dark + FLAG_11, else
+        // peer_color vanished on DB round-trip / colours were black.
+        peerColor.background_emoji_id = peerColor.gift_emoji_id;
+        peerColor.accent_color = backdrop.center_color;
+        peerColor.dark_accent_color = backdrop.edge_color;
+        peerColor.flags |= 1;
+        peerColor.flags |= 1 << 1;
         peerColor.colors = new ArrayList<>();
         peerColor.colors.add(backdrop.center_color);
         peerColor.colors.add(backdrop.edge_color);
         peerColor.colors.add(backdrop.pattern_color);
         peerColor.dark_colors = new ArrayList<>(peerColor.colors);
         gift.peer_color = peerColor;
+        gift.flags |= 1 << 11; // peer_color present
         return gift;
     }
 

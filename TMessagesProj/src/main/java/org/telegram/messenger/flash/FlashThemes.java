@@ -439,10 +439,23 @@ final class FlashThemes {
             String emoticon = ((TLRPC.TL_messages_searchCustomEmoji) request).emoticon;
             emojiItems(items -> {
                 TLRPC.TL_emojiList res = new TLRPC.TL_emojiList();
+                java.util.Set<String> wanted = new HashSet<>();
+                if (emoticon != null) {
+                    wanted.add(emoticon);
+                    // Text search ("heart", "قلب") resolves through
+                    // the same keyword catalog as getEmojiKeywords.
+                    for (String[] row : EMOJI_KEYWORDS) {
+                        if (row[0].equalsIgnoreCase(emoticon.trim())) {
+                            for (int k = 1; k < row.length; k++) {
+                                wanted.add(row[k]);
+                            }
+                        }
+                    }
+                }
                 for (int i = 0; i < items.length(); i++) {
                     JSONObject item = items.optJSONObject(i);
-                    if (item != null && emoticon != null
-                            && emoticon.equals(item.optString("emoji"))) {
+                    if (item != null
+                            && wanted.contains(item.optString("emoji"))) {
                         res.document_id.add(FlashBridge.longId(item.optString("id")));
                     }
                 }
@@ -474,6 +487,171 @@ final class FlashThemes {
             featuredStickers(
                     request instanceof TLRPC.TL_messages_getFeaturedEmojiStickers,
                     cb);
+            return true;
+        }
+        // ---- profile-emoji: picker catalog / search / recent ----
+        if (request instanceof TLRPC.TL_messages_getRecentStickers
+                || request instanceof TLRPC.TL_messages_getFavedStickers
+                || request instanceof TLRPC.TL_messages_getArchivedStickers) {
+            recentStickers(request, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_searchStickers) {
+            TLRPC.TL_messages_searchStickers req =
+                    (TLRPC.TL_messages_searchStickers) request;
+            searchStickers(req.q, req.emoticon, req.emojis, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_searchStickerSets
+                || request instanceof TLRPC.TL_messages_searchEmojiStickerSets) {
+            String q = request instanceof TLRPC.TL_messages_searchStickerSets
+                    ? ((TLRPC.TL_messages_searchStickerSets) request).q
+                    : ((TLRPC.TL_messages_searchEmojiStickerSets) request).q;
+            searchStickerSets(q,
+                    request instanceof TLRPC.TL_messages_searchEmojiStickerSets, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_getStickers) {
+            stickersByEmoticon(
+                    ((TLRPC.TL_messages_getStickers) request).emoticon, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_getMaskStickers
+                || request instanceof TLRPC.TL_messages_getAttachedStickers
+                || request instanceof TLRPC.TL_messages_getMyStickers) {
+            // No masks/attached/my packs on our server yet: a completed
+            // empty page in the original shape, never FLASH_UNSUPPORTED.
+            if (request instanceof TLRPC.TL_messages_getMyStickers) {
+                TLRPC.TL_messages_myStickers res =
+                        new TLRPC.TL_messages_myStickers();
+                res.count = 0;
+                FlashBridge.ok(cb, res);
+            } else {
+                TLRPC.TL_messages_allStickers res =
+                        new TLRPC.TL_messages_allStickers();
+                res.hash = "0";
+                res.hash2 = 0;
+                FlashBridge.ok(cb, res);
+            }
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_faveSticker) {
+            TLRPC.TL_messages_faveSticker req =
+                    (TLRPC.TL_messages_faveSticker) request;
+            rememberDocumentId("faved_stickers", req.id, req.unfave, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_saveRecentSticker) {
+            TLRPC.TL_messages_saveRecentSticker req =
+                    (TLRPC.TL_messages_saveRecentSticker) request;
+            rememberDocumentId("recent_stickers", req.id, req.unsave, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_clearRecentStickers) {
+            mutateSettings(settings -> {
+                try { settings.put("recent_stickers", new JSONArray()); }
+                catch (Exception ignored) {}
+            }, () -> FlashBridge.ok(cb, new TLRPC.TL_boolTrue()), cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_reorderStickerSets
+                || request instanceof TLRPC.TL_messages_toggleStickerSets
+                || request instanceof TLRPC.TL_messages_readFeaturedStickers
+) {
+            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_getEmojiKeywords
+                || request instanceof TLRPC.TL_messages_getEmojiKeywordsDifference
+                || request instanceof TLRPC.TL_messages_getEmojiKeywordsLanguages) {
+            emojiKeywords(request, cb);
+            return true;
+        }
+        // ---- profile-emoji: GIFs ----
+        if (request instanceof TLRPC.TL_messages_getSavedGifs) {
+            savedGifs(cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_saveGif) {
+            TLRPC.TL_messages_saveGif req =
+                    (TLRPC.TL_messages_saveGif) request;
+            rememberDocumentId("saved_gifs", req.id, req.unsave, cb);
+            return true;
+        }
+        // ---- profile-emoji: reactions ----
+        if (request instanceof TLRPC.TL_messages_getAvailableReactions) {
+            availableReactions(cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_getRecentReactions
+                || request instanceof TLRPC.TL_messages_getTopReactions
+                || request instanceof TLRPC.TL_messages_getDefaultTagReactions) {
+            recentReactions(cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_clearRecentReactions) {
+            mutateSettings(settings -> {
+                try { settings.put("recent_reactions", new JSONArray()); }
+                catch (Exception ignored) {}
+            }, () -> FlashBridge.ok(cb, new TLRPC.TL_boolTrue()), cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_setDefaultReaction) {
+            TLRPC.Reaction reaction =
+                    ((TLRPC.TL_messages_setDefaultReaction) request).reaction;
+            mutateSettings(settings -> {
+                try {
+                    settings.put("default_reaction",
+                            reaction instanceof TLRPC.TL_reactionEmoji
+                                    ? ((TLRPC.TL_reactionEmoji) reaction).emoticon
+                                    : reaction instanceof TLRPC.TL_reactionCustomEmoji
+                                    ? "custom:" + ((TLRPC.TL_reactionCustomEmoji) reaction).document_id
+                                    : "");
+                } catch (Exception ignored) {}
+            }, () -> FlashBridge.ok(cb, new TLRPC.TL_boolTrue()), cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_getSavedReactionTags) {
+            TLRPC.TL_messages_savedReactionsTags res =
+                    new TLRPC.TL_messages_savedReactionsTags();
+            res.hash = 0;
+            FlashBridge.ok(cb, res);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_updateSavedReactionTag
+                || request instanceof TLRPC.TL_messages_togglePaidReactionPrivacy) {
+            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_getPaidReactionPrivacy) {
+            TLRPC.TL_paidReactionPrivacyDefault res =
+                    new TLRPC.TL_paidReactionPrivacyDefault();
+            FlashBridge.ok(cb, res);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_setChatAvailableReactions
+                || request instanceof TLRPC.TL_messages_deleteParticipantReaction
+                || request instanceof TLRPC.TL_messages_deleteParticipantReactions
+                || request instanceof TLRPC.TL_messages_reportReaction
+                || request instanceof TLRPC.TL_messages_sendPaidReaction) {
+            // Completed in the original shape; paid reactions are not
+            // charged on our server (no Stars debit is faked).
+            FlashBridge.ok(cb, new TLRPC.TL_updates());
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_getMessageReactionsList) {
+            TLRPC.TL_messages_messageReactionsList res =
+                    new TLRPC.TL_messages_messageReactionsList();
+            res.count = 0;
+            FlashBridge.ok(cb, res);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_getMessagesReactions) {
+            FlashBridge.ok(cb, new TLRPC.TL_updates());
+            return true;
+        }
+        if (request instanceof TLRPC.TL_channels_setEmojiStickers) {
+            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
             return true;
         }
         return false;
@@ -1624,6 +1802,9 @@ final class FlashThemes {
                                     .put("pattern_document_id", documentId)
                                     .put("colors", colors)
                                     .put("dark_colors", colors)
+                                    .put("accent_color", backdrop.center_color)
+                                    .put("dark_accent_color", backdrop.edge_color)
+                                    .put("background_emoji_id", documentId)
                                     .put("center_color", backdrop.center_color)
                                     .put("edge_color", backdrop.edge_color)
                                     .put("pattern_color", backdrop.pattern_color)
@@ -1691,7 +1872,7 @@ final class FlashThemes {
                                             done.run();
                                         }
                                         @Override public void onError(int c, String m) {
-                                            // Pre-v35 column: plain flows
+                                            // Pre-v36 column: plain flows
                                             // still work, collectible
                                             // apply reports honestly.
                                             if (style == null) done.run();
@@ -1719,6 +1900,10 @@ final class FlashThemes {
         // Apply Style (profile page) sends TL_inputEmojiStatusCollectible;
         // the old handler read document_id off the wrong class, got 0
         // and cleared the status instead of applying the gift style.
+        // profile-emoji: long-tap timer. until is written with every
+        // status change (0 = no timer / cleared) and honoured on
+        // read in FlashBridge.emojiStatusOf.
+        final int until = status == null ? 0 : status.until;
         if (status instanceof TLRPC.TL_inputEmojiStatusCollectible) {
             long collectibleId =
                     ((TLRPC.TL_inputEmojiStatusCollectible) status).collectible_id;
@@ -1732,7 +1917,9 @@ final class FlashThemes {
                         JSONObject patch = new JSONObject()
                                 .put("emoji_status_document_id",
                                         String.valueOf(style.optLong(
-                                                "document_id", 0)));
+                                                "document_id", 0)))
+                                .put("emoji_status_until",
+                                        until > 0 ? until : JSONObject.NULL);
                         FlashBridge.client().update(table, "id=eq." + id, patch,
                                 new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray r) {
@@ -1759,7 +1946,9 @@ final class FlashThemes {
         mergeCollectibleStyle(table, id, "emoji_status", null, () -> {
         try {
             JSONObject patch = new JSONObject().put("emoji_status_document_id",
-                    chosen == 0 ? JSONObject.NULL : String.valueOf(chosen));
+                    chosen == 0 ? JSONObject.NULL : String.valueOf(chosen))
+                    .put("emoji_status_until",
+                            chosen != 0 && until > 0 ? until : JSONObject.NULL);
             FlashBridge.client().update(table, "id=eq." + id, patch,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
@@ -2169,9 +2358,14 @@ final class FlashThemes {
         emojiItems(items -> {
             ArrayList<Long> ids = new ArrayList<>();
             Set<Long> seen = new HashSet<>();
+            Set<String> seenEmoji = new HashSet<>();
             for (int i = 0; i < items.length(); i++) {
                 JSONObject item = items.optJSONObject(i);
                 if (item == null) continue;
+                // Free and premium packs may carry the same art:
+                // default-status/reply lists show each emoticon once.
+                String emoticon = item.optString("emoji", "");
+                if (!emoticon.isEmpty() && !seenEmoji.add(emoticon)) continue;
                 long id = FlashBridge.longId(item.optString("id"));
                 if (id != 0 && seen.add(id)) ids.add(id);
             }
@@ -2199,10 +2393,12 @@ final class FlashThemes {
                             return;
                         }
                         selectItems("pack_id=in.(" + ids + ")"
-                                + "&select=id,pack_id&order=sort_order.asc",
+                                + "&select=id,pack_id,emoji&order=sort_order.asc",
                                 items -> {
                                     java.util.HashMap<String, Long> icons =
                                             new java.util.HashMap<>();
+                                    java.util.HashMap<String, ArrayList<String>>
+                                            emoticons = new java.util.HashMap<>();
                                     for (int i = 0; i < items.length(); i++) {
                                         JSONObject item =
                                                 items.optJSONObject(i);
@@ -2213,6 +2409,22 @@ final class FlashThemes {
                                             icons.put(packId, FlashBridge
                                                     .longId(item
                                                             .optString("id")));
+                                        }
+                                        // profile-emoji: category taps
+                                        // search by these emoticons;
+                                        // empty meant a blank grid.
+                                        String emoticon =
+                                                item.optString("emoji", "");
+                                        if (!emoticon.isEmpty()) {
+                                            ArrayList<String> list =
+                                                    emoticons.get(packId);
+                                            if (list == null) {
+                                                list = new ArrayList<>();
+                                                emoticons.put(packId, list);
+                                            }
+                                            if (!list.contains(emoticon)) {
+                                                list.add(emoticon);
+                                            }
                                         }
                                     }
                                     TLRPC.TL_messages_emojiGroups res =
@@ -2230,7 +2442,15 @@ final class FlashThemes {
                                                 pack.optString("id"));
                                         group.icon_emoji_id =
                                                 icon == null ? 0 : icon;
-                                        res.groups.add(group);
+                                        ArrayList<String> list = emoticons
+                                                .get(pack.optString("id"));
+                                        if (list != null) {
+                                            group.emoticons.addAll(list);
+                                        }
+                                        if (group.icon_emoji_id != 0
+                                                && !group.emoticons.isEmpty()) {
+                                            res.groups.add(group);
+                                        }
                                     }
                                     FlashBridge.ok(cb, res);
                                 });
@@ -2266,7 +2486,14 @@ final class FlashThemes {
                     customEmoji ? "custom_emoji" : "sticker");
             try {
                 media.put("emoji", item.optString("emoji", ""));
-                media.put("free", true);
+                // profile-emoji: premium packs are not free (original
+                // lock for non-Premium, usable for Premium); text
+                // colour + pack id feed Add-Icons filtering.
+                media.put("free", item.optBoolean("is_free", true));
+                media.put("text_color",
+                        item.optBoolean("text_color", false));
+                media.put("stickerset_id",
+                        FlashBridge.longId(item.optString("pack_id", "")));
             } catch (Exception ignored) {}
         }
         TLRPC.TL_document document = FlashFiles.document(media);
@@ -2290,6 +2517,15 @@ final class FlashThemes {
                 row.optBoolean("official", false));
         set.emojis = "custom_emoji".equals(row.optString("kind", ""))
                 || "emoji".equals(row.optString("kind", ""));
+        // profile-emoji: Add-Icons picker only lists text-colour
+        // sets; channel status picker only channel_emoji_status sets.
+        // Default our official emoji pack to both when the v35
+        // columns are absent (pre-migration rows).
+        boolean officialEmoji = set.emojis && set.official;
+        set.text_color = row.optBoolean("text_color", officialEmoji);
+        set.channel_emoji_status =
+                row.optBoolean("channel_emoji_status", officialEmoji);
+        set.masks = "masks".equals(row.optString("kind", ""));
         set.installed = true;
         set.installed_date = (int) (System.currentTimeMillis() / 1000);
         set.flags |= 1; // installed_date
@@ -2325,7 +2561,25 @@ final class FlashThemes {
     private static void getStickerSet(TLRPC.InputStickerSet input,
                                       RequestDelegate cb) {
         String query;
-        if (input instanceof TLRPC.TL_inputStickerSetShortName) {
+        // profile-emoji: the original emoji-status / reply-icon /
+        // avatar pickers ask for these special sets, not by name/id.
+        // Answering an empty set here is what left the status grid
+        // blank under a lone blue star. Map each to our own pack.
+        String specialSlug = null;
+        if (input instanceof TLRPC.TL_inputStickerSetEmojiDefaultStatuses
+                || input instanceof TLRPC.TL_inputStickerSetEmojiChannelDefaultStatuses
+                || input instanceof TLRPC.TL_inputStickerSetAnimatedEmoji
+                || input instanceof TLRPC.TL_inputStickerSetEmojiGenericAnimations
+                || input instanceof TLRPC.TL_inputStickerSetEmojiDefaultTopicIcons
+                || input instanceof TLRPC.TL_inputStickerSetDice) {
+            specialSlug = "flash_emoji";
+        } else if (input instanceof TLRPC.TL_inputStickerSetPremiumGifts
+                || input instanceof TLRPC.TL_inputStickerSetTonGifts) {
+            specialSlug = "flash_emoji_premium";
+        }
+        if (specialSlug != null) {
+            query = "slug=eq." + specialSlug + "&select=*";
+        } else if (input instanceof TLRPC.TL_inputStickerSetShortName) {
             query = "short_name=eq." + encode(
                     ((TLRPC.TL_inputStickerSetShortName) input).short_name)
                     + "&select=*";
@@ -2437,7 +2691,7 @@ final class FlashThemes {
                                         item.optString("pack_id"));
                                 if (set == null) continue;
                                 TLRPC.TL_document document = itemDocument(item,
-                                        emojiOnly);
+                                        item.optBoolean("is_custom_emoji", emojiOnly));
                                 if (document == null) continue;
                                 set.documents.add(document);
                                 if (set.cover == null) set.cover = document;
@@ -2494,6 +2748,473 @@ final class FlashThemes {
                 if (document != null) result.objects.add(document);
             }
             FlashBridge.ok(cb, result);
+        });
+    }
+
+    // ---------- profile-emoji: picker catalog helpers ----------
+
+    // Keyword -> emoticons for original emoji search (en + ar).
+    // Standard emoticons resolve locally (emoji.pack); ones present
+    // in our packs also resolve to custom documents via
+    // searchCustomEmoji. Admin packs extend the custom side.
+    private static final String[][] EMOJI_KEYWORDS = {
+        {"heart", "❤️", "💙", "💚", "💛", "🧡", "💜", "🖤", "🤍", "💔", "❤️‍🔥"},
+        {"قلب", "❤️", "💙", "💚", "💛", "🧡", "💜", "🖤", "🤍", "💔"},
+        {"love", "❤️", "😍", "🥰", "😘", "🌹"},
+        {"حب", "❤️", "😍", "🥰", "😘", "🌹"},
+        {"fire", "🔥", "🐉", "⚡"},
+        {"نار", "🔥", "🐉"},
+        {"star", "⭐", "🌟", "✨", "🌙"},
+        {"نجمة", "⭐", "🌟", "✨"},
+        {"نجم", "⭐", "🌟", "✨"},
+        {"crown", "👑", "🏆"},
+        {"تاج", "👑"},
+        {"diamond", "💎", "💍"},
+        {"الماس", "💎"},
+        {"ألماس", "💎"},
+        {"rocket", "🚀", "🌌"},
+        {"صاروخ", "🚀"},
+        {"moon", "🌙", "🌚", "⭐"},
+        {"قمر", "🌙", "🌚"},
+        {"lightning", "⚡", "🔥"},
+        {"برق", "⚡"},
+        {"صاعقة", "⚡"},
+        {"dragon", "🐉", "🔥"},
+        {"تنين", "🐉"},
+        {"galaxy", "🌌", "⭐", "🌙", "🚀"},
+        {"مجرة", "🌌"},
+        {"trophy", "🏆", "👑", "⭐"},
+        {"كاس", "🏆"},
+        {"كأس", "🏆"},
+        {"rose", "🌹", "🌸", "❤️"},
+        {"وردة", "🌹", "🌸"},
+        {"cake", "🎂", "🎉"},
+        {"كيك", "🎂"},
+        {"birthday", "🎂", "🎉", "🎈"},
+        {"عيد", "🎂", "🎉"},
+        {"party", "🎉", "🎂", "🥳"},
+        {"احتفال", "🎉", "🥳"},
+        {"smile", "😀", "😁", "😂", "🤣", "😊", "😍"},
+        {"ضحك", "😂", "🤣", "😁"},
+        {"sad", "😢", "😭", "💔"},
+        {"حزن", "😢", "😭"},
+        {"angry", "😡", "🤬", "😤"},
+        {"غضب", "😡", "😤"},
+        {"cool", "😎", "🆒"},
+        {"like", "👍", "❤️", "👏"},
+        {"اعجاب", "👍", "❤️"},
+        {"إعجاب", "👍", "❤️"},
+        {"ok", "👌", "👍", "✅"},
+        {"تمام", "👌", "👍", "✅"},
+        {"pray", "🙏", "🤲"},
+        {"دعاء", "🙏", "🤲"},
+        {"cat", "🐱", "😺"},
+        {"قط", "🐱"},
+        {"dog", "🐶", "🐕"},
+        {"كلب", "🐶"},
+        {"flower", "🌸", "🌹", "🌻"},
+        {"زهرة", "🌸", "🌹"},
+        {"sun", "☀️", "🌞", "⭐"},
+        {"شمس", "☀️", "🌞"},
+        {"money", "💸", "💰", "💎"},
+        {"فلوس", "💸", "💰"},
+        {"game", "🎮", "🏆"},
+        {"لعبة", "🎮"},
+        {"music", "🎵", "🎶", "🎧"},
+        {"موسيقى", "🎵", "🎶"},
+        {"food", "🍔", "🍕", "🍟"},
+        {"اكل", "🍔", "🍕"},
+        {"أكل", "🍔", "🍕"},
+        {"car", "🚗", "🏎️"},
+        {"سيارة", "🚗"},
+        {"football", "⚽", "🏆"},
+        {"كورة", "⚽"},
+        {"كرة", "⚽"},
+        {"premium", "⭐", "👑", "💎"},
+        {"بريميوم", "⭐", "👑", "💎"},
+        {"flash", "⚡", "🔥", "⭐"},
+        {"فلاش", "⚡", "🔥"},
+    };
+
+    private static void emojiKeywords(TLObject request, RequestDelegate cb) {
+        if (request instanceof TLRPC.TL_messages_getEmojiKeywordsLanguages) {
+            org.telegram.tgnet.Vector<TLRPC.TL_emojiLanguage> res =
+                    new org.telegram.tgnet.Vector<>(
+                            TLRPC.TL_emojiLanguage::TLdeserialize);
+            for (String lang : new String[]{"en", "ar"}) {
+                TLRPC.TL_emojiLanguage language =
+                        new TLRPC.TL_emojiLanguage();
+                language.lang_code = lang;
+                res.objects.add(language);
+            }
+            FlashBridge.ok(cb, res);
+            return;
+        }
+        String lang = "en";
+        int fromVersion = 0;
+        if (request instanceof TLRPC.TL_messages_getEmojiKeywords) {
+            lang = ((TLRPC.TL_messages_getEmojiKeywords) request).lang_code;
+        } else if (request instanceof TLRPC.TL_messages_getEmojiKeywordsDifference) {
+            TLRPC.TL_messages_getEmojiKeywordsDifference req =
+                    (TLRPC.TL_messages_getEmojiKeywordsDifference) request;
+            lang = req.lang_code;
+            fromVersion = req.from_version;
+        }
+        TLRPC.TL_emojiKeywordsDifference res =
+                new TLRPC.TL_emojiKeywordsDifference();
+        res.lang_code = lang == null ? "en" : lang;
+        res.from_version = fromVersion;
+        res.version = 2026122101;
+        if (fromVersion < res.version) {
+            for (String[] row : EMOJI_KEYWORDS) {
+                TLRPC.TL_emojiKeyword keyword = new TLRPC.TL_emojiKeyword();
+                keyword.keyword = row[0];
+                for (int i = 1; i < row.length; i++) {
+                    keyword.emoticons.add(row[i]);
+                }
+                res.keywords.add(keyword);
+            }
+        }
+        FlashBridge.ok(cb, res);
+    }
+
+    private interface PacksCallback {
+        void onPacks(JSONArray packs, JSONArray items);
+    }
+
+    private static void packsWithItems(boolean emojiOnly, PacksCallback callback) {
+        String query = "is_active=eq.true&select=*&order=title.asc"
+                + (emojiOnly ? "&kind=eq.custom_emoji" : "");
+        FlashBridge.client().select("sticker_packs", query,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray packs) {
+                        if (packs.length() == 0) {
+                            callback.onPacks(packs, new JSONArray());
+                            return;
+                        }
+                        StringBuilder ids = new StringBuilder();
+                        for (int i = 0; i < packs.length(); i++) {
+                            JSONObject row = packs.optJSONObject(i);
+                            if (row == null) continue;
+                            if (ids.length() > 0) ids.append(",");
+                            ids.append(row.optString("id"));
+                        }
+                        selectItems("pack_id=in.(" + ids + ")"
+                                        + "&select=*&order=sort_order.asc",
+                                items -> callback.onPacks(packs, items));
+                    }
+                    @Override public void onError(int code, String msg) {
+                        callback.onPacks(new JSONArray(), new JSONArray());
+                    }
+                });
+    }
+
+    private static TLRPC.TL_stickerSetFullCovered coveredSet(
+            JSONObject pack, JSONArray items) {
+        TLRPC.TL_stickerSetFullCovered set =
+                new TLRPC.TL_stickerSetFullCovered();
+        set.set = toStickerSet(pack);
+        boolean customEmoji = "custom_emoji".equals(pack.optString("kind", ""));
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null
+                    || !pack.optString("id").equals(item.optString("pack_id"))) {
+                continue;
+            }
+            TLRPC.TL_document document = itemDocument(item, customEmoji);
+            if (document == null) continue;
+            set.documents.add(document);
+            if (set.cover == null) set.cover = document;
+            set.covers.add(document);
+            String emoticon = item.optString("emoji", "");
+            TLRPC.TL_stickerPack stickerPack = null;
+            for (TLRPC.TL_stickerPack existing : set.packs) {
+                if (existing.emoticon.equals(emoticon)) {
+                    stickerPack = existing;
+                    break;
+                }
+            }
+            if (stickerPack == null) {
+                stickerPack = new TLRPC.TL_stickerPack();
+                stickerPack.emoticon = emoticon;
+                set.packs.add(stickerPack);
+            }
+            stickerPack.documents.add(document.id);
+        }
+        set.set.count = set.documents.size();
+        return set;
+    }
+
+    private static void searchStickerSets(String q, boolean emojiOnly,
+                                          RequestDelegate cb) {
+        packsWithItems(emojiOnly, (packs, items) -> {
+            TLRPC.TL_messages_foundStickerSets res =
+                    new TLRPC.TL_messages_foundStickerSets();
+            String needle = q == null ? "" : q.trim().toLowerCase();
+            for (int i = 0; i < packs.length(); i++) {
+                JSONObject pack = packs.optJSONObject(i);
+                if (pack == null) continue;
+                String haystack = (pack.optString("title", "") + " "
+                        + pack.optString("slug", "") + " "
+                        + pack.optString("short_name", "") + " "
+                        + pack.optString("description", "")).toLowerCase();
+                if (!needle.isEmpty() && !haystack.contains(needle)) continue;
+                TLRPC.TL_stickerSetFullCovered set = coveredSet(pack, items);
+                if (!set.documents.isEmpty()) res.sets.add(set);
+            }
+            res.hash = idsHash(packIds(packs));
+            FlashBridge.ok(cb, res);
+        });
+    }
+
+    private static void searchStickers(String q, String emoticon,
+                                       boolean emojis, RequestDelegate cb) {
+        java.util.Set<String> wanted = new HashSet<>();
+        if (emoticon != null && !emoticon.isEmpty()) wanted.add(emoticon);
+        if (q != null && !q.trim().isEmpty()) {
+            wanted.add(q.trim());
+            for (String[] row : EMOJI_KEYWORDS) {
+                if (row[0].equalsIgnoreCase(q.trim())) {
+                    for (int k = 1; k < row.length; k++) wanted.add(row[k]);
+                }
+            }
+        }
+        packsWithItems(emojis, (packs, items) -> {
+            TLRPC.TL_messages_foundStickers res =
+                    new TLRPC.TL_messages_foundStickers();
+            java.util.HashMap<String, JSONObject> packById =
+                    new java.util.HashMap<>();
+            for (int i = 0; i < packs.length(); i++) {
+                JSONObject pack = packs.optJSONObject(i);
+                if (pack != null) packById.put(pack.optString("id"), pack);
+            }
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) continue;
+                if (!wanted.isEmpty()
+                        && !wanted.contains(item.optString("emoji", ""))) {
+                    continue;
+                }
+                JSONObject pack = packById.get(item.optString("pack_id"));
+                boolean customEmoji = pack != null && "custom_emoji"
+                        .equals(pack.optString("kind", ""));
+                TLRPC.TL_document document = itemDocument(item, customEmoji);
+                if (document != null) res.stickers.add(document);
+            }
+            res.hash = res.stickers.size();
+            FlashBridge.ok(cb, res);
+        });
+    }
+
+    private static void stickersByEmoticon(String emoticon,
+                                           RequestDelegate cb) {
+        packsWithItems(false, (packs, items) -> {
+            TLRPC.TL_messages_stickers res = new TLRPC.TL_messages_stickers();
+            java.util.HashMap<String, JSONObject> packById =
+                    new java.util.HashMap<>();
+            for (int i = 0; i < packs.length(); i++) {
+                JSONObject pack = packs.optJSONObject(i);
+                if (pack != null) packById.put(pack.optString("id"), pack);
+            }
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) continue;
+                if (emoticon != null && !emoticon.isEmpty()
+                        && !emoticon.equals(item.optString("emoji", ""))) {
+                    continue;
+                }
+                JSONObject pack = packById.get(item.optString("pack_id"));
+                boolean customEmoji = pack != null && "custom_emoji"
+                        .equals(pack.optString("kind", ""));
+                TLRPC.TL_document document = itemDocument(item, customEmoji);
+                if (document != null) res.stickers.add(document);
+            }
+            res.hash = res.stickers.size();
+            FlashBridge.ok(cb, res);
+        });
+    }
+
+    private static void rememberDocumentId(String key,
+                                           TLRPC.InputDocument input,
+                                           boolean remove,
+                                           RequestDelegate cb) {
+        long documentId = input == null ? 0 : input.id;
+        mutateSettings(settings -> {
+            try {
+                JSONArray current = settings.optJSONArray(key);
+                JSONArray next = new JSONArray();
+                if (!remove && documentId != 0) next.put(documentId);
+                if (current != null) {
+                    for (int i = 0; i < current.length()
+                            && next.length() < 100; i++) {
+                        long value = current.optLong(i, 0);
+                        if (value != 0 && value != documentId) next.put(value);
+                    }
+                }
+                settings.put(key, next);
+            } catch (Exception ignored) {}
+        }, () -> FlashBridge.ok(cb, new TLRPC.TL_boolTrue()), cb);
+    }
+
+    private static void documentsByIds(JSONArray ids,
+                                       java.util.function.Consumer<
+                                               ArrayList<TLRPC.TL_document>> done) {
+        packsWithItems(false, (packs, items) -> {
+            java.util.HashMap<Long, TLRPC.TL_document> byId =
+                    new java.util.HashMap<>();
+            java.util.HashMap<String, JSONObject> packById =
+                    new java.util.HashMap<>();
+            for (int i = 0; i < packs.length(); i++) {
+                JSONObject pack = packs.optJSONObject(i);
+                if (pack != null) packById.put(pack.optString("id"), pack);
+            }
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) continue;
+                JSONObject pack = packById.get(item.optString("pack_id"));
+                boolean customEmoji = pack != null && "custom_emoji"
+                        .equals(pack.optString("kind", ""));
+                TLRPC.TL_document document = itemDocument(item, customEmoji);
+                if (document != null) byId.put(document.id, document);
+            }
+            ArrayList<TLRPC.TL_document> result = new ArrayList<>();
+            if (ids != null) {
+                for (int i = 0; i < ids.length(); i++) {
+                    TLRPC.TL_document document = byId.get(ids.optLong(i, 0));
+                    if (document != null) result.add(document);
+                }
+            }
+            done.accept(result);
+        });
+    }
+
+    private static void recentStickers(TLObject request, RequestDelegate cb) {
+        if (request instanceof TLRPC.TL_messages_getArchivedStickers) {
+            TLRPC.TL_messages_archivedStickers res =
+                    new TLRPC.TL_messages_archivedStickers();
+            res.count = 0;
+            FlashBridge.ok(cb, res);
+            return;
+        }
+        String key = request instanceof TLRPC.TL_messages_getFavedStickers
+                ? "faved_stickers" : "recent_stickers";
+        getSettings(settings -> documentsByIds(settings.optJSONArray(key),
+                documents -> {
+                    if ("faved_stickers".equals(key)) {
+                        TLRPC.TL_messages_favedStickers res =
+                                new TLRPC.TL_messages_favedStickers();
+                        res.hash = documents.size();
+                        res.stickers.addAll(documents);
+                        FlashBridge.ok(cb, res);
+                    } else {
+                        TLRPC.TL_messages_recentStickers res =
+                                new TLRPC.TL_messages_recentStickers();
+                        res.hash = documents.size();
+                        res.stickers.addAll(documents);
+                        int now = (int) (System.currentTimeMillis() / 1000);
+                        for (int i = 0; i < documents.size(); i++) {
+                            res.dates.add(now);
+                        }
+                        FlashBridge.ok(cb, res);
+                    }
+                }));
+    }
+
+    private static void savedGifs(RequestDelegate cb) {
+        getSettings(settings -> documentsByIds(
+                settings.optJSONArray("saved_gifs"), documents -> {
+                    TLRPC.TL_messages_savedGifs res =
+                            new TLRPC.TL_messages_savedGifs();
+                    res.hash = documents.size();
+                    res.gifs.addAll(documents);
+                    FlashBridge.ok(cb, res);
+                }));
+    }
+
+    private static void availableReactions(RequestDelegate cb) {
+        // Only reactions with a real animation document on our
+        // server: the old list carried TL_documentEmpty for every
+        // standard emoticon, which renders as blank boxes in the
+        // picker and in bubbles. Publishing a pack item with a new
+        // emoticon (Admin) adds that reaction here automatically.
+        emojiItems(items -> {
+            TLRPC.TL_messages_availableReactions res =
+                    new TLRPC.TL_messages_availableReactions();
+            java.util.Set<String> seen = new HashSet<>();
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) continue;
+                String emoticon = item.optString("emoji", "");
+                if (emoticon.isEmpty() || !seen.add(emoticon)) continue;
+                TLRPC.TL_document document = itemDocument(item, true);
+                if (document == null) continue;
+                TLRPC.TL_availableReaction reaction =
+                        new TLRPC.TL_availableReaction();
+                reaction.reaction = emoticon;
+                reaction.title = emoticon;
+                reaction.premium = !item.optBoolean("is_free", true);
+                reaction.static_icon = document;
+                reaction.select_animation = document;
+                reaction.appear_animation = document;
+                reaction.activate_animation = document;
+                reaction.effect_animation = document;
+                reaction.around_animation = document;
+                reaction.center_icon = document;
+                reaction.flags |= 1 << 1; // around + center present
+                if (reaction.premium) reaction.flags |= 1 << 2;
+                res.reactions.add(reaction);
+            }
+            res.hash = (int) idsHash(statusIdsFromReactions(res));
+            FlashBridge.ok(cb, res);
+        });
+    }
+
+    private static ArrayList<Long> statusIdsFromReactions(
+            TLRPC.TL_messages_availableReactions res) {
+        ArrayList<Long> ids = new ArrayList<>();
+        for (TLRPC.TL_availableReaction reaction : res.reactions) {
+            if (reaction.static_icon != null) ids.add(reaction.static_icon.id);
+        }
+        return ids;
+    }
+
+    private static void recentReactions(RequestDelegate cb) {
+        getSettings(settings -> {
+            TLRPC.TL_messages_reactions res = new TLRPC.TL_messages_reactions();
+            JSONArray recent = settings.optJSONArray("recent_reactions");
+            java.util.Set<String> seen = new HashSet<>();
+            if (recent != null) {
+                for (int i = 0; i < recent.length(); i++) {
+                    String value = recent.optString(i, "");
+                    if (value.isEmpty() || !seen.add(value)) continue;
+                    if (value.startsWith("custom:")) {
+                        TLRPC.TL_reactionCustomEmoji reaction =
+                                new TLRPC.TL_reactionCustomEmoji();
+                        try {
+                            reaction.document_id =
+                                    Long.parseLong(value.substring(7));
+                        } catch (Exception ignored) { continue; }
+                        res.reactions.add(reaction);
+                    } else {
+                        TLRPC.TL_reactionEmoji reaction =
+                                new TLRPC.TL_reactionEmoji();
+                        reaction.emoticon = value;
+                        res.reactions.add(reaction);
+                    }
+                }
+            }
+            // Default top reactions from our catalog when no recents.
+            if (res.reactions.isEmpty()) {
+                for (String emoticon : new String[]{"❤️", "⭐", "🔥", "👑",
+                        "💎", "⚡", "🏆", "🌹"}) {
+                    TLRPC.TL_reactionEmoji reaction =
+                            new TLRPC.TL_reactionEmoji();
+                    reaction.emoticon = emoticon;
+                    res.reactions.add(reaction);
+                }
+            }
+            res.hash = res.reactions.size();
+            FlashBridge.ok(cb, res);
         });
     }
 }
