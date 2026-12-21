@@ -1577,9 +1577,18 @@ public class MainActivity extends Activity {
 
     // ---------- gifts: thumbnail rows + live preview like the app catalog ----------
     private String giftImage(JSONObject g) {
-        String url = g.optString("preview_url", "");
-        if (url.isEmpty() || "null".equals(url)) url = g.optString("animation_url", "");
+        // Detail/create preview: the animated artwork itself (RLottie).
+        String url = g.optString("animation_url", "");
+        if (url.isEmpty() || "null".equals(url)) url = g.optString("preview_url", "");
         if (url.isEmpty() || "null".equals(url)) url = g.optString("media_url", "");
+        return "null".equals(url) ? "" : url;
+    }
+
+    private String giftThumb(JSONObject g) {
+        // List rows: static preview image.
+        String url = g.optString("preview_url", "");
+        if (url.isEmpty() || "null".equals(url)) url = g.optString("media_url", "");
+        if (url.isEmpty() || "null".equals(url)) url = g.optString("animation_url", "");
         return "null".equals(url) ? "" : url;
     }
 
@@ -1665,6 +1674,10 @@ public class MainActivity extends Activity {
                 + (g.isNull("supply_total") ? " • غير محدودة"
                         : " • الكمية: " + g.optLong("supply_total"))
                 + (g.optBoolean("is_active") ? " • منشورة للبيع" : " • مسودة")
+                + (g.isNull("convert_stars") ? ""
+                        : "\nالتحويل إلى نجوم: " + g.optLong("convert_stars"))
+                + (g.isNull("upgrade_stars") ? ""
+                        : " • ترقية لقابلة للجمع: " + g.optLong("upgrade_stars"))
                 + (desc.isEmpty() || "null".equals(desc) ? "" : "\n" + desc));
         box.addView(meta, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT,
@@ -1675,7 +1688,7 @@ public class MainActivity extends Activity {
     private void showGifts() {
         screen("الهدايا", true);
         iconRow("إنشاء هدية جديدة", R.drawable.msg_gift_premium, false,
-                v -> createGift());
+                v -> createGift(null));
         shadow();
         header("الكتالوج الحالي — كما يظهر للمستخدمين");
         LinearLayout box = new LinearLayout(this);
@@ -1683,7 +1696,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("gifts_catalog", "select=*&order=created_at.desc&limit=50",
+        select("gifts_catalog", "select=*&order=stars_price.asc&limit=100",
                 (rows, error) -> runOnUiThread(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -1698,7 +1711,7 @@ public class MainActivity extends Activity {
                         JSONObject g = rows.optJSONObject(i);
                         if (g == null) continue;
                         final JSONObject gift = g;
-                        thumbRow(giftImage(gift), gift.optString("id"),
+                        thumbRow(giftThumb(gift), gift.optString("id"),
                                 gift.optString("name", ""),
                                 gift.optLong("stars_price") + " نجمة • "
                                         + gift.optString("rarity", "common")
@@ -1725,14 +1738,16 @@ public class MainActivity extends Activity {
                         () -> rpcDone("admin_publish_gift",
                                 obj("p_gift", gift.optString("id"),
                                         "p_publish", !active))));
+        row("تعديل الهدية (السعر/الكمية/الأنيميشن)", null, true,
+                v -> createGift(gift));
         row("اختبار: منح نسخة تجريبية لمستخدم", null, true,
                 v -> pickUserForGift(gift, true));
         row("منح هدية لمستخدم", null, false, v -> pickUserForGift(gift, false));
         shadow();
     }
 
-    private void createGift() {
-        screen("إنشاء هدية", true);
+    private void createGift(JSONObject existing) {
+        screen(existing == null ? "إنشاء هدية" : "تعديل هدية", true);
         header("معاينة حية — كما ستظهر في الكتالوج");
         LinearLayout previewBox = new LinearLayout(this);
         previewBox.setOrientation(LinearLayout.VERTICAL);
@@ -1749,6 +1764,31 @@ public class MainActivity extends Activity {
         EditTextBoldCursor rarity = field("الندرة: common / rare / epic / legendary", false);
         EditTextBoldCursor animation = field("رابط الأنيميشن https:// (tgs/lottie/webm/gif)", false);
         EditTextBoldCursor animationType = field("نوع الأنيميشن: tgs / lottie / webm / gif / png", false);
+        EditTextBoldCursor convert = field("نجوم التحويل عند إرجاع الهدية (فارغ = بدون)", false);
+        convert.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor upgrade = field("نجوم الترقية لقابلة للجمع (فارغ = غير قابلة)", false);
+        upgrade.setInputType(InputType.TYPE_CLASS_NUMBER);
+        if (existing != null) {
+            slug.setText(existing.optString("slug", ""));
+            slug.setEnabled(false);
+            name.setText(existing.optString("name", ""));
+            desc.setText(existing.optString("description", ""));
+            price.setText(String.valueOf(existing.optLong("stars_price")));
+            if (!existing.isNull("supply_total")) {
+                supply.setText(String.valueOf(existing.optLong("supply_total")));
+            }
+            rarity.setText(existing.optString("rarity", "common"));
+            String animUrl = existing.optString("animation_url", "");
+            animation.setText("null".equals(animUrl) ? "" : animUrl);
+            String animType = existing.optString("animation_type", "");
+            animationType.setText("null".equals(animType) ? "" : animType);
+            if (!existing.isNull("convert_stars")) {
+                convert.setText(String.valueOf(existing.optLong("convert_stars")));
+            }
+            if (!existing.isNull("upgrade_stars")) {
+                upgrade.setText(String.valueOf(existing.optLong("upgrade_stars")));
+            }
+        }
         Runnable refreshPreview = () -> {
             previewBox.removeAllViews();
             long priceValue = 0;
@@ -1764,7 +1804,7 @@ public class MainActivity extends Activity {
                     "stars_price", priceValue,
                     "rarity", rarity.getText().toString().trim().isEmpty()
                             ? "common" : rarity.getText().toString().trim(),
-                    "preview_url", animation.getText().toString().trim(),
+                    "animation_url", animation.getText().toString().trim(),
                     "is_active", false);
             String s = supply.getText().toString().trim();
             try {
@@ -1794,9 +1834,9 @@ public class MainActivity extends Activity {
                 })));
         shadow();
         row("حفظ كمسودة (غير مفعّلة)", null, true,
-                v -> saveGift(slug, name, desc, price, supply, rarity, animation, animationType, false));
+                v -> saveGift(slug, name, desc, price, supply, rarity, animation, animationType, convert, upgrade, false));
         row("حفظ ونشر للبيع", null, false,
-                v -> saveGift(slug, name, desc, price, supply, rarity, animation, animationType, true));
+                v -> saveGift(slug, name, desc, price, supply, rarity, animation, animationType, convert, upgrade, true));
         shadow();
         info("جرّب الهدية أولًا بمنحها لنفسك من قائمة الهدايا قبل تفعيل البيع.");
     }
@@ -1805,6 +1845,7 @@ public class MainActivity extends Activity {
                           EditTextBoldCursor desc, EditTextBoldCursor price,
                           EditTextBoldCursor supply, EditTextBoldCursor rarity,
                           EditTextBoldCursor animation, EditTextBoldCursor animationType,
+                          EditTextBoldCursor convert, EditTextBoldCursor upgrade,
                           boolean active) {
         try {
             String anim = animation.getText().toString().trim();
@@ -1820,8 +1861,16 @@ public class MainActivity extends Activity {
                     "p_animation_type", anim.isEmpty() ? JSONObject.NULL
                             : animationType.getText().toString().trim().isEmpty()
                             ? "tgs" : animationType.getText().toString().trim(),
-                    "p_preview_url", anim.isEmpty() ? JSONObject.NULL : anim,
+                    "p_preview_url", anim.isEmpty() ? JSONObject.NULL
+                            : anim.endsWith(".tgs")
+                            ? anim.substring(0, anim.length() - 4) + ".png" : anim,
                     "p_active", active);
+            String cv = convert.getText().toString().trim();
+            args.put("p_convert_stars", cv.isEmpty() ? JSONObject.NULL
+                    : Long.parseLong(cv));
+            String up = upgrade.getText().toString().trim();
+            args.put("p_upgrade_stars", up.isEmpty() ? JSONObject.NULL
+                    : Long.parseLong(up));
             String s = supply.getText().toString().trim();
             args.put("p_supply", s.isEmpty() ? JSONObject.NULL : Integer.parseInt(s));
             JSONObject draft = obj(
@@ -1831,11 +1880,11 @@ public class MainActivity extends Activity {
                     "stars_price", Long.parseLong(price.getText().toString().trim()),
                     "rarity", rarity.getText().toString().trim().isEmpty()
                             ? "common" : rarity.getText().toString().trim(),
-                    "preview_url", anim, "is_active", active);
+                    "animation_url", anim, "is_active", active);
             confirmPreview(active ? "حفظ ونشر الهدية" : "حفظ الهدية كمسودة",
                     null, giftPreview(draft),
                     active ? "حفظ ونشر للبيع" : "حفظ كمسودة", false,
-                    () -> rpc("admin_upsert_gift_v2", args, (rows, error) ->
+                    () -> rpc("admin_upsert_gift_v3", args, (rows, error) ->
                             runOnUiThread(() -> {
                                 toast(error == null ? "تم حفظ الهدية"
                                         : "رفض السيرفر: " + error);
