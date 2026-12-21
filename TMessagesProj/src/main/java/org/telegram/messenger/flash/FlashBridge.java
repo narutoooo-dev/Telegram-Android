@@ -6930,6 +6930,7 @@ public final class FlashBridge {
                     return;
                 }
                 final int[] remaining = {attached.size()};
+                final boolean hasAnswerMedia = anyAnswerMedia;
                 for (int i = 0; i < attached.size(); i++) {
                     final String key = attachedKeys.get(i);
                     uploadInputMedia(attached.get(i), bucket, prefix,
@@ -6948,7 +6949,7 @@ public final class FlashBridge {
                                 } catch (Exception ignored) {}
                                 if (--remaining[0] == 0) {
                                     try {
-                                        if (anyAnswerMedia) {
+                                        if (hasAnswerMedia) {
                                             media.put("answer_media",
                                                     answerMedia);
                                         }
@@ -7058,6 +7059,7 @@ public final class FlashBridge {
             // previewed as a generic document; and a reference stripped
             // by the local DB round-trip failed the whole send).
             String itemUuid = documentId != 0 ? uuidForLong(documentId) : null;
+            final String refKind = kind;
             if (itemUuid != null) {
                 client().select("sticker_items",
                         "id=eq." + itemUuid + "&select=*",
@@ -7067,7 +7069,7 @@ public final class FlashBridge {
                                         ? rows.optJSONObject(0) : null;
                                 if (item == null
                                         || item.optString("path", "").isEmpty()) {
-                                    referenceFallback(ref, kind, callback);
+                                    referenceFallback(ref, refKind, callback);
                                     return;
                                 }
                                 boolean custom = item.optBoolean(
@@ -7090,7 +7092,7 @@ public final class FlashBridge {
                                 callback.onMedia(media, itemKind);
                             }
                             @Override public void onError(int code, String msg) {
-                                referenceFallback(ref, kind, callback);
+                                referenceFallback(ref, refKind, callback);
                             }
                         });
                 return;
