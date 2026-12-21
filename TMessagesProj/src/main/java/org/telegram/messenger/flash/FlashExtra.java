@@ -26,6 +26,12 @@ final class FlashExtra {
     private FlashExtra() {}
 
     static boolean handle(int account, TLObject request, RequestDelegate cb) {
+        // Themes/colors/icons first: FlashThemes owns chat/app themes,
+        // wallpapers, peer colors, emoji-status/reply/avatar icons and
+        // sticker/custom-emoji pack documents (see FlashThemes doc).
+        // It must precede FlashChats, whose older sticker/emoji
+        // branches returned empty documents and the wrong TL type.
+        if (FlashThemes.handle(request, cb)) return true;
         if (FlashChats.handle(account, request, cb)) return true;
         if (FlashEconomy.handle(account, request, cb)) return true;
 
@@ -318,45 +324,138 @@ final class FlashExtra {
         // ---- News (original TL_feed surfaces) ----
         if (request instanceof TL_feed.TL_feed_getForYou) {
             TL_feed.TL_feed_getForYou req = (TL_feed.TL_feed_getForYou) request;
-            newsFeed("for_you", req.query, req.limit, null, items -> {
-                TL_feed.ForYouFeed res = new TL_feed.ForYouFeed();
-                fillNews(items, (messages, chats, users) -> {
-                    for (TLRPC.Message message : messages) {
-                        TL_feed.TL_feedItemMessage item = new TL_feed.TL_feedItemMessage();
-                        item.message = message;
-                        res.items.add(item);
-                    }
-                    res.chats.addAll(chats);
-                    res.users.addAll(users);
-                    res.recommendation_id = 1;
-                    FlashBridge.ok(cb, res);
+            boolean search = req.query != null && !req.query.trim().isEmpty();
+            newsFeed("for_you", req.query, req.limit, null, null,
+                    req.refresh, null, null, 0, items -> {
+                getSettings("feed", feedJson -> {
+                    TL_feed.ForYouFeed res = new TL_feed.ForYouFeed();
+                    fillNews(items, (messages, chats, users) -> {
+                        // Interest-categories card (original feed item)
+                        // until the user saved a selection; only alongside
+                        // real posts so an empty feed still ends cleanly.
+                        JSONArray selected =
+                                feedJson.optJSONArray("interest_categories");
+                        if (!search && !messages.isEmpty()
+                                && (selected == null || selected.length() == 0)) {
+                            res.items.add(
+                                    new TL_feed.TL_feedItemInterestCategories());
+                        }
+                        // Album posts travel as one feed item group.
+                        int i = 0;
+                        while (i < messages.size()) {
+                            TLRPC.Message message = messages.get(i);
+                            if (message.grouped_id != 0) {
+                                TL_feed.TL_feedItemMessageGroup group =
+                                        new TL_feed.TL_feedItemMessageGroup();
+                                long dialog = dialogIdOf(message);
+                                while (i < messages.size()
+                                        && messages.get(i).grouped_id
+                                                == message.grouped_id
+                                        && dialogIdOf(messages.get(i)) == dialog) {
+                                    group.messages.add(messages.get(i));
+                                    i++;
+                                }
+                                if (group.messages.size() == 1) {
+                                    TL_feed.TL_feedItemMessage item =
+                                            new TL_feed.TL_feedItemMessage();
+                                    item.message = group.messages.get(0);
+                                    res.items.add(item);
+                                } else {
+                                    res.items.add(group);
+                                }
+                            } else {
+                                TL_feed.TL_feedItemMessage item =
+                                        new TL_feed.TL_feedItemMessage();
+                                item.message = message;
+                                res.items.add(item);
+                                i++;
+                            }
+                        }
+                        res.chats.addAll(chats);
+                        res.users.addAll(users);
+                        res.flags |= 1;
+                        res.recommendation_id =
+                                System.currentTimeMillis() / 1000;
+                        FlashBridge.ok(cb, res);
+                    });
                 });
             }, cb);
             return true;
         }
         if (request instanceof TL_feed.TL_feed_getFeed) {
             TL_feed.TL_feed_getFeed req = (TL_feed.TL_feed_getFeed) request;
-            Integer before = req.offset_position == null ? null : req.offset_position.date;
-            newsFeed("added", null, req.limit > 0 ? req.limit : 50, before, items -> {
-                TL_feed.TL_feedMessages res = new TL_feed.TL_feedMessages();
-                fillNews(items, (messages, chats, users) -> {
-                    res.messages.addAll(messages);
-                    res.chats.addAll(chats);
-                    res.users.addAll(users);
-                    res.settings = feedSettings(new JSONObject());
-                    if (!messages.isEmpty()) {
-                        res.max_position = position(messages.get(0));
-                        res.min_position = position(messages.get(messages.size() - 1));
-                        res.read_max_position = res.max_position;
-                        res.flags |= 1 | 2 | 4;
+            // Added sources save rides on this request (original
+            // NewsSettings.saveSources): persist before answering, and
+            // answer with the real saved settings, never defaults that
+            // would overwrite the device's cache.
+            getSettings("feed", feedJson -> {
+                Runnable load = () -> {
+                    Integer before = req.offset_position == null ? null
+                            : req.offset_position.date;
+                    String beforeId = req.offset_position == null ? null
+                            : FlashBridge.uuidForInt(req.offset_position.id);
+                    Boolean excludeArchive = req.settings == null ? null
+                            : req.settings.exclude_archive;
+                    JSONArray filterIds = null;
+                    if (req.settings != null
+                            && req.settings.filter_ids != null) {
+                        filterIds = new JSONArray();
+                        for (Integer id : req.settings.filter_ids) {
+                            filterIds.put(id);
+                        }
                     }
-                    FlashBridge.ok(cb, res);
-                });
-            }, cb);
+                    newsFeed("added", null,
+                            req.limit > 0 ? req.limit : 50, before, beforeId,
+                            false, excludeArchive, filterIds,
+                            Math.max(0, req.add_offset), items -> {
+                        fillNews(items, (messages, chats, users) -> {
+                            TL_feed.TL_feedMessages res =
+                                    new TL_feed.TL_feedMessages();
+                            res.messages.addAll(messages);
+                            res.chats.addAll(chats);
+                            res.users.addAll(users);
+                            res.settings = feedSettings(feedJson);
+                            if (!messages.isEmpty()) {
+                                res.max_position =
+                                        position(messages.get(0));
+                                res.min_position = position(
+                                        messages.get(messages.size() - 1));
+                            }
+                            loadFeedReadPosition(req.filter_id, readPos -> {
+                                if (readPos != null) {
+                                    res.read_max_position = readPos;
+                                } else if (res.max_position != null) {
+                                    res.read_max_position = res.max_position;
+                                }
+                                FlashBridge.ok(cb, res);
+                            });
+                        });
+                    }, cb);
+                };
+                if (req.settings == null) {
+                    load.run();
+                } else {
+                    try {
+                        feedJson.put("exclude_archive",
+                                req.settings.exclude_archive);
+                        if (req.settings.filter_ids != null) {
+                            JSONArray ids = new JSONArray();
+                            for (Integer id : req.settings.filter_ids) {
+                                ids.put(id);
+                            }
+                            feedJson.put("filter_ids", ids);
+                        }
+                        saveSettings("feed", feedJson, load, cb);
+                    } catch (Exception e) {
+                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                }
+            });
             return true;
         }
         if (request instanceof TL_feed.TL_feed_readFeed) {
-            FlashBridge.ok(cb, new TLRPC.TL_updates());
+            TL_feed.TL_feed_readFeed req = (TL_feed.TL_feed_readFeed) request;
+            saveFeedReadPosition(req, cb);
             return true;
         }
         if (request instanceof TL_feed.TL_feed_getSettings) {
@@ -383,6 +482,16 @@ final class FlashExtra {
                 try {
                     if (req.translate_to_lang != null) {
                         json.put("translate_to_lang", req.translate_to_lang);
+                    } else {
+                        // Original semantics: no target = translation off.
+                        json.remove("translate_to_lang");
+                    }
+                    if (req.do_not_translate_langs != null) {
+                        JSONArray skipped = new JSONArray();
+                        for (String lang : req.do_not_translate_langs) {
+                            skipped.put(lang);
+                        }
+                        json.put("do_not_translate_langs", skipped);
                     }
                     saveSettings("feed", json,
                             () -> FlashBridge.ok(cb, feedSettings(json)), cb);
@@ -443,28 +552,27 @@ final class FlashExtra {
                     : ((TL_feed.TL_feed_dislikePost) request).msg_id;
             FlashBridge.peerIds(peer, (authorId, chatId, peerTl) -> {
                 String messageId = FlashBridge.uuidForInt(msgId);
-                if (messageId == null) {
+                if (messageId == null || chatId == null) {
                     FlashBridge.err(cb, 400, "MSG_ID_INVALID");
                     return;
                 }
-                try {
-                    JSONObject row = new JSONObject()
-                            .put("user_id", FlashBridge.client().getUserId())
-                            .put("message_id", messageId)
-                            .put("liked", like);
-                    FlashBridge.client().upsert("feed_post_reactions",
-                            "user_id,message_id", row,
-                            new FlashSupabaseClient.Callback<JSONArray>() {
-                                @Override public void onSuccess(JSONArray rows) {
-                                    FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                // The signal must name a real post of that channel, not
+                // any message id the client happens to hold.
+                FlashBridge.client().select("messages",
+                        "id=eq." + messageId + "&chat_id=eq." + chatId
+                                + "&select=id",
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                if (rows.length() == 0) {
+                                    FlashBridge.err(cb, 400, "MSG_ID_INVALID");
+                                    return;
                                 }
-                                @Override public void onError(int code, String msg) {
-                                    FlashBridge.err(cb, 500, "FLASH_ERROR");
-                                }
-                            });
-                } catch (Exception e) {
-                    FlashBridge.err(cb, 500, "FLASH_ERROR");
-                }
+                                saveFeedReaction(messageId, like, cb);
+                            }
+                            @Override public void onError(int code, String msg) {
+                                FlashBridge.err(cb, 500, "FLASH_ERROR");
+                            }
+                        });
             });
             return true;
         }
@@ -478,32 +586,91 @@ final class FlashExtra {
             TL_feed.TL_feed_getHiddenChannels req =
                     (TL_feed.TL_feed_getHiddenChannels) request;
             FlashBridge.client().select("feed_hidden_channels",
-                    "user_id=eq." + FlashBridge.client().getUserId() + "&select=*",
+                    "user_id=eq." + FlashBridge.client().getUserId()
+                            + "&select=*&order=created_at.desc",
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
-                            TL_feed.HiddenChannels res = new TL_feed.HiddenChannels();
+                            ArrayList<JSONObject> hiddenRows = new ArrayList<>();
                             ArrayList<String> chatIds = new ArrayList<>();
                             for (int i = 0; i < rows.length(); i++) {
                                 JSONObject row = rows.optJSONObject(i);
                                 if (row == null) continue;
-                                TL_feed.HiddenChannel item = new TL_feed.HiddenChannel();
-                                TLRPC.TL_peerChannel peer = new TLRPC.TL_peerChannel();
-                                peer.channel_id = FlashBridge.longId(
-                                        row.optString("chat_id"));
-                                item.peer = peer;
-                                item.hidden_at = (int) FlashBridge.epochSeconds(
-                                        row.optString("created_at", null));
-                                res.items.add(item);
+                                hiddenRows.add(row);
                                 chatIds.add(row.optString("chat_id"));
                             }
-                            res.count = res.items.size();
                             FlashBridge.loadChats(chatIds, chats -> {
-                                res.chats.addAll(chats);
+                                java.util.Map<Long, TLRPC.Chat> byId =
+                                        new java.util.HashMap<>();
+                                for (TLRPC.Chat chat : chats) {
+                                    byId.put(chat.id, chat);
+                                }
+                                String query = req.query == null ? ""
+                                        : req.query.trim().toLowerCase(
+                                                java.util.Locale.ROOT);
+                                ArrayList<JSONObject> matched =
+                                        new ArrayList<>();
+                                for (JSONObject row : hiddenRows) {
+                                    TLRPC.Chat chat = byId.get(FlashBridge
+                                            .longId(row.optString("chat_id")));
+                                    if (chat == null) continue;
+                                    if (!query.isEmpty()
+                                            && !(chat.title != null && chat.title
+                                                    .toLowerCase(java.util
+                                                            .Locale.ROOT)
+                                                    .contains(query))
+                                            && !(chat.username != null
+                                                    && chat.username
+                                                            .toLowerCase(
+                                                                    java.util
+                                                                    .Locale
+                                                                    .ROOT)
+                                                            .contains(query))) {
+                                        continue;
+                                    }
+                                    matched.add(row);
+                                }
+                                int offset = 0;
+                                try {
+                                    offset = Math.max(0, Integer.parseInt(
+                                            req.offset == null
+                                                    || req.offset.isEmpty()
+                                                    ? "0" : req.offset));
+                                } catch (Exception ignored) {}
+                                int limit = req.limit > 0 ? req.limit
+                                        : matched.size();
+                                TL_feed.HiddenChannels res =
+                                        new TL_feed.HiddenChannels();
+                                res.count = matched.size();
+                                int end = Math.min(matched.size(),
+                                        offset + limit);
+                                for (int i = offset; i < end; i++) {
+                                    JSONObject row = matched.get(i);
+                                    TL_feed.HiddenChannel item =
+                                            new TL_feed.HiddenChannel();
+                                    TLRPC.TL_peerChannel peer =
+                                            new TLRPC.TL_peerChannel();
+                                    peer.channel_id = FlashBridge.longId(
+                                            row.optString("chat_id"));
+                                    item.peer = peer;
+                                    item.hidden_at = (int) FlashBridge
+                                            .epochSeconds(row.optString(
+                                                    "created_at", null));
+                                    res.items.add(item);
+                                    TLRPC.Chat chat = byId.get(peer.channel_id);
+                                    if (chat != null
+                                            && !res.chats.contains(chat)) {
+                                        res.chats.add(chat);
+                                    }
+                                }
+                                // Never null: writeString(null) corrupts
+                                // the serialized response.
+                                res.next_offset = end < matched.size()
+                                        ? String.valueOf(end) : "";
                                 FlashBridge.ok(cb, res);
                             });
                         }
                         @Override public void onError(int code, String msg) {
-                            FlashBridge.ok(cb, new TL_feed.HiddenChannels());
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
                         }
                     });
             return true;
@@ -567,16 +734,40 @@ final class FlashExtra {
                 FlashBridge.client().rpc("set_channel_news", args,
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
-                                FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
-                                FlashBridge.loadDialogs(null);
+                                ArrayList<String> ids = new ArrayList<>();
+                                ids.add(chatId);
+                                FlashBridge.loadChats(ids, chats -> {
+                                    TLRPC.TL_updates res =
+                                            new TLRPC.TL_updates();
+                                    for (TLRPC.Chat chat : chats) {
+                                        chat.in_news = req.news;
+                                        chat.left = false;
+                                        res.chats.add(chat);
+                                    }
+                                    res.date = (int) (System
+                                            .currentTimeMillis() / 1000);
+                                    FlashBridge.ok(cb, res);
+                                    FlashBridge.loadDialogs(null);
+                                });
                             }
                             @Override public void onError(int code, String msg) {
-                                FlashBridge.err(cb, 500, "FLASH_ERROR");
+                                FlashBridge.err(cb, 403, msg != null
+                                        && msg.contains("channel_private")
+                                        ? "CHANNEL_PRIVATE" : "FLASH_ERROR");
                             }
                         });
             } catch (Exception e) {
                 FlashBridge.err(cb, 500, "FLASH_ERROR");
             }
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_reportFeedEvents
+                || request instanceof TLRPC.TL_messages_reportReadMetrics) {
+            // Feed view/dwell telemetry: accepted so the original
+            // outbox does not retry for an hour, but not stored on our
+            // server (no telemetry table by design). The signals that
+            // change ranking -- like/dislike/hide -- are stored above.
+            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
             return true;
         }
         if (request instanceof TL_feed.TL_feed_translatePosts) {
@@ -634,7 +825,7 @@ final class FlashExtra {
         }
         if (request instanceof TLRPC.TL_help_getAppConfig) {
             TLRPC.TL_help_appConfig res = new TLRPC.TL_help_appConfig();
-            res.hash = 1;
+            res.hash = 2;
             res.config = appConfigJson();
             FlashBridge.ok(cb, res);
             return true;
@@ -729,11 +920,9 @@ final class FlashExtra {
             });
             return true;
         }
-        if (request instanceof TLRPC.TL_help_getPeerColors
-                || request instanceof TLRPC.TL_help_getPeerProfileColors) {
-            FlashBridge.ok(cb, new TLRPC.TL_help_peerColorsNotModified());
-            return true;
-        }
+        // help.getPeerColors/getPeerProfileColors: FlashThemes serves
+        // the real catalog. The old NotModified answer against an
+        // empty client cache left name/profile colors blank.
         if (request instanceof TLRPC.TL_help_getInviteText) {
             TLRPC.TL_help_inviteText res = new TLRPC.TL_help_inviteText();
             res.message = FlashBridge.profileLinkBase();
@@ -915,9 +1104,25 @@ final class FlashExtra {
                             // flag 4 is phone_calls_available (boolean
                             // field), not notify settings: notify_settings
                             // and settings are unconditional fields.
-                            res.full_user = full;
-                            res.users.add(FlashBridge.toUser(profile, self));
-                            FlashBridge.ok(cb, res);
+                            // Surface the stored 1:1 / Saved Messages
+                            // chat theme + wallpaper (viewer settings)
+                            // so reloads reopen with the applied theme.
+                            String themeKey = self ? "self"
+                                    : "user_" + full.id;
+                            FlashThemes.applyStoredUserTheme(full, themeKey,
+                                    () -> FlashThemes
+                                            .applyStoredUserShareTheme(full,
+                                                    userId, () -> {
+                                                // QR decoration theme:
+                                                // the original QrShare
+                                                // screen reads it from
+                                                // full.share_theme
+                                                res.full_user = full;
+                                                res.users.add(FlashBridge
+                                                        .toUser(profile,
+                                                                self));
+                                                FlashBridge.ok(cb, res);
+                                            }));
                         });
                     }
                     @Override public void onError(int code, String msg) {
@@ -1603,37 +1808,76 @@ final class FlashExtra {
         void onFilled(ArrayList<TLRPC.Message> messages,
                       ArrayList<TLRPC.Chat> chats, ArrayList<TLRPC.User> users);
     }
+    interface FeedPositionCallback {
+        void onPosition(TL_feed.FeedPosition position);
+    }
 
-    private static void newsFeed(String mode, String query, int limit, Integer before,
+    private static long dialogIdOf(TLRPC.Message message) {
+        if (message == null || message.peer_id == null) return 0;
+        if (message.peer_id.channel_id != 0) {
+            return -message.peer_id.channel_id;
+        }
+        if (message.peer_id.chat_id != 0) return -message.peer_id.chat_id;
+        return message.peer_id.user_id;
+    }
+
+    private static void newsFeed(String mode, String query, int limit,
+                                 Integer before, String beforeId,
+                                 boolean refresh, Boolean excludeArchive,
+                                 JSONArray filterIds, int addOffset,
                                  NewsCallback callback, RequestDelegate cb) {
         try {
             JSONObject args = new JSONObject()
                     .put("p_mode", mode)
-                    .put("p_limit", limit > 0 ? Math.min(limit, 100) : 50);
+                    .put("p_limit", limit > 0 ? Math.min(limit, 100) : 50)
+                    .put("p_refresh", refresh)
+                    .put("p_add_offset", Math.max(0, addOffset));
             if (query != null && !query.isEmpty()) args.put("p_query", query);
-            if (before != null && before > 0) {
+            if (beforeId != null && !beforeId.isEmpty()) {
+                args.put("p_before_id", beforeId);
+            } else if (before != null && before > 0) {
                 args.put("p_before", new java.text.SimpleDateFormat(
                         "yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US)
                         .format(new java.util.Date(before * 1000L)));
             }
+            if (excludeArchive != null) {
+                args.put("p_exclude_archive", excludeArchive);
+            }
+            if (filterIds != null) args.put("p_filter_ids", filterIds);
             FlashBridge.client().rpc("get_news_feed", args,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
-                            JSONArray items = rows.length() > 0
-                                    ? rows.optJSONArray(0) : null;
-                            if (items == null && rows.length() > 0) {
-                                // RPC returns jsonb array as single value row.
-                                Object first = rows.opt(0);
-                                if (first instanceof JSONArray) items = (JSONArray) first;
+                            // get_news_feed returns a jsonb array, so
+                            // PostgREST answers with the items array
+                            // itself. The previous code treated rows[0]
+                            // as a nested array and therefore always
+                            // delivered an empty feed ("No more
+                            // headlines") even when posts existed.
+                            JSONArray items = rows;
+                            if (rows.length() == 1
+                                    && rows.opt(0) instanceof JSONArray) {
+                                items = rows.optJSONArray(0);
+                            } else if (rows.length() == 1
+                                    && rows.opt(0) instanceof String) {
+                                try {
+                                    items = new JSONArray(
+                                            (String) rows.opt(0));
+                                } catch (Exception ignored) {
+                                    items = new JSONArray();
+                                }
                             }
-                            callback.onItems(items == null ? new JSONArray() : items);
+                            callback.onItems(items == null
+                                    ? new JSONArray() : items);
                         }
                         @Override public void onError(int code, String msg) {
-                            callback.onItems(new JSONArray());
+                            // A failed load is an error in the original
+                            // screen (retry), not an empty feed. Empty is
+                            // only for truly no posts.
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
                         }
                     });
         } catch (Exception e) {
-            callback.onItems(new JSONArray());
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
         }
     }
 
@@ -1650,7 +1894,19 @@ final class FlashExtra {
             JSONObject chat = item.optJSONObject("chat");
             JSONObject sender = item.optJSONObject("sender");
             if (chat != null && seenChats.add(chat.optString("id"))) {
-                chats.add(FlashBridge.toChat(chat, 0));
+                try {
+                    chat.put("_in_news", item.optBoolean("in_news", false));
+                    chat.put("_left", !item.optBoolean("is_member", false));
+                } catch (Exception ignored) {}
+                chats.add(FlashBridge.toChat(chat,
+                        item.optInt("member_count", 0)));
+                // Cache the peer so realtime posts and opening the
+                // channel from News resolve without a dialog reload.
+                FlashBridge.cachePeer(chat.optString("id"),
+                        chat.optString("type", "channel"),
+                        FlashBridge.peerFor(
+                                chat.optString("type", "channel"),
+                                chat.optString("id"), null));
             }
             if (sender != null && seenUsers.add(sender.optString("id"))) {
                 users.add(FlashBridge.toUser(sender, false));
@@ -1673,18 +1929,150 @@ final class FlashExtra {
         return position;
     }
 
+    private static void saveFeedReaction(String messageId, boolean like,
+                                         RequestDelegate cb) {
+        try {
+            JSONObject row = new JSONObject()
+                    .put("user_id", FlashBridge.client().getUserId())
+                    .put("message_id", messageId)
+                    .put("liked", like);
+            FlashBridge.client().upsert("feed_post_reactions",
+                    "user_id,message_id", row,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static void loadFeedReadPosition(int filterId,
+                                             FeedPositionCallback callback) {
+        String me = FlashBridge.client().getUserId();
+        if (me == null) { callback.onPosition(null); return; }
+        FlashBridge.client().select("feed_read_positions",
+                "user_id=eq." + me + "&filter_id=eq." + filterId
+                        + "&select=*",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject row = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        String chatId = row == null ? null
+                                : row.optString("max_chat_id", null);
+                        String messageId = row == null ? null
+                                : row.optString("max_message_id", null);
+                        if (row == null || chatId == null
+                                || "null".equals(chatId)
+                                || messageId == null
+                                || "null".equals(messageId)) {
+                            callback.onPosition(null);
+                            return;
+                        }
+                        TL_feed.FeedPosition position =
+                                new TL_feed.FeedPosition();
+                        position.date = (int) FlashBridge.epochSeconds(
+                                row.optString("max_date", null));
+                        TLRPC.TL_peerChannel peer =
+                                new TLRPC.TL_peerChannel();
+                        peer.channel_id = FlashBridge.longId(chatId);
+                        position.peer = peer;
+                        position.id = FlashBridge.intId(messageId);
+                        callback.onPosition(position);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        callback.onPosition(null);
+                    }
+                });
+    }
+
+    private static void saveFeedReadPosition(
+            TL_feed.TL_feed_readFeed req, RequestDelegate cb) {
+        String me = FlashBridge.client().getUserId();
+        TL_feed.FeedPosition max = req.max_position;
+        if (me == null || max == null || max.peer == null) {
+            FlashBridge.ok(cb, new TLRPC.TL_updates());
+            return;
+        }
+        String chatId = FlashBridge.uuidForLong(max.peer.channel_id);
+        String messageId = FlashBridge.uuidForInt(max.id);
+        try {
+            JSONObject row = new JSONObject()
+                    .put("user_id", me)
+                    .put("filter_id", req.filter_id)
+                    .put("max_date", new java.text.SimpleDateFormat(
+                            "yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US)
+                            .format(new java.util.Date(max.date * 1000L)));
+            if (chatId != null) row.put("max_chat_id", chatId);
+            if (messageId != null) row.put("max_message_id", messageId);
+            FlashBridge.client().upsert("feed_read_positions",
+                    "user_id,filter_id", row,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            TLRPC.TL_updates res = new TLRPC.TL_updates();
+                            org.telegram.tgnet.tl.TL_update
+                                    .TL_updateReadFeed update =
+                                    new org.telegram.tgnet.tl.TL_update
+                                            .TL_updateReadFeed();
+                            update.filter_id = req.filter_id;
+                            update.max_position = max;
+                            res.updates.add(update);
+                            res.date = (int) (System
+                                    .currentTimeMillis() / 1000);
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
     private static TL_feed.FeedSettings feedSettings(JSONObject json) {
         TL_feed.FeedSettings res = new TL_feed.FeedSettings();
+        if (json == null) json = new JSONObject();
         res.exclude_archive = json.optBoolean("exclude_archive", false);
         res.open_added = json.optBoolean("open_added", false);
-        res.for_you_translate_to_lang = json.optString("translate_to_lang", "");
-        res.for_you_do_not_translate_langs = new ArrayList<>();
         res.filter_ids = new ArrayList<>();
+        JSONArray filterIds = json.optJSONArray("filter_ids");
+        if (filterIds != null) {
+            for (int i = 0; i < filterIds.length(); i++) {
+                res.filter_ids.add(filterIds.optInt(i));
+            }
+        }
+        String translateTo = json.optString("translate_to_lang", "");
+        // Null (not "") is the original "translation off" signal.
+        res.for_you_translate_to_lang = translateTo == null
+                || translateTo.isEmpty() || "null".equals(translateTo)
+                ? null : translateTo;
+        JSONArray skipped = json.optJSONArray("do_not_translate_langs");
+        if (skipped != null) {
+            res.for_you_do_not_translate_langs = new ArrayList<>();
+            for (int i = 0; i < skipped.length(); i++) {
+                res.for_you_do_not_translate_langs.add(skipped.optString(i));
+            }
+        } else {
+            // Null keeps the device's saved list (original semantics).
+            res.for_you_do_not_translate_langs = null;
+        }
         return res;
     }
 
     private static TLRPC.JSONValue appConfigJson() {
         TLRPC.TL_jsonObject res = new TLRPC.TL_jsonObject();
+        // Star gifts run on our server (gifts_catalog + buy_gift_v2).
+        // AppGlobalConfig defaults stargifts_blocked=true and GiftSheet
+        // hides the whole gift catalog while it is true, so our server
+        // must explicitly unblock it or no gift entry point shows gifts.
+        addJsonBool(res, "stargifts_blocked", false);
+        addJsonBool(res, "stars_gifts_enabled", true);
+        addJsonBool(res, "enable_gifts_in_profile", true);
         addJson(res, "chat_read_mark_size_threshold", 100);
         addJson(res, "chat_read_mark_expire_period", 604800);
         addJson(res, "online_cloud_timeout_ms", 300000);
@@ -1721,6 +2109,16 @@ final class FlashExtra {
         addJson(res, "upload_max_fileparts_default", 4000);
         addJson(res, "upload_max_fileparts_premium", 8000);
         return res;
+    }
+
+    private static void addJsonBool(TLRPC.TL_jsonObject object, String key,
+                                    boolean value) {
+        TLRPC.TL_jsonObjectValue item = new TLRPC.TL_jsonObjectValue();
+        item.key = key;
+        TLRPC.TL_jsonBool bool = new TLRPC.TL_jsonBool();
+        bool.value = value;
+        item.value = bool;
+        object.value.add(item);
     }
 
     private static void addJson(TLRPC.TL_jsonObject object, String key, double value) {

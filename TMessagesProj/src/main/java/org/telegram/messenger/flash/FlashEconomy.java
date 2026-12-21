@@ -113,7 +113,36 @@ final class FlashEconomy {
             return true;
         }
         if (request instanceof TL_stars.getSavedStarGift) {
-            savedStarGifts(null, cb);
+            savedStarGiftByInputs((TL_stars.getSavedStarGift) request, cb);
+            return true;
+        }
+        if (request instanceof TL_stars.getUniqueStarGift) {
+            uniqueStarGift((TL_stars.getUniqueStarGift) request, cb);
+            return true;
+        }
+        if (request instanceof TL_stars.getResaleStarGifts
+                || request instanceof TL_stars.getResaleStarGiftsMerged) {
+            // No resale market on our server yet: honest empty list so
+            // the original market/collectible tabs finish loading
+            // instead of erroring. Catalog gifts are bought from the
+            // gift store (getStarGifts), not faked as resale lots.
+            TL_stars.resaleStarGifts res = new TL_stars.resaleStarGifts();
+            res.count = 0;
+            res.next_offset = "";
+            FlashBridge.ok(cb, res);
+            return true;
+        }
+        if (request instanceof TL_stars.getStarGiftCollections) {
+            // No gift collections on our server yet: honest empty list.
+            FlashBridge.ok(cb, new TL_stars.TL_starGiftCollections());
+            return true;
+        }
+        if (request instanceof TL_stars.checkCanSendGift) {
+            FlashBridge.ok(cb, new TL_stars.checkCanSendGiftResultOk());
+            return true;
+        }
+        if (request instanceof TL_stars.getStarGiftUpgradePreview) {
+            upgradePreview((TL_stars.getStarGiftUpgradePreview) request, cb);
             return true;
         }
         if (request instanceof TL_stars.saveStarGift
@@ -234,6 +263,11 @@ final class FlashEconomy {
         if (!row.isNull("upgrade_stars")) {
             gift.can_upgrade = true;
             gift.upgrade_stars = row.optLong("upgrade_stars", 0);
+            // Upgraded copies can be worn on the profile/name, which is
+            // what peer_color_available means to the original screens.
+            // availability_resale stays 0: there are no resale listings,
+            // so the store never duplicates a gift as a resale lot.
+            gift.peer_color_available = true;
         }
         if (!row.isNull("supply_total")) {
             int stock = row.optInt("supply_total", 0);
@@ -313,6 +347,165 @@ final class FlashEconomy {
                 });
     }
 
+    /** One owned gift row (+ its catalog row) as an original SavedStarGift. */
+    private static TL_stars.TL_savedStarGift toSavedGift(JSONObject row) {
+        JSONObject catalog = row.optJSONObject("gifts_catalog");
+        TL_stars.TL_savedStarGift saved = new TL_stars.TL_savedStarGift();
+        saved.date = (int) FlashBridge.epochSeconds(
+                row.optString("created_at", null));
+        boolean collectible = !row.isNull("serial_number");
+        if (collectible && catalog != null) {
+            saved.gift = toUniqueGift(row, catalog);
+        } else if (catalog != null) {
+            TL_stars.TL_starGift gift = toStarGift(catalog);
+            // A plain owned gift is addressed by saved_id, never by slug:
+            // getInputStarGift prefers slug when present, and the catalog
+            // slug alone does not identify this ownership row.
+            gift.slug = "";
+            saved.gift = gift;
+        } else {
+            saved.gift = new TL_stars.TL_starGift();
+            saved.gift.sticker = emptyDocument();
+            saved.gift.title = "";
+            saved.gift.slug = "";
+        }
+        saved.saved_id = FlashBridge.longId(row.optString("id"));
+        saved.flags |= 1 << 11; // saved_id present
+        boolean hidden = row.optBoolean("name_hidden", false);
+        saved.name_hidden = hidden;
+        if (hidden) saved.flags |= 1;
+        String from = row.optString("acquired_from", "");
+        if (!hidden && !from.isEmpty() && !"null".equals(from)) {
+            TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
+            peer.user_id = FlashBridge.longId(from);
+            saved.from_id = peer;
+            saved.flags |= 2;
+        }
+        String message = row.optString("message", "");
+        if (!message.isEmpty() && !"null".equals(message)) {
+            TLRPC.TL_textWithEntities text = new TLRPC.TL_textWithEntities();
+            text.text = message;
+            saved.message = text;
+            saved.flags |= 4;
+        }
+        saved.unsaved = !row.optBoolean("is_displayed", true);
+        if (saved.unsaved) saved.flags |= 1 << 5;
+        if (collectible) {
+            saved.gift_num = row.optInt("serial_number", 0);
+            saved.flags |= 1 << 19;
+            // Transferring our collectibles costs no Stars.
+            saved.transfer_stars = 0;
+            saved.flags |= 1 << 8;
+        } else if (catalog != null && !catalog.isNull("convert_stars")) {
+            saved.convert_stars = catalog.optLong("convert_stars", 0);
+            saved.flags |= 16;
+        }
+        if (!collectible && catalog != null
+                && !catalog.isNull("upgrade_stars")) {
+            saved.can_upgrade = true;
+            saved.flags |= 1 << 10;
+            saved.upgrade_stars = catalog.optLong("upgrade_stars", 0);
+            saved.flags |= 1 << 6;
+        }
+        return saved;
+    }
+
+    /**
+     * An upgraded (serial-numbered) owned gift as an original unique
+     * collectible. Without this the profile/name color picker and the
+     * gift store "Mine" tab, which only list TL_starGiftUnique, could
+     * never show an upgraded gift. Slug is "<catalog slug>-<serial>".
+     */
+    // Package-private: FlashThemes rebuilds the QR share-theme gift
+    // from the same mapping, so the tile, the profile and the QR
+    // backdrop can never disagree about one collectible.
+    static TL_stars.TL_starGiftUnique toUniqueGift(
+            JSONObject own, JSONObject catalog) {
+        TL_stars.TL_starGiftUnique gift = new TL_stars.TL_starGiftUnique();
+        gift.id = FlashBridge.longId(own.optString("id"));
+        gift.gift_id = FlashBridge.longId(catalog.optString("id"));
+        gift.title = catalog.optString("name", "");
+        int serial = own.optInt("serial_number", 0);
+        gift.num = serial;
+        gift.slug = catalog.optString("slug", "") + "-" + serial;
+        gift.stars = catalog.optLong("stars_price", 0);
+        gift.limited = true;
+        gift.peer_color_available = true;
+        gift.availability_issued = catalog.optInt("supply_minted", 0);
+        gift.availability_total = catalog.optInt("supply_total", 0);
+        gift.availability_remains = Math.max(0,
+                gift.availability_total - gift.availability_issued);
+        gift.sticker = giftDocument(catalog);
+        String owner = own.optString("owner_id", "");
+        if (!owner.isEmpty() && !"null".equals(owner)) {
+            TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
+            peer.user_id = FlashBridge.longId(owner);
+            gift.owner_id = peer;
+            gift.flags |= 1; // owner_id present
+        }
+        TL_stars.starGiftAttributeModel model =
+                new TL_stars.starGiftAttributeModel();
+        model.name = gift.title;
+        model.document = gift.sticker;
+        TL_stars.TL_starGiftAttributeRarity rarity =
+                new TL_stars.TL_starGiftAttributeRarity();
+        String r = catalog.optString("rarity", "common");
+        rarity.permille = "legendary".equals(r) ? 10
+                : "epic".equals(r) ? 50
+                : "rare".equals(r) ? 200 : 1000;
+        model.rarity = rarity;
+        gift.attributes.add(model);
+        // Backdrop + pattern, without which a collectible styles
+        // nothing: the QR sheet fell back to grey with no floating
+        // symbols, and profile/name colour had no colours to take.
+        // The backdrop is one of the original share-theme palette
+        // entries, chosen deterministically by catalog slug (same
+        // gift, same colours, every device); the pattern symbol is
+        // the gift's own animation, as its model is.
+        TLRPC.TL_shareThemeBackdropOption backdrop =
+                FlashThemes.shareBackdropFor(catalog.optString("slug", ""));
+        TL_stars.starGiftAttributeBackdrop backdropAttr =
+                new TL_stars.starGiftAttributeBackdrop();
+        backdropAttr.name = backdrop.name;
+        backdropAttr.backdrop_id = backdrop.backdrop_id;
+        backdropAttr.center_color = backdrop.center_color;
+        backdropAttr.edge_color = backdrop.edge_color;
+        backdropAttr.pattern_color = backdrop.pattern_color;
+        backdropAttr.text_color = backdrop.text_color;
+        backdropAttr.rarity = rarity;
+        gift.attributes.add(backdropAttr);
+        TL_stars.starGiftAttributePattern pattern =
+                new TL_stars.starGiftAttributePattern();
+        pattern.name = gift.title;
+        pattern.document = gift.sticker;
+        pattern.rarity = rarity;
+        gift.attributes.add(pattern);
+        return gift;
+    }
+
+    /** Original getSavedStarGifts category of one owned row. */
+    private static boolean savedGiftExcluded(TL_stars.getSavedStarGifts req,
+                                             JSONObject row) {
+        if (req == null) return false;
+        JSONObject catalog = row.optJSONObject("gifts_catalog");
+        boolean unique = !row.isNull("serial_number");
+        boolean upgradable = !unique && catalog != null
+                && !catalog.isNull("upgrade_stars");
+        boolean limited = !unique && !upgradable && catalog != null
+                && !catalog.isNull("supply_total");
+        boolean unlimited = !unique && !upgradable && !limited;
+        if (unique && req.exclude_unique) return true;
+        if (upgradable && req.exclude_upgradable) return true;
+        if (limited && req.exclude_unupgradable) return true;
+        if (unlimited && req.exclude_unlimited) return true;
+        // Only upgraded collectibles can color a profile/name.
+        if (req.peer_color_available && !unique) return true;
+        boolean displayed = row.optBoolean("is_displayed", true);
+        if (displayed && req.exclude_saved) return true;
+        if (!displayed && req.exclude_unsaved) return true;
+        return false;
+    }
+
     private static void savedStarGifts(TL_stars.getSavedStarGifts req,
                                        RequestDelegate cb) {
         String me = FlashBridge.client().getUserId();
@@ -333,60 +526,13 @@ final class FlashEconomy {
                     @Override public void onSuccess(JSONArray rows) {
                         TL_stars.TL_payments_savedStarGifts res =
                                 new TL_stars.TL_payments_savedStarGifts();
-                        res.count = rows.length();
                         for (int i = 0; i < rows.length(); i++) {
                             JSONObject row = rows.optJSONObject(i);
-                            if (row == null) continue;
-                            JSONObject catalog = row.optJSONObject("gifts_catalog");
-                            TL_stars.TL_savedStarGift saved =
-                                    new TL_stars.TL_savedStarGift();
-                            saved.date = (int) FlashBridge.epochSeconds(
-                                    row.optString("created_at", null));
-                            saved.gift = catalog == null
-                                    ? new TL_stars.TL_starGift() : toStarGift(catalog);
-                            saved.saved_id = FlashBridge.longId(row.optString("id"));
-                            saved.flags |= 1 << 11; // saved_id present
-                            boolean hidden = row.optBoolean("name_hidden", false);
-                            saved.name_hidden = hidden;
-                            if (hidden) saved.flags |= 1;
-                            String from = row.optString("acquired_from", "");
-                            if (!hidden && !from.isEmpty()
-                                    && !"null".equals(from)) {
-                                TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
-                                peer.user_id = FlashBridge.longId(from);
-                                saved.from_id = peer;
-                                saved.flags |= 2;
-                            }
-                            String message = row.optString("message", "");
-                            if (!message.isEmpty() && !"null".equals(message)) {
-                                TLRPC.TL_textWithEntities text =
-                                        new TLRPC.TL_textWithEntities();
-                                text.text = message;
-                                saved.message = text;
-                                saved.flags |= 4;
-                            }
-                            saved.unsaved = !row.optBoolean("is_displayed", true);
-                            if (saved.unsaved) saved.flags |= 1 << 5;
-                            boolean collectible = !row.isNull("serial_number");
-                            if (collectible) {
-                                saved.gift_num = row.optInt("serial_number", 0);
-                                saved.flags |= 1 << 19;
-                            } else if (catalog != null
-                                    && !catalog.isNull("convert_stars")) {
-                                saved.convert_stars =
-                                        catalog.optLong("convert_stars", 0);
-                                saved.flags |= 16;
-                            }
-                            if (!collectible && catalog != null
-                                    && !catalog.isNull("upgrade_stars")) {
-                                saved.can_upgrade = true;
-                                saved.flags |= 1 << 10;
-                                saved.upgrade_stars =
-                                        catalog.optLong("upgrade_stars", 0);
-                                saved.flags |= 1 << 6;
-                            }
-                            res.gifts.add(saved);
+                            if (row == null
+                                    || savedGiftExcluded(req, row)) continue;
+                            res.gifts.add(toSavedGift(row));
                         }
+                        res.count = res.gifts.size();
                         FlashBridge.ok(cb, res);
                     }
                     @Override public void onError(int code, String msg) {
@@ -395,15 +541,215 @@ final class FlashEconomy {
                 });
     }
 
-    /** Ownership UUID behind an original InputSavedStarGift, or null. */
+    /** getSavedStarGift: the exact owned rows behind the given inputs. */
+    private static void savedStarGiftByInputs(TL_stars.getSavedStarGift req,
+                                              RequestDelegate cb) {
+        ArrayList<String> uuids = new ArrayList<>();
+        resolveOwnerships(req.stargift, 0, uuids, () -> {
+            if (uuids.isEmpty()) {
+                FlashBridge.ok(cb, new TL_stars.TL_payments_savedStarGifts());
+                return;
+            }
+            StringBuilder in = new StringBuilder();
+            for (String uuid : uuids) {
+                if (in.length() > 0) in.append(',');
+                in.append(uuid);
+            }
+            FlashBridge.client().select("gift_ownership",
+                    "id=in.(" + in + ")&status=eq.owned"
+                            + "&select=*,gifts_catalog(*)",
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            TL_stars.TL_payments_savedStarGifts res =
+                                    new TL_stars.TL_payments_savedStarGifts();
+                            for (int i = 0; i < rows.length(); i++) {
+                                JSONObject row = rows.optJSONObject(i);
+                                if (row != null) res.gifts.add(toSavedGift(row));
+                            }
+                            res.count = res.gifts.size();
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.ok(cb,
+                                    new TL_stars.TL_payments_savedStarGifts());
+                        }
+                    });
+        });
+    }
+
+    /** getUniqueStarGift by "<catalog slug>-<serial>". */
+    private static void uniqueStarGift(TL_stars.getUniqueStarGift req,
+                                       RequestDelegate cb) {
+        String[] parts = parseUniqueSlug(req.slug);
+        if (parts == null) {
+            FlashBridge.err(cb, 400, "STARGIFT_NOT_FOUND");
+            return;
+        }
+        FlashBridge.client().select("gift_ownership",
+                "serial_number=eq." + parts[1] + "&status=eq.owned"
+                        + "&gifts_catalog.slug=eq." + parts[0]
+                        + "&select=*,gifts_catalog!inner(*)",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject row = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        JSONObject catalog = row == null ? null
+                                : row.optJSONObject("gifts_catalog");
+                        if (row == null || catalog == null) {
+                            FlashBridge.err(cb, 400, "STARGIFT_NOT_FOUND");
+                            return;
+                        }
+                        TL_stars.TL_payments_uniqueStarGift res =
+                                new TL_stars.TL_payments_uniqueStarGift();
+                        res.gift = toUniqueGift(row, catalog);
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        FlashBridge.err(cb, 400, "STARGIFT_NOT_FOUND");
+                    }
+                });
+    }
+
+    /** Upgrade preview: sample model + the catalog upgrade price. */
+    private static void upgradePreview(TL_stars.getStarGiftUpgradePreview req,
+                                       RequestDelegate cb) {
+        String giftUuid = FlashBridge.uuidForLong(req.gift_id);
+        if (giftUuid == null) {
+            FlashBridge.ok(cb, new TL_stars.starGiftUpgradePreview());
+            return;
+        }
+        FlashBridge.client().select("gifts_catalog",
+                "id=eq." + giftUuid + "&select=*",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        TL_stars.starGiftUpgradePreview res =
+                                new TL_stars.starGiftUpgradePreview();
+                        JSONObject row = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        if (row != null && !row.isNull("upgrade_stars")) {
+                            TL_stars.starGiftAttributeModel model =
+                                    new TL_stars.starGiftAttributeModel();
+                            model.name = row.optString("name", "");
+                            model.document = giftDocument(row);
+                            TL_stars.TL_starGiftAttributeRarity rarity =
+                                    new TL_stars.TL_starGiftAttributeRarity();
+                            rarity.permille = 1000;
+                            model.rarity = rarity;
+                            res.sample_attributes.add(model);
+                            // preview the colours/symbols the upgraded
+                            // collectible will actually wear (QR/profile)
+                            TLRPC.TL_shareThemeBackdropOption backdrop =
+                                    FlashThemes.shareBackdropFor(
+                                            row.optString("slug", ""));
+                            TL_stars.starGiftAttributeBackdrop backdropAttr =
+                                    new TL_stars.starGiftAttributeBackdrop();
+                            backdropAttr.name = backdrop.name;
+                            backdropAttr.backdrop_id = backdrop.backdrop_id;
+                            backdropAttr.center_color = backdrop.center_color;
+                            backdropAttr.edge_color = backdrop.edge_color;
+                            backdropAttr.pattern_color = backdrop.pattern_color;
+                            backdropAttr.text_color = backdrop.text_color;
+                            backdropAttr.rarity = rarity;
+                            res.sample_attributes.add(backdropAttr);
+                            TL_stars.starGiftAttributePattern pattern =
+                                    new TL_stars.starGiftAttributePattern();
+                            pattern.name = model.name;
+                            pattern.document = model.document;
+                            pattern.rarity = rarity;
+                            res.sample_attributes.add(pattern);
+                            TL_stars.StarGiftUpgradePrice price =
+                                    new TL_stars.StarGiftUpgradePrice();
+                            price.date = (int) (System.currentTimeMillis()
+                                    / 1000);
+                            price.upgrade_stars =
+                                    row.optLong("upgrade_stars", 0);
+                            res.prices.add(price);
+                        }
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        FlashBridge.ok(cb,
+                                new TL_stars.starGiftUpgradePreview());
+                    }
+                });
+    }
+
+    /** Ownership UUID behind a saved_id input, or null (slug needs a query). */
     private static String ownershipUuid(TL_stars.InputSavedStarGift input) {
         if (input instanceof TL_stars.TL_inputSavedStarGiftChat) {
             return FlashBridge.uuidForLong(
                     ((TL_stars.TL_inputSavedStarGiftChat) input).saved_id);
         }
-        // TL_inputSavedStarGiftUser (msg_id) / Slug (unique gifts) have
-        // no server row yet: gift service messages are not created.
         return null;
+    }
+
+    /** "<catalog slug>-<serial>" -> {slug, serial}, or null. */
+    private static String[] parseUniqueSlug(String slug) {
+        if (slug == null) return null;
+        int dash = slug.lastIndexOf('-');
+        if (dash <= 0 || dash == slug.length() - 1) return null;
+        String serial = slug.substring(dash + 1);
+        for (int i = 0; i < serial.length(); i++) {
+            if (!Character.isDigit(serial.charAt(i))) return null;
+        }
+        return new String[]{slug.substring(0, dash), serial};
+    }
+
+    interface UuidCallback {
+        void run(String uuid);
+    }
+
+    /**
+     * Ownership UUID behind any original InputSavedStarGift: saved_id
+     * inputs resolve locally, unique-gift slug inputs resolve through
+     * gift_ownership + catalog slug/serial. TL_inputSavedStarGiftUser
+     * (msg_id) has no server row yet: gift service messages are not
+     * created, so it resolves to null.
+     */
+    private static void resolveOwnership(TL_stars.InputSavedStarGift input,
+                                         UuidCallback callback) {
+        String sync = ownershipUuid(input);
+        if (sync != null) {
+            callback.run(sync);
+            return;
+        }
+        if (input instanceof TL_stars.TL_inputSavedStarGiftSlug) {
+            String[] parts = parseUniqueSlug(
+                    ((TL_stars.TL_inputSavedStarGiftSlug) input).slug);
+            if (parts != null) {
+                FlashBridge.client().select("gift_ownership",
+                        "serial_number=eq." + parts[1] + "&status=eq.owned"
+                                + "&gifts_catalog.slug=eq." + parts[0]
+                                + "&select=id,gifts_catalog!inner(slug)",
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                JSONObject row = rows.length() > 0
+                                        ? rows.optJSONObject(0) : null;
+                                callback.run(row == null ? null
+                                        : row.optString("id", null));
+                            }
+                            @Override public void onError(int code,
+                                                          String msg) {
+                                callback.run(null);
+                            }
+                        });
+                return;
+            }
+        }
+        callback.run(null);
+    }
+
+    private static void resolveOwnerships(
+            ArrayList<TL_stars.InputSavedStarGift> inputs, int index,
+            ArrayList<String> out, Runnable done) {
+        if (inputs == null || index >= inputs.size()) {
+            done.run();
+            return;
+        }
+        resolveOwnership(inputs.get(index), uuid -> {
+            if (uuid != null && !uuid.isEmpty()) out.add(uuid);
+            resolveOwnerships(inputs, index + 1, out, done);
+        });
     }
 
     private static void giftRpc(String fn, JSONObject args,
@@ -433,49 +779,63 @@ final class FlashEconomy {
 
     private static void giftAction(TLObject request, RequestDelegate cb) {
         try {
+            final TL_stars.InputSavedStarGift input;
+            final String fn;
+            final boolean boolResult;
             if (request instanceof TL_stars.saveStarGift) {
-                TL_stars.saveStarGift req = (TL_stars.saveStarGift) request;
-                String own = ownershipUuid(req.stargift);
-                if (own == null) { FlashBridge.err(cb, 400, "GIFT_NOT_FOUND"); return; }
-                giftRpc("set_gift_displayed", new JSONObject()
-                        .put("p_ownership", own)
-                        .put("p_displayed", !req.unsave), true, cb);
+                input = ((TL_stars.saveStarGift) request).stargift;
+                fn = "set_gift_displayed";
+                boolResult = true;
             } else if (request instanceof TL_stars.convertStarGift) {
-                String own = ownershipUuid(
-                        ((TL_stars.convertStarGift) request).stargift);
-                if (own == null) { FlashBridge.err(cb, 400, "GIFT_NOT_FOUND"); return; }
-                giftRpc("convert_gift", new JSONObject()
-                        .put("p_ownership", own), true, cb);
+                input = ((TL_stars.convertStarGift) request).stargift;
+                fn = "convert_gift";
+                boolResult = true;
             } else if (request instanceof TL_stars.deleteStarGift) {
-                String own = ownershipUuid(
-                        ((TL_stars.deleteStarGift) request).stargift);
-                if (own == null) { FlashBridge.err(cb, 400, "GIFT_NOT_FOUND"); return; }
-                giftRpc("delete_gift", new JSONObject()
-                        .put("p_ownership", own), true, cb);
+                input = ((TL_stars.deleteStarGift) request).stargift;
+                fn = "delete_gift";
+                boolResult = true;
             } else if (request instanceof TL_stars.upgradeStarGift) {
-                String own = ownershipUuid(
-                        ((TL_stars.upgradeStarGift) request).stargift);
-                if (own == null) { FlashBridge.err(cb, 400, "GIFT_NOT_FOUND"); return; }
-                giftRpc("upgrade_gift", new JSONObject()
-                        .put("p_ownership", own), false, cb);
+                input = ((TL_stars.upgradeStarGift) request).stargift;
+                fn = "upgrade_gift";
+                boolResult = false;
             } else if (request instanceof TL_stars.transferStarGift) {
-                TL_stars.transferStarGift req =
-                        (TL_stars.transferStarGift) request;
-                String own = ownershipUuid(req.stargift);
-                String to = req.to_id instanceof TLRPC.TL_inputPeerUser
-                        ? FlashBridge.uuidForLong(
-                                ((TLRPC.TL_inputPeerUser) req.to_id).user_id)
-                        : null;
-                if (own == null || to == null) {
+                input = ((TL_stars.transferStarGift) request).stargift;
+                fn = "transfer_gift";
+                boolResult = false;
+            } else {
+                FlashBridge.err(cb, 403, "GIFT_ACTION_UNAVAILABLE");
+                return;
+            }
+            resolveOwnership(input, own -> {
+                if (own == null) {
                     FlashBridge.err(cb, 400, "GIFT_NOT_FOUND");
                     return;
                 }
-                giftRpc("transfer_gift", new JSONObject()
-                        .put("p_ownership", own)
-                        .put("p_recipient", to), false, cb);
-            } else {
-                FlashBridge.err(cb, 403, "GIFT_ACTION_UNAVAILABLE");
-            }
+                try {
+                    JSONObject args = new JSONObject()
+                            .put("p_ownership", own);
+                    if (request instanceof TL_stars.saveStarGift) {
+                        args.put("p_displayed",
+                                !((TL_stars.saveStarGift) request).unsave);
+                    } else if (request instanceof TL_stars.transferStarGift) {
+                        TL_stars.transferStarGift req =
+                                (TL_stars.transferStarGift) request;
+                        String to = req.to_id instanceof TLRPC.TL_inputPeerUser
+                                ? FlashBridge.uuidForLong(
+                                        ((TLRPC.TL_inputPeerUser) req.to_id)
+                                                .user_id)
+                                : null;
+                        if (to == null) {
+                            FlashBridge.err(cb, 400, "GIFT_NOT_FOUND");
+                            return;
+                        }
+                        args.put("p_recipient", to);
+                    }
+                    giftRpc(fn, args, boolResult, cb);
+                } catch (Exception e) {
+                    FlashBridge.err(cb, 500, "FLASH_ERROR");
+                }
+            });
         } catch (Exception e) {
             FlashBridge.err(cb, 500, "FLASH_ERROR");
         }
@@ -563,30 +923,44 @@ final class FlashEconomy {
                         });
             } else if (req.invoice
                     instanceof TLRPC.TL_inputInvoiceStarGiftUpgrade) {
-                String own = ownershipUuid(((TLRPC.TL_inputInvoiceStarGiftUpgrade)
-                        req.invoice).stargift);
-                if (own == null) {
-                    FlashBridge.err(cb, 400, "GIFT_NOT_FOUND");
-                    return;
-                }
-                giftRpc("upgrade_gift", new JSONObject()
-                        .put("p_ownership", own), false, cb);
+                resolveOwnership(((TLRPC.TL_inputInvoiceStarGiftUpgrade)
+                        req.invoice).stargift, own -> {
+                    if (own == null) {
+                        FlashBridge.err(cb, 400, "GIFT_NOT_FOUND");
+                        return;
+                    }
+                    try {
+                        giftRpc("upgrade_gift", new JSONObject()
+                                .put("p_ownership", own), false, cb);
+                    } catch (Exception e) {
+                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                });
             } else if (req.invoice
                     instanceof TLRPC.TL_inputInvoiceStarGiftTransfer) {
                 TLRPC.TL_inputInvoiceStarGiftTransfer invoice =
                         (TLRPC.TL_inputInvoiceStarGiftTransfer) req.invoice;
-                String own = ownershipUuid(invoice.stargift);
                 String to = invoice.to_id instanceof TLRPC.TL_inputPeerUser
                         ? FlashBridge.uuidForLong(
                                 ((TLRPC.TL_inputPeerUser) invoice.to_id).user_id)
                         : null;
-                if (own == null || to == null) {
+                if (to == null) {
                     FlashBridge.err(cb, 400, "GIFT_NOT_FOUND");
                     return;
                 }
-                giftRpc("transfer_gift", new JSONObject()
-                        .put("p_ownership", own)
-                        .put("p_recipient", to), false, cb);
+                resolveOwnership(invoice.stargift, own -> {
+                    if (own == null) {
+                        FlashBridge.err(cb, 400, "GIFT_NOT_FOUND");
+                        return;
+                    }
+                    try {
+                        giftRpc("transfer_gift", new JSONObject()
+                                .put("p_ownership", own)
+                                .put("p_recipient", to), false, cb);
+                    } catch (Exception e) {
+                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                });
             } else {
                 // Stars top-up / premium gift-code invoices are real-money
                 // purchases: never faked, webhook activation only (v22).
@@ -1022,3 +1396,4 @@ final class FlashEconomy {
         FlashCalls.realtimeCall(record);
     }
 }
+

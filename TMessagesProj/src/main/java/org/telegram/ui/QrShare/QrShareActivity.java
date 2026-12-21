@@ -238,11 +238,10 @@ public class QrShareActivity extends BaseFragment {
         presentFragment(new org.telegram.ui.PremiumPreviewFragment("qr_emoji"));
     }
 
-    /** "Browse Gifts" of the empty gifts layer: the gift store for oneself (collectibles are bought from there). */
+    /** "Browse Gifts" of the empty gifts layer: the gift store for oneself, on its All tab. */
     private void openGiftStore() {
         if (getParentActivity() == null) return;
         final org.telegram.ui.Gifts.GiftSheet sheet = new org.telegram.ui.Gifts.GiftSheet(getParentActivity(), currentAccount, getUserConfig().getClientUserId(), null);
-        sheet.setBrowseCollectibles();
         sheet.show();
     }
 
@@ -1163,3 +1162,4 @@ public class QrShareActivity extends BaseFragment {
         if (view != null) view.release();
     }
 }
+

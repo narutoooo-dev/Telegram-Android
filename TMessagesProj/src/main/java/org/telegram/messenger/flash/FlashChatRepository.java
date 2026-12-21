@@ -60,7 +60,12 @@ public final class FlashChatRepository {
                     .put("p_text", text == null ? "" : text)
                     .put("p_kind", kind)
                     .put("p_media", media == null ? new JSONObject() : media)
-                    .put("p_client_msg_id", UUID.randomUUID().toString());
+                    .put("p_client_msg_id", UUID.randomUUID().toString())
+                    // p_silent exists only on the 11-arg send_message
+                    // overload; without it PostgREST sees two matching
+                    // overloads (v3 7-arg + v18 11-arg) and the call is
+                    // ambiguous.
+                    .put("p_silent", false);
             if (replyToId != null) args.put("p_reply_to", replyToId);
             if (threadRootId != null) args.put("p_thread_root", threadRootId);
             client.rpc("send_message", args, cb);

@@ -21,6 +21,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
 
+import androidx.annotation.Nullable;
+
 import org.telegram.messenger.AccountInstance;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
@@ -203,12 +205,38 @@ public class Browser {
         return url.matches("^(https" + (forceHttps ? "" : "?") + "://)?(te\\.?legra\\.ph|graph\\.org)(/.*|$)"); // telegra.ph, te.legra.ph, graph.org
     }
 
+    /** Our own profile-link host (FlashBridge.profileLinkBase); QR codes encode it. */
+    public static boolean isFlashLinkHost(@Nullable String host) {
+        if (host == null) {
+            return false;
+        }
+        if ("flash.deltadev.me".equalsIgnoreCase(host)) {
+            return true;
+        }
+        try {
+            // the server-configured prefix, once the help config has loaded
+            return host.equalsIgnoreCase(
+                MessagesController.getInstance(UserConfig.selectedAccount).linkPrefix);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     public static String extractUsername(String link) {
         if (link == null || TextUtils.isEmpty(link)) {
             return null;
         }
         if (link.startsWith("@")) {
             return link.substring(1);
+        }
+        // our QR / profile links: https://flash.deltadev.me/<username>
+        // (exact case kept; resolution on our server is case-insensitive)
+        final String flash = flashLinkPath(link);
+        if (flash != null) {
+            final String name = flash.split("[/?#]")[0];
+            return TextUtils.isEmpty(name) || name.startsWith("+")
+                || "contact".equals(name) || "joinchat".equals(name)
+                || "s".equals(name) ? null : name;
         }
         if (link.startsWith("t.me/")) {
             return link.substring(5);
@@ -224,6 +252,22 @@ public class Browser {
             return prefixMatcher.group(1);
         }
         return null;
+    }
+
+    /** The path of one of our links, or null when the link is not ours. */
+    @Nullable
+    private static String flashLinkPath(String link) {
+        String rest = link;
+        if (rest.startsWith("https://")) {
+            rest = rest.substring(8);
+        } else if (rest.startsWith("http://")) {
+            rest = rest.substring(7);
+        }
+        final int slash = rest.indexOf('/');
+        if (slash < 0 || !isFlashLinkHost(rest.substring(0, slash))) {
+            return null;
+        }
+        return rest.substring(slash + 1);
     }
 
     public static boolean urlMustNotHaveConfirmation(String url) {
@@ -809,7 +853,9 @@ public class Browser {
                 }
                 return true;
             }
-        } else if ("telegram.me".equals(host) || "t.me".equals(host)) {
+        } else if ("telegram.me".equals(host) || "t.me".equals(host) || isFlashLinkHost(host)) {
+            // our own links open in-app (profile/chat/invite), never in a
+            // browser: a scanned QR must land on that profile here
             String path = uri.getPath();
             if (path != null && path.length() > 1) {
                 if (all) {
@@ -1004,3 +1050,4 @@ public class Browser {
     }
 
 }
+

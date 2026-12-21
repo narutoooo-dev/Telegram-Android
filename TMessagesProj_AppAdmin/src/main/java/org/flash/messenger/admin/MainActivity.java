@@ -240,6 +240,115 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
     }
 
+    /** Server/PostgREST errors are NEVER shown raw (no JSON, no SQLSTATE,
+     *  no P0001). Every known code maps to a friendly Fusha reason; the
+     *  fallback is generic. */
+    private String friendlyError(String raw) {
+        String e = raw == null ? "" : raw;
+        try {
+            if (e.trim().startsWith("{")) {
+                String m = new JSONObject(e).optString("message", "");
+                if (!m.isEmpty()) e = m;
+            }
+        } catch (Exception ignored) {}
+        String[][] map = {
+            {"bad_username", "اليوزرنيم غير صحيح: من 5 إلى 32 حرفًا، يبدأ بحرف إنجليزي صغير، وبعده حروف صغيرة أو أرقام أو شرطة سفلية."},
+            {"username_in_use", "هذا اليوزرنيم مستخدم بالفعل."},
+            {"username_taken", "هذا اليوزرنيم مستخدم بالفعل."},
+            {"username_owned", "هذا اليوزرنيم مملوك بالفعل ولا يمكن طرحه."},
+            {"username_reserved", "هذا اليوزرنيم محجوز للنظام ولا يمكن استخدامه."},
+            {"username_unavailable", "هذا اليوزرنيم غير متاح الآن."},
+            {"auction_already_active", "يوجد مزاد نشط على هذا اليوزرنيم بالفعل."},
+            {"auction_not_found", "لم يُعثر على المزاد."},
+            {"auction_not_active", "هذا المزاد ليس نشطًا."},
+            {"bad_auction_terms", "راجع شروط المزاد: أقل مزايدة أكبر من صفر، والمدة من ساعة إلى 720 ساعة."},
+            {"no_bids", "لا توجد مزايدات بعد، فلا يمكن التسليم."},
+            {"owner_only", "هذا الإجراء للمالك فقط."},
+            {"admin_only", "هذا الإجراء للمسؤولين فقط."},
+            {"not authorized", "ليس لديك صلاحية تنفيذ هذا الإجراء."},
+            {"owner_protected", "حساب المالك محمي ولا يمكن تنفيذ هذا الإجراء عليه."},
+            {"botfather_protected", "BotFather محمي ولا يمكن إيقافه أو تعليقه من هنا."},
+            {"user_not_found", "لم يُعثر على المستخدم."},
+            {"target_user_invalid", "المستخدم المستلم غير صالح أو محظور."},
+            {"confirm_mismatch", "نص التأكيد غير مطابق لليوزرنيم."},
+            {"bad_field", "هذا الحقل غير قابل للتعديل من هنا."},
+            {"bad_action", "هذا الإجراء غير معروف."},
+            {"bad_hours", "راجع المدة بالساعات."},
+            {"bad_days", "راجع عدد الأيام."},
+            {"bad_price", "راجع السعر: يجب أن يكون أكبر من صفر."},
+            {"bad_supply", "راجع الكمية: يجب أن تكون أكبر من صفر أو تُترك فارغة."},
+            {"bad_slug", "المعرّف الإنجليزي غير صحيح: يبدأ بحرف صغير وبعده حروف صغيرة أو أرقام أو شرطة سفلية."},
+            {"bad_kind", "النوع غير صحيح، راجع القيم المسموحة."},
+            {"bad_key", "المفتاح غير صحيح."},
+            {"bad_version_code", "رقم الإصدار غير صحيح."},
+            {"bad_name", "الاسم غير صحيح أو طويل جدًا."},
+            {"name_required", "أدخل الاسم أولًا."},
+            {"gift_not_found", "لم يُعثر على الهدية."},
+            {"gift_needs_media_or_animation", "الهدية تحتاج صورة أو أنيميشن قبل النشر."},
+            {"gift_unavailable", "هذه الهدية غير متاحة الآن."},
+            {"sold_out", "نفدت كمية هذه الهدية."},
+            {"pack_not_found", "لم يُعثر على حزمة الملصقات."},
+            {"pack_has_no_items", "الحزمة فارغة: أضف ملصقًا واحدًا على الأقل قبل النشر."},
+            {"item_not_found", "لم يُعثر على الملصق."},
+            {"item_exists", "هذا الملصق موجود في الحزمة بالفعل."},
+            {"bot_not_found", "لم يُعثر على البوت."},
+            {"bot_not_found_or_not_owner", "لم يُعثر على البوت أو أنه ليس بوتك."},
+            {"username_must_end_bot", "يوزرنيم البوت يجب أن ينتهي بـ bot وأن يكون من 5 إلى 32 حرفًا."},
+            {"bot_limit", "وصلت إلى حد عدد البوتات المسموح به."},
+            {"account_banned", "هذا الحساب محظور."},
+            {"auth_required", "انتهت الجلسة، سجّل الدخول من جديد."},
+            {"not authenticated", "انتهت الجلسة، سجّل الدخول من جديد."},
+            {"report_not_found", "لم يُعثر على البلاغ."},
+            {"no_target_user", "هذا البلاغ لا يستهدف مستخدمًا."},
+            {"no_target_chat", "هذا البلاغ لا يستهدف مجموعة أو قناة."},
+            {"no_target_bot", "هذا البلاغ لا يستهدف بوتًا."},
+            {"no_target_message", "هذا البلاغ لا يستهدف رسالة."},
+            {"unknown_limit", "هذا الحد غير معروف."},
+            {"plans_must_be_array", "صيغة الأسعار غير صحيحة."},
+            {"bad_pricing", "راجع الأسعار: كل القيم يجب أن تكون أرقامًا موجبة."},
+            {"mock_cannot_be_enabled", "وضع المحاكاة لا يُفعَّل أبدًا."},
+            {"provider_not_found", "لم يُعثر على مزوّد الدفع."},
+            {"plan_not_found", "لم يُعثر على خطة الدفع."},
+            {"order_not_found", "لم يُعثر على الطلب."},
+            {"order_not_payable", "هذا الطلب لا يمكن تأكيده أو رفضه في حالته الحالية."},
+            {"not_manual_order", "هذا الطلب ليس طلب دفع يدوي."},
+            {"role_invalid", "الصلاحية غير صحيحة."},
+            {"insufficient balance", "رصيد النجوم لا يكفي لهذا الخصم."},
+            {"delta must be non-zero", "أدخل مبلغ نجوم غير صفري."},
+            {"bad_amount", "راجع المبلغ."},
+            {"bad_config", "راجع قيم الإعداد."},
+            {"bad_plan", "راجع بيانات خطة الدفع."},
+            {"empty_announcement", "اكتب عنوان الإعلان ونصه أولًا."},
+            {"PGRST202", "هذه الميزة غير متاحة على السيرفر بعد. حدّث التطبيق أو راجع الإدارة."},
+            {"42883", "هذه الميزة غير متاحة على السيرفر بعد. حدّث التطبيق أو راجع الإدارة."},
+            {"22P02", "راجع البيانات المدخلة، فبعضها بصيغة غير صحيحة."},
+            {"23505", "هذا العنصر موجود بالفعل."},
+            {"23503", "عنصر مرتبط بهذا الإجراء غير موجود."},
+            {"23514", "راجع البيانات المدخلة، فبعض القيم غير مسموحة."},
+            {"23502", "بيانات ناقصة، راجع كل الحقول."},
+            {"JWT", "انتهت الجلسة، سجّل الدخول من جديد."},
+            {"401", "انتهت الجلسة، سجّل الدخول من جديد."},
+            {"403", "ليس لديك صلاحية تنفيذ هذا الإجراء."},
+            {"UnknownHost", "لا يوجد اتصال بالإنترنت الآن."},
+            {"timed out", "انتهت مهلة الاتصال، حاول مرة أخرى."},
+            {"timeout", "انتهت مهلة الاتصال، حاول مرة أخرى."},
+        };
+        for (String[] pair : map) if (e.contains(pair[0])) return pair[1];
+        return "رفض السيرفر تنفيذ الإجراء. راجع البيانات وحاول مرة أخرى.";
+    }
+
+    private boolean validUsername(String name) {
+        return name != null && name.matches("^[a-z][a-z0-9_]{4,31}$");
+    }
+
+    private boolean checkUsername(String name) {
+        if (validUsername(name)) return true;
+        toast(name != null && name.length() < 5
+                ? "اليوزرنيم قصير جدًا: الحد الأدنى 5 أحرف (مثال: mondx بدل mond)."
+                : "اليوزرنيم غير صحيح: من 5 إلى 32 حرفًا، يبدأ بحرف إنجليزي صغير، وبعده حروف صغيرة أو أرقام أو شرطة سفلية.");
+        return false;
+    }
+
     private void sheet(String title, String[] items,
                        android.content.DialogInterface.OnClickListener click) {
         new BottomSheet.Builder(this).setTitle(title).setItems(items, click).show();
@@ -788,18 +897,47 @@ public class MainActivity extends Activity {
         request("POST", BASE + "/rest/v1/rpc/" + fn, args, false, cb);
     }
 
+    private boolean refreshTried;
+
     private void verifyAdmin() {
         rpc("admin_me", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
             JSONObject me = rows != null && rows.length() > 0 ? rows.optJSONObject(0) : null;
             String role = me == null ? "" : me.optString("role", "");
-            if (!"owner".equals(role) && !"admin".equals(role)) {
-                token = null;
-                prefs().edit().remove("token").apply();
-                toast("هذا الحساب ليس له صلاحية إدارة");
-                showLogin();
-            } else {
+            if ("owner".equals(role) || "admin".equals(role)) {
+                refreshTried = false;
                 showHome(me);
+                return;
             }
+            String refresh = prefs().getString("refresh", null);
+            if (!refreshTried && refresh != null && !refresh.isEmpty()) {
+                refreshTried = true;
+                request("POST", BASE + "/auth/v1/token?grant_type=refresh_token",
+                        obj("refresh_token", refresh), false, (r2, e2) -> {
+                            JSONObject session = r2 != null && r2.length() > 0
+                                    ? r2.optJSONObject(0) : null;
+                            String fresh = session == null ? null
+                                    : session.optString("access_token", null);
+                            if (fresh != null && !fresh.isEmpty()) {
+                                token = fresh;
+                                prefs().edit().putString("token", token)
+                                        .putString("refresh",
+                                                session.optString("refresh_token", refresh))
+                                        .apply();
+                                verifyAdmin();
+                            } else {
+                                token = null;
+                                prefs().edit().remove("token").remove("refresh").apply();
+                                toast("انتهت الجلسة، سجّل الدخول من جديد");
+                                runOnUiThread(this::showLogin);
+                            }
+                        });
+                return;
+            }
+            token = null;
+            prefs().edit().remove("token").remove("refresh").apply();
+            toast(error != null ? friendlyError(error)
+                    : "هذا الحساب ليس له صلاحية إدارة");
+            showLogin();
         }));
     }
 
@@ -845,9 +983,13 @@ public class MainActivity extends Activity {
                         new String[]{"الحساب", "الإجراء"},
                         new String[]{me.optString("display_name", ""), "إنهاء جلسة الإدارة على هذا الجهاز"},
                         "تسجيل الخروج", true, () -> {
-                            token = null;
-                            prefs().edit().remove("token").remove("refresh").apply();
-                            showLogin();
+                            request("POST", BASE + "/auth/v1/logout",
+                                    new JSONObject(), true, (rows, error) -> {
+                                        token = null;
+                                        prefs().edit().remove("token")
+                                                .remove("refresh").apply();
+                                        runOnUiThread(this::showLogin);
+                                    });
                         }));
         logout.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         shadow();
@@ -887,7 +1029,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("sticker_packs", "select=*&order=created_at.desc&limit=100",
+        select("sticker_packs", "select=id,slug,title,short_name,kind,description,cover_url,is_official,is_active,is_scam&order=created_at.desc&limit=100",
                 (rows, error) -> runOnUiThread(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -1035,7 +1177,21 @@ public class MainActivity extends Activity {
         cover.addTextChangedListener(watcher);
         refresh.run();
         shadow();
-        row("حفظ كمسودة", null, false, v -> confirmPreview("حفظ الحزمة كمسودة",
+        row("حفظ كمسودة", null, false, v -> {
+            String slugValue = slug.getText().toString().trim().toLowerCase();
+            String kindValue = kind.getText().toString().trim().isEmpty()
+                    ? "stickers" : kind.getText().toString().trim().toLowerCase();
+            if (!slugValue.matches("^[a-z][a-z0-9_]{2,63}$")) {
+                toast("المعرّف الإنجليزي يبدأ بحرف صغير وبعده حروف صغيرة أو أرقام أو شرطة سفلية");
+                return;
+            }
+            if (title.getText().toString().trim().isEmpty()) {
+                toast("اكتب اسم الحزمة أولًا"); return;
+            }
+            if (!kindValue.matches("stickers|custom_emoji|masks")) {
+                toast("النوع: stickers أو custom_emoji أو masks"); return;
+            }
+            confirmPreview("حفظ الحزمة كمسودة",
                 null, stickerPackPreview(obj(
                         "id", slug.getText().toString().trim(),
                         "title", title.getText().toString().trim(),
@@ -1057,9 +1213,10 @@ public class MainActivity extends Activity {
                         "p_official", true, "p_active", false, "p_scam", false),
                         (rows, error) -> runOnUiThread(() -> {
                             toast(error == null ? "تم حفظ الحزمة كمسودة"
-                                    : "رفض السيرفر: " + error);
+                                    : friendlyError(error));
                             if (error == null) showStickers();
-                        }))));
+                        })));
+        });
         shadow();
     }
 
@@ -1092,7 +1249,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("sticker_items", "select=*&pack_id=eq." + pack.optString("id")
+        select("sticker_items", "select=id,pack_id,document_id,emoji,path,mime_type&pack_id=eq." + pack.optString("id")
                         + "&order=sort_order,created_at&limit=200",
                 (rows, error) -> runOnUiThread(() -> {
                     box.removeAllViews();
@@ -1142,7 +1299,19 @@ public class MainActivity extends Activity {
                 (rows, error) -> runOnUiThread(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject c = rows.optJSONObject(i);
-                        if (c != null) row(c.optString("key"), c.optString("value"), true, null);
+                        if (c == null) continue;
+                        String k = c.optString("key");
+                        String val = c.optString("value");
+                        if ("min_app_version".equals(k)) code.setText(val);
+                        else if ("min_version_name".equals(k)) name.setText(val);
+                        else if ("update_url".equals(k)) url.setText(val);
+                        row("min_app_version".equals(k) ? "رقم الإصدار الحالي"
+                                : "min_version_name".equals(k) ? "اسم الإصدار الحالي"
+                                : "update_url".equals(k) ? "رابط التحديث الحالي"
+                                : "التحديث الإجباري",
+                                "force_update".equals(k)
+                                        ? ("true".equals(val) ? "مفعّل" : "متوقف") : val,
+                                true, null);
                     }
                     shadow();
                 }));
@@ -1167,8 +1336,13 @@ public class MainActivity extends Activity {
                                 EditTextBoldCursor url, EditTextBoldCursor message,
                                 boolean force) {
         try {
+            int codeValue = Integer.parseInt(code.getText().toString().trim());
+            if (codeValue <= 0) { toast("رقم الإصدار يجب أن يكون أكبر من صفر"); return; }
+            if (force && !url.getText().toString().trim().startsWith("https://")) {
+                toast("التحديث الإجباري يحتاج رابط تحديث يبدأ بـ https://"); return;
+            }
             rpcDone("admin_set_min_version_v2", obj(
-                    "p_code", Integer.parseInt(code.getText().toString().trim()),
+                    "p_code", codeValue,
                     "p_name", name.getText().toString().trim(),
                     "p_url", url.getText().toString().trim(),
                     "p_message", message.getText().toString().trim(),
@@ -1199,6 +1373,7 @@ public class MainActivity extends Activity {
 
     // ---------- users: original search + peer rows + before/after previews ----------
     private LinearLayout usersListBox;
+    private int usersRequestSeq;
 
     private void showUsers() {
         screen("المستخدمون", true);
@@ -1215,7 +1390,8 @@ public class MainActivity extends Activity {
     private void loadUsers(String q) {
         String encoded = q.replaceAll("[,()*%]", "");
         try {
-            encoded = java.net.URLEncoder.encode(encoded, "UTF-8");
+            encoded = java.net.URLEncoder.encode(encoded, "UTF-8")
+                    .replace("+", "%20");
         } catch (Exception ignored) {}
         String query = "select=id,username,display_name,first_name,last_name,"
                 + "avatar_url,is_verified,is_official,is_premium,premium_until,"
@@ -1223,8 +1399,9 @@ public class MainActivity extends Activity {
                 + "&order=created_at.desc&limit=100"
                 + (q.isEmpty() ? "" : "&or=(display_name.ilike.*" + encoded
                 + "*,username.ilike.*" + encoded + "*)");
+        final int seq = ++usersRequestSeq;
         select("profiles", query, (rows, error) -> runOnUiThread(() -> {
-            if (usersListBox == null) return;
+            if (usersListBox == null || seq != usersRequestSeq) return;
             usersListBox.removeAllViews();
             if (rows == null || rows.length() == 0) {
                 TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
@@ -1266,12 +1443,17 @@ public class MainActivity extends Activity {
                 () -> rpcDone("admin_grant_premium",
                         obj("p_user", u.optString("id"), "p_days", 30))));
         row("بريميوم بمدة مخصصة (أيام)", null, true, v -> customAmount(
-                "مدة البريميوم بالأيام", days -> confirmPreview(
+                "مدة البريميوم بالأيام", days -> {
+                    if (days < 1 || days > 3650) {
+                        toast("مدة البريميوم من يوم إلى 3650 يومًا"); return;
+                    }
+                    confirmPreview(
                         "منح بريميوم", userPreview(u),
                         userPreview(cloneWith(u, "is_premium", days > 0)),
                         "منح بريميوم " + days + " يومًا", false,
                         () -> rpcDone("admin_grant_premium",
-                                obj("p_user", u.optString("id"), "p_days", (int) days)))));
+                                obj("p_user", u.optString("id"), "p_days", (int) days)));
+                }));
         row("إلغاء بريميوم", null, false, v -> confirmPreview(
                 "إلغاء بريميوم", userPreview(u),
                 userPreview(cloneWith(u, "is_premium", false)),
@@ -1287,13 +1469,16 @@ public class MainActivity extends Activity {
                 () -> rpcDone("admin_grant_stars",
                         obj("p_user", u.optString("id"), "p_amount", 500))));
         row("نجوم بمبلغ مخصص (+/-)", null, false, v -> customAmount(
-                "مبلغ النجوم (سالب للخصم)", amount -> confirmSummary("تعديل النجوم",
+                "مبلغ النجوم (سالب للخصم)", amount -> {
+                    if (amount == 0) { toast("أدخل مبلغ نجوم غير صفري"); return; }
+                    confirmSummary("تعديل النجوم",
                         new String[]{"المستخدم", "المبلغ"},
                         new String[]{u.optString("display_name", ""), (amount >= 0 ? "+" : "") + amount + " نجمة"},
                         "تنفيذ", amount < 0,
-                        () -> rpcDone("admin_adjust_stars", obj("p_user", u.optString("id"),
+                        () -> rpcDone("admin_adjust_stars", obj("p_user_id", u.optString("id"),
                                 "p_delta", amount, "p_note", "admin",
-                                "p_idempotency_key", "admin-" + java.util.UUID.randomUUID())))));
+                                "p_idempotency_key", "admin-" + java.util.UUID.randomUUID())));
+                }));
         shadow();
         header("التحذيرات والحظر");
         row(u.optBoolean("is_scam") ? "إزالة تحذير SCAM" : "وضع تحذير SCAM", null, true,
@@ -1354,7 +1539,7 @@ public class MainActivity extends Activity {
 
     private void rpcDone(String fn, JSONObject args) {
         rpc(fn, args, (rows, error) -> toast(error == null
-                ? "تم التنفيذ على السيرفر" : "رفض السيرفر: " + error));
+                ? "تم التنفيذ على السيرفر" : friendlyError(error)));
     }
 
     // ---------- reports / chats / bots: peer rows + detail previews ----------
@@ -1366,7 +1551,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("reports", "select=*&order=created_at.desc&limit=50",
+        select("reports", "select=id,target_type,target_user_id,target_chat_id,target_message_id,target_ref,category,details,status,created_at&order=created_at.desc&limit=50",
                 (rows, error) -> runOnUiThread(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -1404,14 +1589,30 @@ public class MainActivity extends Activity {
         detailRow("التفاصيل", r.optString("details"), false, null);
         shadow();
         header("إجراء مباشر");
-        String[] labels = {"قيد المراجعة", "رفض البلاغ",
-                "حظر المستخدم المُبلَّغ عنه", "SCAM على المستخدم",
-                "FAKE على المستخدم", "إغلاق المجموعة/القناة",
-                "SCAM على المجموعة/القناة", "تعليق البوت 30 يومًا",
-                "SCAM على البوت", "حذف الرسالة المُبلَّغ عنها"};
-        String[] actions = {"reviewing", "dismiss", "ban_user", "scam_user",
-                "fake_user", "close_chat", "scam_chat", "suspend_bot",
-                "scam_bot", "delete_message"};
+        java.util.List<String> labelList = new java.util.ArrayList<>();
+        java.util.List<String> actionList = new java.util.ArrayList<>();
+        labelList.add("قيد المراجعة"); actionList.add("reviewing");
+        labelList.add("رفض البلاغ"); actionList.add("dismiss");
+        if (!r.isNull("target_user_id")) {
+            labelList.add("حظر المستخدم المُبلَّغ عنه"); actionList.add("ban_user");
+            labelList.add("SCAM على المستخدم"); actionList.add("scam_user");
+            labelList.add("FAKE على المستخدم"); actionList.add("fake_user");
+        }
+        if (!r.isNull("target_chat_id")) {
+            labelList.add("إغلاق المجموعة/القناة"); actionList.add("close_chat");
+            labelList.add("SCAM على المجموعة/القناة"); actionList.add("scam_chat");
+            labelList.add("FAKE على المجموعة/القناة"); actionList.add("fake_chat");
+        }
+        if (!r.isNull("target_ref") && !r.optString("target_ref").isEmpty()) {
+            labelList.add("تعليق البوت 30 يومًا"); actionList.add("suspend_bot");
+            labelList.add("SCAM على البوت"); actionList.add("scam_bot");
+            labelList.add("FAKE على البوت"); actionList.add("fake_bot");
+        }
+        if (!r.isNull("target_message_id")) {
+            labelList.add("حذف الرسالة المُبلَّغ عنها"); actionList.add("delete_message");
+        }
+        String[] labels = labelList.toArray(new String[0]);
+        String[] actions = actionList.toArray(new String[0]);
         for (int i = 0; i < labels.length; i++) {
             final int w = i;
             boolean danger = w >= 2;
@@ -1438,7 +1639,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("chats", "select=*&type=in.(group,channel)&order=created_at.desc&limit=50",
+        select("chats", "select=id,type,title,username,description,avatar_url,is_public,is_verified,is_scam,is_fake,is_closed&type=in.(group,channel)&order=created_at.desc&limit=50",
                 (rows, error) -> runOnUiThread(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -1502,7 +1703,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("bots", "select=*&order=created_at.desc&limit=50",
+        select("bots", "select=id,username,display_name,description,photo_url,is_active,is_verified,is_official,is_scam,is_fake,suspended_until&order=created_at.desc&limit=50",
                 (rows, error) -> runOnUiThread(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -1696,7 +1897,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("gifts_catalog", "select=*&order=stars_price.asc&limit=100",
+        select("gifts_catalog", "select=id,slug,name,description,stars_price,supply_total,supply_minted,rarity,media_url,animation_url,animation_type,preview_url,convert_stars,upgrade_stars,is_active&order=stars_price.asc&limit=100",
                 (rows, error) -> runOnUiThread(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -1848,14 +2049,34 @@ public class MainActivity extends Activity {
                           EditTextBoldCursor convert, EditTextBoldCursor upgrade,
                           boolean active) {
         try {
+            String slugValue = slug.getText().toString().trim().toLowerCase();
+            if (!slugValue.matches("^[a-z][a-z0-9_]{2,63}$")) {
+                toast("المعرّف الإنجليزي يبدأ بحرف صغير وبعده حروف صغيرة أو أرقام أو شرطة سفلية");
+                return;
+            }
+            if (name.getText().toString().trim().isEmpty()) {
+                toast("اكتب اسم الهدية أولًا"); return;
+            }
+            String rarityValue = rarity.getText().toString().trim().isEmpty()
+                    ? "common" : rarity.getText().toString().trim().toLowerCase();
+            if (!rarityValue.matches("common|rare|epic|legendary")) {
+                toast("الندرة: common أو rare أو epic أو legendary"); return;
+            }
             String anim = animation.getText().toString().trim();
+            if (active && anim.isEmpty()) {
+                toast("الهدية تحتاج أنيميشن قبل النشر للبيع"); return;
+            }
+            String animTypeValue = animationType.getText().toString().trim().toLowerCase();
+            if (!anim.isEmpty() && !animTypeValue.isEmpty()
+                    && !animTypeValue.matches("tgs|lottie|webm|gif|png")) {
+                toast("نوع الأنيميشن: tgs أو lottie أو webm أو gif أو png"); return;
+            }
             JSONObject args = obj(
-                    "p_slug", slug.getText().toString().trim(),
+                    "p_slug", slugValue,
                     "p_name", name.getText().toString().trim(),
                     "p_description", desc.getText().toString().trim(),
                     "p_price", Long.parseLong(price.getText().toString().trim()),
-                    "p_rarity", rarity.getText().toString().trim().isEmpty()
-                            ? "common" : rarity.getText().toString().trim(),
+"p_rarity", rarityValue,
                     "p_media_url", JSONObject.NULL,
                     "p_animation_url", anim.isEmpty() ? JSONObject.NULL : anim,
                     "p_animation_type", anim.isEmpty() ? JSONObject.NULL
@@ -1873,6 +2094,18 @@ public class MainActivity extends Activity {
                     : Long.parseLong(up));
             String s = supply.getText().toString().trim();
             args.put("p_supply", s.isEmpty() ? JSONObject.NULL : Integer.parseInt(s));
+            if (Long.parseLong(price.getText().toString().trim()) <= 0) {
+                toast("سعر الهدية يجب أن يكون أكبر من صفر"); return;
+            }
+            if (!s.isEmpty() && Integer.parseInt(s) <= 0) {
+                toast("الكمية يجب أن تكون أكبر من صفر أو تُترك فارغة"); return;
+            }
+            if (!cv.isEmpty() && Long.parseLong(cv) < 0) {
+                toast("نجوم التحويل لا يمكن أن تكون سالبة"); return;
+            }
+            if (!up.isEmpty() && Long.parseLong(up) <= 0) {
+                toast("نجوم الترقية يجب أن تكون أكبر من صفر أو تُترك فارغة"); return;
+            }
             JSONObject draft = obj(
                     "id", slug.getText().toString().trim(),
                     "name", name.getText().toString().trim(),
@@ -1887,7 +2120,7 @@ public class MainActivity extends Activity {
                     () -> rpc("admin_upsert_gift_v3", args, (rows, error) ->
                             runOnUiThread(() -> {
                                 toast(error == null ? "تم حفظ الهدية"
-                                        : "رفض السيرفر: " + error);
+                                        : friendlyError(error));
                                 if (error == null) showGifts();
                             })));
         } catch (Exception e) {
@@ -1982,8 +2215,11 @@ public class MainActivity extends Activity {
         shadow();
         row("حجز / تسعير", null, false, v -> {
             try {
-                String name = username.getText().toString().trim().toLowerCase();
+                String name = username.getText().toString().trim().toLowerCase()
+                        .replace("@", "");
+                if (!checkUsername(name)) return;
                 long value = Long.parseLong(price.getText().toString().trim());
+                if (value <= 0) { toast("السعر يجب أن يكون أكبر من صفر"); return; }
                 confirmPreview("حجز يوزرنيم مميز", null,
                         usernamePreview(name, value, "محجوز للبيع"),
                         "حجز @" + name, false,
@@ -1999,7 +2235,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("premium_usernames", "select=*&order=created_at.desc&limit=50",
+        select("premium_usernames", "select=username,kind,status,price_stars,created_at&order=created_at.desc&limit=50",
                 (rows, error) -> runOnUiThread(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -2081,13 +2317,19 @@ public class MainActivity extends Activity {
         body.addTextChangedListener(watcher);
         refresh.run();
         shadow();
-        row("نشر الإعلان", null, false, v -> confirmPreview("نشر إعلان رسمي",
+        row("نشر الإعلان", null, false, v -> {
+            if (title.getText().toString().trim().isEmpty()
+                    || body.getText().toString().trim().isEmpty()) {
+                toast("اكتب عنوان الإعلان ونصه أولًا"); return;
+            }
+            confirmPreview("نشر إعلان رسمي",
                 null, announcePreview(title.getText().toString().trim(),
                         body.getText().toString().trim()),
                 "نشر الإعلان لكل المستخدمين", false,
                 () -> rpcDone("admin_announce",
                         obj("p_title", title.getText().toString().trim(),
-                                "p_body", body.getText().toString().trim()))));
+                                "p_body", body.getText().toString().trim())));
+        });
         shadow();
     }
 
@@ -2105,7 +2347,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("feature_flags", "select=*&order=key",
+        select("feature_flags", "select=key,is_enabled,rollout_percent,audience&order=key",
                 (rows, error) -> runOnUiThread(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -2132,8 +2374,17 @@ public class MainActivity extends Activity {
     private void setFlag(EditTextBoldCursor key, EditTextBoldCursor rollout,
                          boolean enabled) {
         try {
-            String name = key.getText().toString().trim();
-            int percent = Integer.parseInt(rollout.getText().toString().trim());
+            String name = key.getText().toString().trim().toLowerCase();
+            if (!name.matches("^[a-z][a-z0-9_]{2,63}$")) {
+                toast("مفتاح الميزة يبدأ بحرف صغير وبعده حروف صغيرة أو أرقام أو شرطة سفلية");
+                return;
+            }
+            String rolloutText = rollout.getText().toString().trim();
+            int percent = rolloutText.isEmpty() ? (enabled ? 100 : 0)
+                    : Integer.parseInt(rolloutText);
+            if (percent < 0 || percent > 100) {
+                toast("نسبة التوزيع من 0 إلى 100"); return;
+            }
             confirmSummary(enabled ? "تفعيل ميزة" : "إيقاف ميزة",
                     new String[]{"المفتاح", "الحالة", "نسبة التوزيع", "الجمهور"},
                     new String[]{name, enabled ? "مفعّلة" : "متوقفة",
@@ -2156,7 +2407,7 @@ public class MainActivity extends Activity {
         commands.setMaxLines(6);
         EditTextBoldCursor photo = field("رابط الصورة", false);
         EditTextBoldCursor maintenance = field("رسالة الصيانة عند الإيقاف", false);
-        select("bots", "select=*&username=eq.botfather", (rows, error) ->
+        select("bots", "select=id,username,display_name,description,photo_url,welcome_message,commands_text,maintenance_message,is_active,is_verified,is_official&username=eq.botfather", (rows, error) ->
                 runOnUiThread(() -> {
                     JSONObject b = rows != null && rows.length() > 0
                             ? rows.optJSONObject(0) : null;
@@ -2228,6 +2479,13 @@ public class MainActivity extends Activity {
     private void saveBotFather(EditTextBoldCursor name, EditTextBoldCursor desc,
             EditTextBoldCursor welcome, EditTextBoldCursor commands,
             EditTextBoldCursor photo, EditTextBoldCursor maintenance, boolean active) {
+        if (name.getText().toString().trim().isEmpty()) {
+            toast("اسم BotFather لا يمكن أن يكون فارغًا"); return;
+        }
+        String photoUrl = photo.getText().toString().trim();
+        if (!photoUrl.isEmpty() && !photoUrl.startsWith("https://")) {
+            toast("رابط الصورة يجب أن يبدأ بـ https://"); return;
+        }
         rpc("admin_edit_botfather", obj(
                 "p_name", name.getText().toString().trim(),
                 "p_description", desc.getText().toString().trim(),
@@ -2239,7 +2497,7 @@ public class MainActivity extends Activity {
                 "p_maintenance", maintenance.getText().toString().trim()),
                 (rows, error) -> toast(error == null
                         ? "تم حفظ BotFather ووصل لحظيًا"
-                        : "رفض السيرفر (المالك فقط): " + error));
+                        : friendlyError(error)));
     }
 
     private void showLimits() {
@@ -2250,7 +2508,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("app_limits", "select=*&order=key",
+        select("app_limits", "select=key,free_value,premium_value&order=key",
                 (rows, error) -> runOnUiThread(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -2334,11 +2592,15 @@ public class MainActivity extends Activity {
                                 : Long.parseLong(f));
                         args.put("p_premium", pr.isEmpty() ? JSONObject.NULL
                                 : Long.parseLong(pr));
+                        if ((!f.isEmpty() && Long.parseLong(f) < 0)
+                                || (!pr.isEmpty() && Long.parseLong(pr) < 0)) {
+                            toast("الحد لا يمكن أن يكون سالبًا"); return;
+                        }
                         rpc("admin_set_limit", args, (rows, error) ->
                                 runOnUiThread(() -> {
                                     toast(error == null
                                             ? "تم حفظ الحد ووصل لحظيًا"
-                                            : "رفض السيرفر (المالك فقط): " + error);
+                                            : friendlyError(error));
                                     if (error == null) showLimits();
                                 }));
                     } catch (Exception e) { toast("راجع الأرقام"); }
@@ -2357,7 +2619,7 @@ public class MainActivity extends Activity {
                             ? rows.optJSONObject(0) : null;
                     screen("الدفع والأسعار", true);
                     if (root == null) {
-                        info("هذا القسم للمالك فقط. رفض السيرفر: " + error);
+                        info(friendlyError(error));
                         shadow();
                         return;
                     }
@@ -2445,7 +2707,7 @@ public class MainActivity extends Activity {
                                 "p_public_config", config),
                                 (rows, error) -> runOnUiThread(() -> {
                                     toast(error == null ? "تم الحفظ"
-                                            : "رفض السيرفر: " + error);
+                                            : friendlyError(error));
                                     if (error == null) showPayments();
                                 }));
                     } catch (Exception e) { toast("تعذّر الحفظ"); }
@@ -2465,7 +2727,7 @@ public class MainActivity extends Activity {
                     "p_mode", mode, "p_public_config", JSONObject.NULL),
                     (rows, error) -> runOnUiThread(() -> {
                         toast(error == null ? "تم التنفيذ على السيرفر"
-                                : "رفض السيرفر: " + error);
+                                : friendlyError(error));
                         if (error == null) showPayments();
                     })));
         });
@@ -2517,6 +2779,26 @@ public class MainActivity extends Activity {
             boolean active) {
         try {
             String kindValue = kind.getText().toString().trim().toLowerCase();
+            if (!sku.getText().toString().trim().toLowerCase()
+                    .matches("^[a-z][a-z0-9_]{2,63}$")) {
+                toast("رمز الخطة يبدأ بحرف صغير وبعده حروف صغيرة أو أرقام أو شرطة سفلية");
+                return;
+            }
+            if (!kindValue.matches("stars|premium|gift|username")) {
+                toast("النوع: stars أو premium أو gift أو username"); return;
+            }
+            if (title.getText().toString().trim().isEmpty()) {
+                toast("اكتب عنوان الخطة أولًا"); return;
+            }
+            if (Double.parseDouble(amount.getText().toString().trim()) <= 0) {
+                toast("السعر يجب أن يكون أكبر من صفر"); return;
+            }
+            if ("username".equals(kindValue) && !checkUsername(
+                    username.getText().toString().trim().toLowerCase().replace("@", ""))) return;
+            if ("gift".equals(kindValue) && !giftId.getText().toString().trim()
+                    .matches("^[0-9a-fA-F-]{36}$")) {
+                toast("معرّف الهدية غير صحيح"); return;
+            }
             JSONObject args = obj(
                     "p_sku", sku.getText().toString().trim().toLowerCase(),
                     "p_kind", kindValue,
@@ -2547,7 +2829,7 @@ public class MainActivity extends Activity {
                     () -> rpc("admin_upsert_payment_plan", args, (rows, error) ->
                             runOnUiThread(() -> {
                                 toast(error == null ? "تم حفظ الخطة"
-                                        : "رفض السيرفر: " + error);
+                                        : friendlyError(error));
                                 if (error == null) showPayments();
                             })));
         } catch (Exception e) {
@@ -2590,12 +2872,14 @@ public class MainActivity extends Activity {
 
     private void showAudit() {
         listScreen("سجل التدقيق", "admin_audit_log",
-                "select=*&order=created_at.desc&limit=50",
+                "select=id,action,target_type,target_id,created_at&order=created_at.desc&limit=50",
                 a -> a.optString("action") + " | " + a.optString("target_type")
                         + " | " + a.optString("created_at"),
                 a -> new AlertDialog.Builder(this)
                         .setTitle(a.optString("action"))
-                        .setMessage(a.optString("details"))
+                        .setMessage(a.optString("target_type") + " • "
+                                + a.optString("target_id") + "\n"
+                                + a.optString("created_at"))
                         .setPositiveButton("حسنًا", null).show());
     }
 
@@ -2628,7 +2912,15 @@ public class MainActivity extends Activity {
             try {
                 org.json.JSONArray urls = new org.json.JSONArray();
                 for (String u : turnUrls.getText().toString().split(",")) {
-                    if (!u.trim().isEmpty()) urls.put(u.trim());
+                    String url = u.trim();
+                    if (url.isEmpty()) continue;
+                    if (!url.startsWith("turn:") && !url.startsWith("turns:")) {
+                        toast("رابط TURN يجب أن يبدأ بـ turn: أو turns:"); return;
+                    }
+                    urls.put(url);
+                }
+                if (urls.length() == 0) {
+                    toast("أدخل رابط TURN واحدًا على الأقل"); return;
                 }
                 JSONObject p = new JSONObject().put("turn_urls", urls);
                 String user = turnUser.getText().toString().trim();
@@ -2646,6 +2938,9 @@ public class MainActivity extends Activity {
                 new String[]{"بدون (مغلق)", "LiveKit", "mediasoup", "Cloudflare", "مخصص"},
                 (d, w) -> {
                     String[] providers = {"none", "livekit", "mediasoup", "cloudflare", "custom"};
+                    if (w != 0 && !sfuUrl.getText().toString().trim().startsWith("wss://")) {
+                        toast("رابط SFU يجب أن يبدأ بـ wss://"); return;
+                    }
                     try {
                         JSONObject p = new JSONObject()
                                 .put("sfu_provider", providers[w])
@@ -2716,7 +3011,8 @@ public class MainActivity extends Activity {
                             Long.parseLong(premiumChars.getText().toString().trim()));
                 if (l.length() > 0) p.put("translate", l);
                 if (p.length() == 0) { toast("أدخل قيمة واحدة على الأقل"); return; }
-                confirmConfig("حصص التفريغ والترجمة اليومية", p.toString(),
+                confirmConfig("حصص التفريغ والترجمة اليومية",
+                        "ستُحفظ الحصص المدخلة فقط دون تغيير المزوّد أو التفعيل",
                         () -> rpcDone("admin_set_ai_config", obj("p", p)));
             } catch (Exception e) { toast("راجع الأرقام"); }
         });
@@ -2750,7 +3046,7 @@ public class MainActivity extends Activity {
         rpc("admin_status", new JSONObject(), (rows, error) -> runOnUiThread(() -> {
             screen("حالة السيرفر والإيرادات والتخزين", true);
             if (rows == null || rows.length() == 0) {
-                info("تعذّر التحميل: " + error);
+                info(friendlyError(error));
                 shadow();
                 return;
             }
@@ -2805,7 +3101,11 @@ public class MainActivity extends Activity {
                 (rows, error) -> runOnUiThread(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject c = rows.optJSONObject(i);
-                        if (c != null) info(c.optString("key") + ": " + c.optString("value"));
+                        if (c == null) continue;
+                        if ("premium_plans".equals(c.optString("key")))
+                            premium.setText(c.optString("value"));
+                        else if ("stars_packages".equals(c.optString("key")))
+                            stars.setText(c.optString("value"));
                     }
                     shadow();
                 }));
@@ -2814,11 +3114,20 @@ public class MainActivity extends Activity {
     private void savePricing(String key, EditTextBoldCursor field) {
         try {
             JSONArray value = new JSONArray(field.getText().toString().trim());
+            for (int i = 0; i < value.length(); i++) {
+                JSONObject item = value.optJSONObject(i);
+                boolean ok = item != null && ("premium_plans".equals(key)
+                        ? item.optLong("days") > 0 && item.optLong("stars") > 0
+                        : item.optLong("stars") > 0
+                                && item.optDouble("price_egp") > 0);
+                if (!ok) { toast("راجع الأسعار: كل القيم يجب أن تكون أرقامًا موجبة"); return; }
+            }
             confirmSummary("حفظ الأسعار",
                     new String[]{"القسم", "عدد الخطط/الحزم", "المحتوى"},
                     new String[]{"premium_plans".equals(key)
                                     ? "خطط البريميوم" : "حزم النجوم",
-                            String.valueOf(value.length()), value.toString()},
+                            String.valueOf(value.length()),
+                            "ستحل محل الأسعار الحالية"},
                     "حفظ الأسعار", false,
                     () -> rpcDone("admin_set_pricing",
                             obj("p_key", key, "p_value", value)));
@@ -2834,9 +3143,13 @@ public class MainActivity extends Activity {
         hours.setInputType(InputType.TYPE_CLASS_NUMBER);
         row("بدء مزاد (المالك فقط)", null, false, v -> {
             try {
-                String name = username.getText().toString().trim().toLowerCase();
+                String name = username.getText().toString().trim().toLowerCase()
+                        .replace("@", "");
+                if (!checkUsername(name)) return;
                 long bid = Long.parseLong(minBid.getText().toString().trim());
                 int h = Integer.parseInt(hours.getText().toString().trim());
+                if (bid <= 0) { toast("أقل مزايدة يجب أن تكون أكبر من صفر"); return; }
+                if (h < 1 || h > 720) { toast("المدة من ساعة إلى 720 ساعة"); return; }
                 confirmPreview("بدء مزاد يوزرنيم", null,
                         usernamePreview(name, bid, "مزاد لمدة " + h + " ساعة"),
                         "بدء المزاد", false,
@@ -2847,7 +3160,7 @@ public class MainActivity extends Activity {
         });
         shadow();
         header("المزادات الحالية");
-        select("username_auctions", "select=*&order=created_at.desc&limit=50",
+        select("username_auctions", "select=id,username,status,ends_at,min_bid_stars,current_bid_stars,created_at&order=created_at.desc&limit=50",
                 (rows, error) -> runOnUiThread(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject a = rows.optJSONObject(i);
@@ -2949,6 +3262,7 @@ public class MainActivity extends Activity {
                                  EditTextBoldCursor reason, boolean canCreate) {
         try {
             int h = Integer.parseInt(hours.getText().toString().trim());
+            if (h < 1 || h > 24 * 365) { toast("مدة التقييد من ساعة إلى سنة"); return; }
             confirmPreview("تقييد مؤقت", userPreview(u), null,
                     "تقييد " + h + " ساعة", true,
                     () -> rpcDone("admin_restrict_user", obj("p_user", u.optString("id"),
@@ -2968,12 +3282,19 @@ public class MainActivity extends Activity {
         EditTextBoldCursor confirm = field("اكتب اليوزرنيم للتأكيد: @"
                 + u.optString("username", ""), false);
         TextSettingsCell del = row("حذف الحساب الآن", null, false,
-                v -> confirmPreview("حذف الحساب نهائيًا", userPreview(u), null,
+                v -> {
+                    String typed = confirm.getText().toString().trim().replace("@", "");
+                    String expected = u.optString("username", "");
+                    if (!typed.equals(expected.isEmpty() ? u.optString("id") : expected)) {
+                        toast("اكتب اليوزرنيم كما هو للتأكيد"); return;
+                    }
+                    confirmPreview("حذف الحساب نهائيًا", userPreview(u), null,
                         "حذف الحساب نهائيًا", true,
                         () -> rpcDone("admin_delete_account",
                                 obj("p_user", u.optString("id"),
                                         "p_confirm", confirm.getText().toString()
-                                                .trim().replace("@", "")))));
+                                                .trim().replace("@", ""))));
+                });
         del.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         shadow();
     }
@@ -3035,11 +3356,12 @@ public class MainActivity extends Activity {
                 if (code >= 200 && code < 300) {
                     done.accept(BASE + "/storage/v1/object/public/content/" + path);
                 } else {
-                    toast("فشل الرفع (" + code + ") — تأكد أنك أدمن");
+                    toast(code == 401 || code == 403 ? "انتهت الجلسة أو ليست لديك صلاحية الرفع" : "فشل الرفع، حاول مرة أخرى");
                 }
             } catch (Exception e) {
-                toast("فشل الرفع: " + e.getMessage());
+                toast(friendlyError(String.valueOf(e.getMessage())));
             }
         });
     }
 }
+

@@ -849,6 +849,16 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
                 subtitle = TextHelper.makeLinkTextView(getContext(), 14, Theme.key_chat_messageLinkIn, false, resourceProvider);
                 subtitle.setGravity(Gravity.CENTER);
                 subtitle.setText(AndroidUtilities.replaceArrows(AndroidUtilities.replaceSingleTag(getString(R.string.Gift2PeerColorEmptyButton), () -> {
+                    if (giftTabsView == null || Page.this.tabs.size() <= 1) {
+                        // No resale collectibles to browse yet: open the
+                        // original gift store for oneself instead of a
+                        // dead tap, so the catalog gifts can be bought
+                        // (and limited ones upgraded/worn from here).
+                        new GiftSheet(getContext(), currentAccount,
+                                UserConfig.getInstance(currentAccount).getClientUserId(),
+                                null, null).show();
+                        return;
+                    }
                     if (giftTabsView != null && Page.this.tabs.size() > 1) {
                         giftTabsView.setSelected(1, true);
                         selectedTabGift = index2gift.get(1);

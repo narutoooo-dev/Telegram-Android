@@ -214,6 +214,7 @@ public final class FlashSupabaseClient {
             + "is_verified,is_official,is_premium,premium_until,role,is_banned,"
             + "created_at,updated_at,last_seen_at,is_scam,is_fake,birthday,"
             + "color_index,profile_color_index,emoji_status_document_id,"
+            + "background_emoji_id,profile_background_emoji_id,"
             + "personal_channel_id";
 
     private static String safeProfilesQuery(String table, String query) {

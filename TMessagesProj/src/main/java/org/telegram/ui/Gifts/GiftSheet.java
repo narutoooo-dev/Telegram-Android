@@ -1274,7 +1274,7 @@ public class GiftSheet extends BottomSheetWithRecyclerListView implements Notifi
                 if (
                     selectedTab == TAB_ALL ||
                     selectedTab == TAB_MY_GIFTS ||
-                    selectedTab == TAB_COLLECTIBLES && (gift.availability_resale > 0 || gift.require_premium || gift.locked_until_date != 0)
+                    selectedTab == TAB_COLLECTIBLES && (gift.availability_resale > 0 || gift.require_premium || gift.locked_until_date != 0 || gift.can_upgrade)
                 ) {
                     if (!gift.sold_out && gift.availability_resale > 0 && selectedTab != TAB_COLLECTIBLES) {
                         items.add(GiftCell.Factory.asStarGift(selectedTab, gift, selectedTab == TAB_MY_GIFTS, gift.limited && userSettings != null && userSettings.disallow_limited_stargifts, false, false, false));
@@ -3726,3 +3726,4 @@ public class GiftSheet extends BottomSheetWithRecyclerListView implements Notifi
         }
     }
 }
+

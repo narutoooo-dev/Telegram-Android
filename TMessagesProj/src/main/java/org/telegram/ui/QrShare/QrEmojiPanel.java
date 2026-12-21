@@ -363,6 +363,19 @@ public class QrEmojiPanel extends FrameLayout implements NotificationCenter.Noti
                 }));
             }
         }
+        if (docs.isEmpty() && presetSet != null && presetSet.documents != null) {
+            // Our server: the stock preset document ids do not exist here,
+            // the RestrictedEmoji set is our own seeded custom-emoji pack
+            // (v33, from the gift animations). Its documents ARE the free
+            // presets, so the emoji tab loads instead of blank placeholders
+            // and non-Premium users can apply them like the stock presets.
+            for (TLRPC.Document d : presetSet.documents) {
+                if (docs.size() >= PRESETS.length) break;
+                if (d != null && d.id != 0 && isLottie(d) && presetIds.add(d.id)) {
+                    docs.add(d);
+                }
+            }
+        }
         return docs;
     }
 
@@ -876,3 +889,4 @@ public class QrEmojiPanel extends FrameLayout implements NotificationCenter.Noti
         }
     }
 }
+
