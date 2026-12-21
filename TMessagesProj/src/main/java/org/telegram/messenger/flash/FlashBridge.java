@@ -444,7 +444,7 @@ public final class FlashBridge {
                         updates.updates.add(update);
                     }
                 } else if ("UPDATE".equals(event)) {
-                    TLRPC.TL_message message = toMessage(msg, peer);
+                    TLRPC.Message message = toMessage(msg, peer);
                     if ("channel".equals(type)) {
                         TL_update.TL_updateEditChannelMessage update =
                                 new TL_update.TL_updateEditChannelMessage();
@@ -457,7 +457,7 @@ public final class FlashBridge {
                         updates.updates.add(update);
                     }
                 } else {
-                    TLRPC.TL_message message = toMessage(msg, peer);
+                    TLRPC.Message message = toMessage(msg, peer);
                     message.unread = sender == null
                             || !sender.equals(client().getUserId());
                     if ("channel".equals(type)) {
@@ -661,8 +661,16 @@ public final class FlashBridge {
                 FlashEconomy.realtimeCall(record);
             } else if ("announcements".equals(table) && record != null) {
                 loadDialogs(null);
+            } else if ("gift_ownership".equals(table)
+                    || "gifts_catalog".equals(table)
+                    || "gift_transfers".equals(table)) {
+                // Gift received/listed/pinned or catalog edited in
+                // Admin: profile gift tabs and the store reload from
+                // server on open; dialogs resync so a gift service
+                // message in an unknown chat still surfaces.
+                loadDialogs(null);
             }
-            // gifts/usernames/flags/limits/bots/stickers/settings: subscribed;
+            // usernames/flags/limits/bots/stickers/settings: subscribed;
             // affected original screens reload from server on open, and
             // dialogs/profile/story surfaces above update instantly.
         } catch (Exception e) {
@@ -696,7 +704,7 @@ public final class FlashBridge {
                             TLRPC.Peer peer = peerFor("channel", chatUuid,
                                     null);
                             cachePeer(chatUuid, "channel", peer);
-                            TLRPC.TL_message message = toMessage(msg, peer);
+                            TLRPC.Message message = toMessage(msg, peer);
                             message.unread = true;
                             TL_update.TL_updateNewChannelMessage update =
                                     new TL_update
@@ -2281,7 +2289,73 @@ public final class FlashBridge {
         }
     }
 
-    static TLRPC.TL_message toMessage(JSONObject msg, TLRPC.Peer peer) {
+    static TLRPC.Message toMessage(JSONObject msg, TLRPC.Peer peer) {
+        // Star-gift service message (v40): original gift tile in chat,
+        // history and realtime, rebuilt from the media snapshot.
+        JSONObject giftMedia = msg.optJSONObject("media");
+        if ("service".equals(msg.optString("kind", ""))
+                && giftMedia != null
+                && "star_gift".equals(giftMedia.optString("type", ""))) {
+            try {
+                JSONObject own = new JSONObject()
+                        .put("id", giftMedia.optString("ownership_id", ""))
+                        .put("owner_id", giftMedia.optString("owner_id", ""))
+                        .put("owner_chat_id",
+                                giftMedia.optString("owner_chat_id", ""))
+                        .put("acquired_from",
+                                giftMedia.optString("from_id", ""))
+                        .put("message", giftMedia.optString("message", ""))
+                        .put("name_hidden",
+                                giftMedia.optBoolean("name_hidden", false))
+                        .put("is_displayed",
+                                giftMedia.optBoolean("is_displayed", true))
+                        .put("created_at", msg.optString("created_at", ""));
+                if (!giftMedia.isNull("serial_number")) {
+                    own.put("serial_number",
+                            giftMedia.optInt("serial_number", 0));
+                }
+                JSONObject catalog = new JSONObject()
+                        .put("id", giftMedia.optString("gift_id", ""))
+                        .put("slug", giftMedia.optString("slug", ""))
+                        .put("name", giftMedia.optString("name", ""))
+                        .put("stars_price",
+                                giftMedia.optLong("stars_price", 0))
+                        .put("animation_url",
+                                giftMedia.optString("animation_url", ""))
+                        .put("animation_type",
+                                giftMedia.optString("animation_type", ""))
+                        .put("animation_size",
+                                giftMedia.optLong("animation_size", 0))
+                        .put("rarity",
+                                giftMedia.optString("rarity", "common"));
+                if (!giftMedia.isNull("convert_stars")) {
+                    catalog.put("convert_stars",
+                            giftMedia.optLong("convert_stars", 0));
+                }
+                if (!giftMedia.isNull("upgrade_stars")) {
+                    catalog.put("upgrade_stars",
+                            giftMedia.optLong("upgrade_stars", 0));
+                }
+                if (!giftMedia.isNull("supply_total")) {
+                    catalog.put("supply_total",
+                            giftMedia.optInt("supply_total", 0));
+                    catalog.put("supply_minted",
+                            giftMedia.optInt("supply_minted", 0));
+                }
+                TLRPC.Peer giftPeer = peer != null ? peer
+                        : peerFor("group", msg.optString("chat_id", ""),
+                                null);
+                TLRPC.TL_messageService service =
+                        FlashEconomy.giftServiceMessage(own, catalog,
+                                msg.optString("id"),
+                                msg.optString("sender_id", null),
+                                giftPeer, giftMedia);
+                service.post = giftPeer instanceof TLRPC.TL_peerChannel;
+                return service;
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+        }
         if (peer == null) {
             // peer_id serializes unconditionally; a null peer crashed
             // storage/UI. Fall back to the chat peer from the row.
@@ -2787,7 +2861,7 @@ public final class FlashBridge {
                                 }
                                 JSONObject last = entry.optJSONObject("last_message");
                                 if (last != null) {
-                                    TLRPC.TL_message top = toMessage(last, peer);
+                                    TLRPC.Message top = toMessage(last, peer);
                                     dialog.top_message = top.id;
                                     dialog.last_message_date = top.date;
                                     if (top.out) {
@@ -4642,7 +4716,7 @@ public final class FlashBridge {
                             attachEntitiesAndPoll(msg, entities, kind, sentMedia, () ->
                                     ensureMembers(chatUuid, () -> {
                                 TLRPC.TL_updates updates = new TLRPC.TL_updates();
-                                TLRPC.TL_message message = toMessage(msg, peer);
+                                TLRPC.Message message = toMessage(msg, peer);
                                 // Original send response maps the pending
                                 // local message via updateMessageID
                                 // (random_id -> server id). Without it

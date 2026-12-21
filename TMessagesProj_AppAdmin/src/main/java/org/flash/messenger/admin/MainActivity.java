@@ -368,6 +368,8 @@ public class MainActivity extends Activity {
             {"gift_needs_media_or_animation", "الهدية تحتاج صورة أو أنيميشن قبل النشر."},
             {"gift_unavailable", "هذه الهدية غير متاحة الآن."},
             {"sold_out", "نفدت كمية هذه الهدية."},
+            {"supply_below_minted", "الكمية أقل مما صُكّ بالفعل."},
+            {"sold_out", "نفدت كمية هذه الهدية."},
             {"pack_not_found", "لم يُعثر على حزمة الملصقات."},
             {"pack_has_no_items", "الحزمة فارغة: أضف ملصقًا واحدًا على الأقل قبل النشر."},
             {"item_not_found", "لم يُعثر على الملصق."},
@@ -2420,10 +2422,18 @@ public class MainActivity extends Activity {
                         JSONObject g = rows.optJSONObject(i);
                         if (g == null) continue;
                         final JSONObject gift = g;
+                        String stock = gift.isNull("supply_total")
+                                ? " • غير محدودة"
+                                : " • متبقي " + Math.max(0,
+                                        gift.optLong("supply_total")
+                                        - gift.optLong("supply_minted"))
+                                        + " من "
+                                        + gift.optLong("supply_total");
                         thumbRow(giftThumb(gift), gift.optString("id"),
                                 gift.optString("name", ""),
                                 gift.optLong("stars_price") + " نجمة • "
                                         + gift.optString("rarity", "common")
+                                        + stock
                                         + (gift.optBoolean("is_active")
                                                 ? " • منشورة" : " • مسودة"),
                                 i < rows.length() - 1, v -> giftDetail(gift));
@@ -2436,6 +2446,49 @@ public class MainActivity extends Activity {
         screen(gift.optString("name", ""), true);
         header("معاينة كما تظهر في كتالوج الهدايا");
         addTo(root, giftPreview(gift));
+        shadow();
+        header("المخزون والإيرادات");
+        LinearLayout statsBox = new LinearLayout(this);
+        statsBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(statsBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        detailRowInto(statsBox, "المخزون",
+                gift.isNull("supply_total") ? "غير محدود"
+                        : "متبقي " + Math.max(0,
+                                gift.optLong("supply_total")
+                                - gift.optLong("supply_minted"))
+                                + " • مصكوك "
+                                + gift.optLong("supply_minted")
+                                + " من " + gift.optLong("supply_total"),
+                true);
+        rpc("admin_gift_stats", obj("p_gift", gift.optString("id")),
+                (rows, error) -> ui(() -> {
+                    JSONObject st = rows != null && rows.length() > 0
+                            ? rows.optJSONObject(0) : null;
+                    if (st == null) return;
+                    detailRowInto(statsBox, "مملوكة الآن",
+                            st.optLong("owned_now") + " • قابلة للجمع "
+                                    + st.optLong("collectibles")
+                                    + " • معروضة لإعادة البيع "
+                                    + st.optLong("listed_for_resale"),
+                            true);
+                    detailRowInto(statsBox, "إيرادات النجوم",
+                            st.optLong("revenue_stars") + " نجمة"
+                                    + " • حجم إعادة البيع "
+                                    + st.optLong("resale_volume_stars")
+                                    + " نجمة", true);
+                    JSONArray audit = st.optJSONArray("recent_audit");
+                    if (audit != null) {
+                        for (int i = 0; i < audit.length(); i++) {
+                            JSONObject a = audit.optJSONObject(i);
+                            if (a == null) continue;
+                            detailRowInto(statsBox,
+                                    "تدقيق: " + a.optString("action", ""),
+                                    a.optString("created_at", ""),
+                                    i < audit.length() - 1);
+                        }
+                    }
+                }));
         shadow();
         header("إجراءات");
         boolean active = gift.optBoolean("is_active");
@@ -2625,18 +2678,32 @@ public class MainActivity extends Activity {
             confirmPreview(active ? "حفظ ونشر الهدية" : "حفظ الهدية كمسودة",
                     null, giftPreview(draft),
                     active ? "حفظ ونشر للبيع" : "حفظ كمسودة", false,
-                    () -> rpc("admin_upsert_gift_v3", args, (rows, error) ->
-                            ui(() -> {
-                                toast(error == null ? "تم حفظ الهدية"
-                                        : friendlyError(error));
-                                if (error == null) showGifts();
-                            })));
+                    () -> rpc("admin_upsert_gift_v4", args, (rows, error) -> {
+                        if (error != null
+                                && error.contains("admin_upsert_gift_v4")) {
+                            rpc("admin_upsert_gift_v3", args,
+                                    (rows2, error2) -> ui(() -> {
+                                        toast(error2 == null
+                                                ? "تم حفظ الهدية"
+                                                : friendlyError(error2));
+                                        if (error2 == null) showGifts();
+                                    }));
+                            return;
+                        }
+                        ui(() -> {
+                            toast(error == null ? "تم حفظ الهدية"
+                                    : friendlyError(error));
+                            if (error == null) showGifts();
+                        });
+                    }));
         } catch (Exception e) {
             toast("راجع السعر والكمية");
         }
     }
 
     private void pickUserForGift(JSONObject gift, boolean test) {
+        final String idempotencyKey =
+                java.util.UUID.randomUUID().toString();
         screen((test ? "اختبار هدية: " : "منح هدية: ") + gift.optString("name"), true);
         header("معاينة الهدية");
         addTo(root, giftPreview(gift));
@@ -2666,10 +2733,13 @@ public class MainActivity extends Activity {
                                         (test ? "منح تجريبي إلى " : "منح إلى ")
                                                 + user.optString("display_name", ""),
                                         false,
-                                        () -> rpcDone(test ? "admin_test_gift"
-                                                        : "admin_grant_gift",
+                                        () -> rpcDone(test
+                                                        ? "admin_test_gift_v2"
+                                                        : "admin_grant_gift_v2",
                                                 obj("p_gift", gift.optString("id"),
-                                                        "p_user", user.optString("id")))));
+                                                        "p_user", user.optString("id"),
+                                                        "p_idempotency_key",
+                                                        idempotencyKey))));
                     }
                 }));
     }

@@ -1428,6 +1428,13 @@ final class FlashChats {
                         chat.optString("created_at", null));
                 full.exported_invite = invite;
             }
+            full.can_view_participants = true;
+            // Channel/group gift profile + transfer target: without
+            // this the original sheet says the channel does not
+            // support gifts (v40 owner_chat_id gifts).
+            full.stargifts_available = true;
+            full.can_set_username = true;
+            full.can_delete_channel = true;
             full.notify_settings = new TLRPC.TL_peerNotifySettings();
             full.ttl_period = chat.optInt("ttl_period", 0);
             full.slowmode_seconds = chat.optInt("slow_mode_seconds",
