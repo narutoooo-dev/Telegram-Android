@@ -1130,7 +1130,47 @@ final class FlashBusiness {
             return true;
         }
         if (request instanceof TLRPC.TL_messages_setHistoryTTL) {
-            FlashBridge.ok(cb, new TLRPC.TL_updates());
+            // Auto-Delete from the original profile menu was a fake
+            // success: nothing persisted, reopening showed Off again.
+            // Persist chats.ttl_period for the resolved dialog (bot
+            // direct chats included) and answer the original update.
+            TLRPC.TL_messages_setHistoryTTL req =
+                    (TLRPC.TL_messages_setHistoryTTL) request;
+            FlashBridge.resolveChat(req.peer, new FlashBridge.ChatResolver() {
+                @Override public void onChat(String chatUuid,
+                                             TLRPC.Peer peer) {
+                    try {
+                        FlashBridge.client().update("chats",
+                                "id=eq." + chatUuid,
+                                new JSONObject().put("ttl_period",
+                                        Math.max(0, req.period)),
+                                new FlashSupabaseClient.Callback<JSONArray>() {
+                                    @Override public void onSuccess(JSONArray rows) {
+                                        TLRPC.TL_updates updates =
+                                                new TLRPC.TL_updates();
+                                        org.telegram.tgnet.tl.TL_update
+                                                .TL_updatePeerHistoryTTL update =
+                                                new org.telegram.tgnet.tl.TL_update
+                                                        .TL_updatePeerHistoryTTL();
+                                        update.peer = peer;
+                                        update.ttl_period = Math.max(0,
+                                                req.period);
+                                        updates.updates.add(update);
+                                        FlashBridge.ok(cb, updates);
+                                    }
+                                    @Override public void onError(int c, String m) {
+                                        FlashBridge.err(cb, 403,
+                                                "CHAT_ADMIN_REQUIRED");
+                                    }
+                                });
+                    } catch (Exception e) {
+                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                }
+                @Override public void onError() {
+                    FlashBridge.err(cb, 400, "PEER_ID_INVALID");
+                }
+            });
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getPaidReactionPrivacy

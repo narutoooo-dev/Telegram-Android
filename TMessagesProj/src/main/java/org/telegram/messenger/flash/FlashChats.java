@@ -4024,6 +4024,12 @@ final class FlashChats {
         }
     }
 
+    /**
+     * Delete-and-Block / Stop / Restart for bots: blocks.blocked_id is
+     * an FK to profiles, so blocking BotFather always failed. Bots use
+     * bot_blocks (migration v41); botfather_handle checks it, so a
+     * stopped bot stays silent until Restart unblocks + /start.
+     */
     private static void setBlock(TLRPC.InputPeer peer, boolean block,
                                  RequestDelegate cb) {
         FlashBridge.peerIds(peer, (authorId, chatId, peerTl) -> {
@@ -4031,27 +4037,73 @@ final class FlashChats {
                 FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
                 return;
             }
-            String me = FlashBridge.client().getUserId();
+            if (FlashBridge.botUsernameForLong(
+                    FlashBridge.longId(authorId)) != null) {
+                setBotBlock(authorId, block, cb);
+                return;
+            }
+            FlashBridge.client().select("bots",
+                    "id=eq." + authorId + "&select=id,username",
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject bot = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            if (bot != null) {
+                                FlashBridge.rememberBot(authorId,
+                                        bot.optString("username", "bot"));
+                                setBotBlock(authorId, block, cb);
+                            } else {
+                                setUserBlock(authorId, block, cb);
+                            }
+                        }
+                        @Override public void onError(int c, String m) {
+                            setUserBlock(authorId, block, cb);
+                        }
+                    });
+        });
+    }
+
+    private static void setBotBlock(String botId, boolean block,
+                                    RequestDelegate cb) {
+        String me = FlashBridge.client().getUserId();
+        FlashSupabaseClient.Callback<JSONArray> done =
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                    }
+                    @Override public void onError(int code, String msg) {
+                        // Duplicate block row = already stopped.
+                        if (block && (code == 409
+                                || (msg != null && msg.contains("duplicate")))) {
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        } else {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    }
+                };
+        try {
             if (block) {
-                try {
-                    JSONObject row = new JSONObject()
-                            .put("blocker_id", me)
-                            .put("blocked_id", authorId);
-                    FlashBridge.client().upsert("blocks", "blocker_id,blocked_id", row,
-                            new FlashSupabaseClient.Callback<JSONArray>() {
-                                @Override public void onSuccess(JSONArray rows) {
-                                    FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
-                                }
-                                @Override public void onError(int code, String msg) {
-                                    FlashBridge.err(cb, 500, "FLASH_ERROR");
-                                }
-                            });
-                } catch (Exception e) {
-                    FlashBridge.err(cb, 500, "FLASH_ERROR");
-                }
+                FlashBridge.client().insert("bot_blocks",
+                        new JSONObject().put("user_id", me)
+                                .put("bot_id", botId), done);
             } else {
-                FlashBridge.client().delete("blocks",
-                        "blocker_id=eq." + me + "&blocked_id=eq." + authorId,
+                FlashBridge.client().delete("bot_blocks",
+                        "user_id=eq." + me + "&bot_id=eq." + botId, done);
+            }
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static void setUserBlock(String authorId, boolean block,
+                                     RequestDelegate cb) {
+        String me = FlashBridge.client().getUserId();
+        if (block) {
+            try {
+                JSONObject row = new JSONObject()
+                        .put("blocker_id", me)
+                        .put("blocked_id", authorId);
+                FlashBridge.client().upsert("blocks", "blocker_id,blocked_id", row,
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
                                 FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
@@ -4060,8 +4112,21 @@ final class FlashChats {
                                 FlashBridge.err(cb, 500, "FLASH_ERROR");
                             }
                         });
+            } catch (Exception e) {
+                FlashBridge.err(cb, 500, "FLASH_ERROR");
             }
-        });
+        } else {
+            FlashBridge.client().delete("blocks",
+                    "blocker_id=eq." + me + "&blocked_id=eq." + authorId,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        }
     }
 
     private static void getBlocked(RequestDelegate cb) {
@@ -4074,26 +4139,48 @@ final class FlashChats {
                             JSONObject row = rows.optJSONObject(i);
                             if (row != null) ids.add(row.optString("blocked_id"));
                         }
-                        FlashBridge.loadProfilesExisting(ids, users -> {
-                            TLRPC.TL_contacts_blocked res =
-                                    new TLRPC.TL_contacts_blocked();
-                            for (TLRPC.User user : users) {
-                                TLRPC.TL_peerBlocked blocked =
-                                        new TLRPC.TL_peerBlocked();
-                                TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
-                                peer.user_id = user.id;
-                                blocked.peer_id = peer;
-                                blocked.date = (int) (System.currentTimeMillis() / 1000);
-                                res.blocked.add(blocked);
-                                res.users.add(user);
-                            }
-                            FlashBridge.ok(cb, res);
-                        });
+                        // Stopped bots merge into the same original
+                        // blocked list (profile menu then shows Restart).
+                        FlashBridge.client().select("bot_blocks",
+                                "user_id=eq." + me + "&select=bot_id",
+                                new FlashSupabaseClient.Callback<JSONArray>() {
+                                    @Override public void onSuccess(JSONArray bots) {
+                                        for (int i = 0; i < bots.length(); i++) {
+                                            JSONObject row = bots.optJSONObject(i);
+                                            if (row != null) {
+                                                ids.add(row.optString("bot_id"));
+                                            }
+                                        }
+                                        sendBlocked(ids, cb);
+                                    }
+                                    @Override public void onError(int c, String m) {
+                                        sendBlocked(ids, cb);
+                                    }
+                                });
                     }
                     @Override public void onError(int code, String msg) {
                         FlashBridge.ok(cb, new TLRPC.TL_contacts_blocked());
                     }
                 });
+    }
+
+    private static void sendBlocked(ArrayList<String> ids,
+                                    RequestDelegate cb) {
+        FlashBridge.loadProfilesExisting(ids, users -> {
+            TLRPC.TL_contacts_blocked res =
+                    new TLRPC.TL_contacts_blocked();
+            for (TLRPC.User user : users) {
+                TLRPC.TL_peerBlocked blocked =
+                        new TLRPC.TL_peerBlocked();
+                TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
+                peer.user_id = user.id;
+                blocked.peer_id = peer;
+                blocked.date = (int) (System.currentTimeMillis() / 1000);
+                res.blocked.add(blocked);
+                res.users.add(user);
+            }
+            FlashBridge.ok(cb, res);
+        });
     }
 
     private static void importContacts(ArrayList<TLRPC.TL_inputPhoneContact> contacts,

@@ -66,6 +66,7 @@ import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
 import org.telegram.messenger.browser.Browser;
+import org.telegram.messenger.flash.FlashBridge;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -278,7 +279,7 @@ public class ChangeUsernameActivity extends BaseFragment {
                     if (username == null || ((UsernameCell) view).loading) {
                         return;
                     }
-                    if (username.editable && botId == 0) {
+                    if (username.editable) {
                         listView.smoothScrollToPosition(0);
                         focusUsernameField(true);
                         return;
@@ -1001,7 +1002,7 @@ public class ChangeUsernameActivity extends BaseFragment {
             }
 
             active = username.active;
-            editable = botId == 0 && username.editable;
+            editable = username.editable;
             updateUsername(username.username);
             if (isProfile) {
                 activeView.setText(editable ? LocaleController.getString(R.string.UsernameProfileLinkEditable) : (active ? LocaleController.getString(R.string.UsernameProfileLinkActive) : LocaleController.getString(R.string.UsernameProfileLinkInactive)), animated, !active);
@@ -1402,7 +1403,49 @@ public class ChangeUsernameActivity extends BaseFragment {
 
     private void saveName() {
         if (botId != 0) {
-            finishFragment();
+            // Original bot public-link screen: upstream changes bot
+            // usernames through BotFather, so Save was a no-op here.
+            // On our server the owner edits BotFather (and own bots)
+            // in this same screen; the RPC enforces owner-only,
+            // uniqueness and the reserved @botfather alias.
+            TLRPC.User botUser = getUser();
+            if (botUser == null || !botUser.bot_can_edit) {
+                finishFragment();
+                return;
+            }
+            String newName = username == null ? "" : username.trim();
+            if (newName.startsWith("@")) {
+                newName = newName.substring(1);
+            }
+            String currentName = UserObject.getPublicUsername(botUser);
+            if (newName.equals(currentName == null ? "" : currentName)) {
+                finishFragment();
+                return;
+            }
+            if (!checkUserName(newName, false)) {
+                shakeIfOff();
+                return;
+            }
+            final AlertDialog progressDialog = new AlertDialog(
+                    getParentActivity(), AlertDialog.ALERT_TYPE_SPINNER);
+            progressDialog.show();
+            FlashBridge.renameBotUsername(botId, newName, (ok, error) -> {
+                AndroidUtilities.runOnUIThread(() -> {
+                    try {
+                        progressDialog.dismiss();
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                    if (ok) {
+                        finishFragment();
+                    } else {
+                        shakeIfOff();
+                        BulletinFactory.of(ChangeUsernameActivity.this)
+                                .showForError(error == null
+                                        ? "USERNAME_INVALID" : error);
+                    }
+                });
+            });
             return;
         }
         if (username.startsWith("@")) {

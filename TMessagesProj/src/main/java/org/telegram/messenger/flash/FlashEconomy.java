@@ -1218,14 +1218,14 @@ final class FlashEconomy {
                             nonBotFatherChats.add(chatId);
                             return;
                         }
-                        FlashBridge.client().select("bots",
-                                "select=username&id=eq." + botId,
+                        // is_system survives an owner username change;
+                        // selectBots falls back pre-v41.
+                        FlashBridge.selectBots("id=eq." + botId,
                                 new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray bots) {
                                         JSONObject bot = bots.length() > 0
                                                 ? bots.optJSONObject(0) : null;
-                                        if (bot != null && "botfather".equals(
-                                                bot.optString("username"))) {
+                                        if (FlashBridge.isSystemBot(bot)) {
                                             botFatherChats.add(chatId);
                                             botFatherReply(chatId, text);
                                         } else {

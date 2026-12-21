@@ -2906,7 +2906,7 @@ public class MainActivity extends Activity {
 
     private void editBotFather() {
         screen("تعديل BotFather", true);
-        info("للمالك فقط. اليوزرنيم @botfather محمي ولا يتغير. التعديلات تصل للمستخدمين لحظيًا وتُسجَّل في التدقيق. المستخدمون العاديون يستخدمون أوامر BotFather فقط لإنشاء بوتاتهم.");
+        info("للمالك فقط. الاسم والصورة والوصف واليوزرنيم تُعدَّل من بروفايل BotFather في التطبيق الأساسي بالقلم، و@botfather محفوظ دائمًا كاسم بديل. هنا النصوص والأوامر والخصوصية والصيانة. التعديلات تصل للمستخدمين لحظيًا وتُسجَّل في التدقيق.");
         EditTextBoldCursor name = field("الاسم", false);
         EditTextBoldCursor desc = field("النبذة / الوصف", false);
         EditTextBoldCursor welcome = field("رسالة الترحيب / البدء", false);
@@ -2915,19 +2915,22 @@ public class MainActivity extends Activity {
         commands.setMaxLines(6);
         EditTextBoldCursor photo = field("رابط الصورة", false);
         EditTextBoldCursor maintenance = field("رسالة الصيانة عند الإيقاف", false);
-        select("bots", "select=id,username,display_name,description,photo_url,welcome_message,commands_text,maintenance_message,is_active,is_verified,is_official&username=eq.botfather", (rows, error) ->
-                ui(() -> {
-                    JSONObject b = rows != null && rows.length() > 0
-                            ? rows.optJSONObject(0) : null;
-                    if (b != null) {
-                        name.setText(b.optString("display_name"));
-                        desc.setText(b.optString("description"));
-                        welcome.setText(b.optString("welcome_message"));
-                        commands.setText(b.optString("commands_text"));
-                        photo.setText(b.optString("photo_url", ""));
-                        maintenance.setText(b.optString("maintenance_message"));
-                    }
-                }));
+        EditTextBoldCursor privacy = field("نص الخصوصية (/privacy)", false);
+        privacy.setMaxLines(6);
+        final String[] bfUsername = {"botfather"};
+        // is_system is BotFather's stable identity (v41); fall back to
+        // the username before the migration is applied.
+        select("bots", "select=id,username,display_name,description,photo_url,welcome_message,commands_text,maintenance_message,privacy_text,is_active,is_verified,is_official&is_system=eq.true", (rows, error) -> {
+            if (error != null || rows == null || rows.length() == 0) {
+                select("bots", "select=id,username,display_name,description,photo_url,welcome_message,commands_text,maintenance_message,is_active,is_verified,is_official&username=eq.botfather", (rows2, error2) ->
+                        ui(() -> fillBotFather(rows2, name, desc, welcome,
+                                commands, photo, maintenance, privacy,
+                                bfUsername)));
+                return;
+            }
+            ui(() -> fillBotFather(rows, name, desc, welcome, commands,
+                    photo, maintenance, privacy, bfUsername));
+        });
         header("معاينة BotFather كما يظهر للمستخدمين");
         LinearLayout previewBox = new LinearLayout(this);
         previewBox.setOrientation(LinearLayout.VERTICAL);
@@ -2939,7 +2942,7 @@ public class MainActivity extends Activity {
                     "id", "botfather",
                     "display_name", name.getText().toString().trim().isEmpty()
                             ? "BotFather" : name.getText().toString().trim(),
-                    "username", "botfather",
+                    "username", bfUsername[0],
                     "description", desc.getText().toString().trim(),
                     "photo_url", photo.getText().toString().trim(),
                     "is_verified", true, "is_official", true,
@@ -2961,37 +2964,59 @@ public class MainActivity extends Activity {
                 "حفظ BotFather", null, botPreview(obj(
                         "id", "botfather",
                         "display_name", name.getText().toString().trim(),
-                        "username", "botfather",
+                        "username", bfUsername[0],
                         "description", desc.getText().toString().trim(),
                         "photo_url", photo.getText().toString().trim(),
                         "is_verified", true, "is_official", true,
                         "is_active", true, "is_scam", false, "is_fake", false)),
                 "حفظ وتفعيل", false,
                 () -> saveBotFather(name, desc, welcome, commands, photo,
-                        maintenance, true)));
+                        maintenance, privacy, true)));
         row("حفظ وإيقاف مع رسالة الصيانة", null, false, v -> confirmPreview(
                 "إيقاف BotFather", null, botPreview(obj(
                         "id", "botfather",
                         "display_name", name.getText().toString().trim(),
-                        "username", "botfather",
+                        "username", bfUsername[0],
                         "description", maintenance.getText().toString().trim(),
                         "photo_url", photo.getText().toString().trim(),
                         "is_verified", true, "is_official", true,
                         "is_active", false, "is_scam", false, "is_fake", false)),
                 "حفظ وإيقاف", true,
                 () -> saveBotFather(name, desc, welcome, commands, photo,
-                        maintenance, false)));
+                        maintenance, privacy, false)));
         shadow();
+    }
+
+    private void fillBotFather(org.json.JSONArray rows,
+            EditTextBoldCursor name, EditTextBoldCursor desc,
+            EditTextBoldCursor welcome, EditTextBoldCursor commands,
+            EditTextBoldCursor photo, EditTextBoldCursor maintenance,
+            EditTextBoldCursor privacy, String[] bfUsername) {
+        JSONObject b = rows != null && rows.length() > 0
+                ? rows.optJSONObject(0) : null;
+        if (b == null) return;
+        bfUsername[0] = b.optString("username", "botfather");
+        name.setText(b.optString("display_name"));
+        desc.setText(b.optString("description"));
+        welcome.setText(b.optString("welcome_message"));
+        commands.setText(b.optString("commands_text"));
+        photo.setText(b.optString("photo_url", ""));
+        maintenance.setText(b.optString("maintenance_message"));
+        privacy.setText(b.optString("privacy_text", ""));
     }
 
     private void saveBotFather(EditTextBoldCursor name, EditTextBoldCursor desc,
             EditTextBoldCursor welcome, EditTextBoldCursor commands,
-            EditTextBoldCursor photo, EditTextBoldCursor maintenance, boolean active) {
+            EditTextBoldCursor photo, EditTextBoldCursor maintenance,
+            EditTextBoldCursor privacy, boolean active) {
         if (name.getText().toString().trim().isEmpty()) {
             toast("اسم BotFather لا يمكن أن يكون فارغًا"); return;
         }
         String photoUrl = photo.getText().toString().trim();
-        if (!photoUrl.isEmpty() && !photoUrl.startsWith("https://")) {
+        // https link, or an avatars-bucket path set from the main app
+        // pencil screen; anything else is rejected server-side too.
+        if (!photoUrl.isEmpty() && !photoUrl.startsWith("https://")
+                && photoUrl.contains("://")) {
             toast("رابط الصورة يجب أن يبدأ بـ https://"); return;
         }
         rpc("admin_edit_botfather", obj(
@@ -3002,7 +3027,8 @@ public class MainActivity extends Activity {
                 "p_photo_url", photo.getText().toString().trim(),
                 "p_verified", true, "p_official", true,
                 "p_active", active,
-                "p_maintenance", maintenance.getText().toString().trim()),
+                "p_maintenance", maintenance.getText().toString().trim(),
+                "p_privacy", privacy.getText().toString().trim()),
                 (rows, error) -> toast(error == null
                         ? "تم حفظ BotFather ووصل لحظيًا"
                         : friendlyError(error)));

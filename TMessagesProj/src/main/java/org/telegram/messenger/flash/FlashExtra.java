@@ -75,6 +75,43 @@ final class FlashExtra {
             updateColor((TL_account.updateColor) request, cb);
             return true;
         }
+        if (request instanceof TL_bots.setBotInfo) {
+            setBotInfo((TL_bots.setBotInfo) request, cb);
+            return true;
+        }
+        if (request instanceof TL_bots.toggleUsername) {
+            // Single active username per bot on our server; the system
+            // bot's username can never be deactivated (original screen
+            // would otherwise strand @botfather with no public link).
+            TL_bots.toggleUsername req = (TL_bots.toggleUsername) request;
+            String botId = req.bot == null ? null
+                    : FlashBridge.uuidForLong(req.bot.user_id);
+            if (botId == null) {
+                FlashBridge.err(cb, 400, "USERNAME_INVALID");
+                return true;
+            }
+            FlashBridge.selectBots("id=eq." + botId,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject bot = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            if (bot == null || (!req.active
+                                    && FlashBridge.isSystemBot(bot))) {
+                                FlashBridge.err(cb, 400, "USERNAME_INVALID");
+                            } else {
+                                FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                            }
+                        }
+                        @Override public void onError(int c, String m) {
+                            FlashBridge.err(cb, 400, "USERNAME_INVALID");
+                        }
+                    });
+            return true;
+        }
+        if (request instanceof TL_bots.reorderUsernames) {
+            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+            return true;
+        }
         if (request instanceof TLRPC.TL_photos_uploadProfilePhoto) {
             uploadProfilePhoto((TLRPC.TL_photos_uploadProfilePhoto) request, cb);
             return true;
@@ -1196,11 +1233,64 @@ final class FlashExtra {
                 });
     }
 
+    /**
+     * Original ChatEditActivity save for a bot (the pencil screen):
+     * name flag 8, about flag 1, description flag 2. Previously no
+     * handler existed, so saving fell through to FLASH_ERROR. The
+     * server RPC is the gate: BotFather only for role=owner (never
+     * appointed admins), a user bot only for its owner; verified /
+     * official / active are never touched by this path.
+     */
+    private static void setBotInfo(TL_bots.setBotInfo req,
+                                   RequestDelegate cb) {
+        String botId = req.bot == null ? null
+                : FlashBridge.uuidForLong(req.bot.user_id);
+        if (botId == null) {
+            FlashBridge.err(cb, 400, "USER_ID_INVALID");
+            return;
+        }
+        try {
+            JSONObject args = new JSONObject().put("p_bot", botId);
+            if ((req.flags & 8) != 0 && req.name != null) {
+                args.put("p_name", req.name.trim());
+            }
+            if ((req.flags & 1) != 0 && req.about != null) {
+                args.put("p_about", req.about);
+            }
+            if ((req.flags & 2) != 0 && req.description != null) {
+                args.put("p_description", req.description);
+            }
+            editBotProfile(args, cb, true);
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    static void editBotProfile(JSONObject args, RequestDelegate cb,
+                               boolean boolResult) {
+        FlashBridge.client().rpc("owner_edit_bot_profile", args,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject bot = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        FlashBridge.pushBotRow(bot);
+                        if (boolResult) {
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        }
+                    }
+                    @Override public void onError(int code, String msg) {
+                        String m = msg == null ? "" : msg;
+                        FlashBridge.err(cb, 403, m.contains("owner_only")
+                                ? "BOT_EDIT_FORBIDDEN" : "FLASH_ERROR");
+                    }
+                });
+    }
+
     /** Bot profile in the original profile screen (v24 bots table). */
     private static void getFullBot(String botId, RequestDelegate cb) {
-        FlashBridge.client().select("bots",
-                "id=eq." + botId + "&is_active=eq.true&select="
-                        + FlashBridge.BOT_SELECT,
+        // Role first: botUser() decides the owner pencil from it.
+        FlashBridge.ensureSelfProfile(() -> FlashBridge.selectBots(
+                "id=eq." + botId + "&is_active=eq.true",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject bot = rows.length() > 0
@@ -1230,31 +1320,87 @@ final class FlashExtra {
                         info.description = desc == null
                                 || "null".equals(desc) ? "" : desc;
                         info.flags |= 2;
+                        // Commands: jsonb when seeded, else parse the
+                        // Admin-edited commands_text ("/cmd - text").
                         JSONArray commands = bot.optJSONArray("commands");
-                        if (commands != null && commands.length() > 0) {
+                        if (commands != null) {
                             for (int i = 0; i < commands.length(); i++) {
                                 JSONObject c = commands.optJSONObject(i);
                                 if (c == null) continue;
-                                TLRPC.TL_botCommand cmd =
-                                        new TLRPC.TL_botCommand();
-                                cmd.command = c.optString("command", "");
-                                cmd.description = c.optString("description", "");
-                                if (!cmd.command.isEmpty()) {
-                                    info.commands.add(cmd);
+                                addBotCommand(info, c.optString("command", ""),
+                                        c.optString("description", ""));
+                            }
+                        }
+                        if (info.commands.isEmpty()) {
+                            String text = bot.optString("commands_text", "");
+                            if (text != null && !"null".equals(text)) {
+                                for (String line : text.split("\\n")) {
+                                    String t = line.trim();
+                                    if (!t.startsWith("/")) continue;
+                                    int dash = t.indexOf(" - ");
+                                    String cmd = dash > 0
+                                            ? t.substring(1, dash).trim()
+                                            : t.substring(1).trim();
+                                    String d = dash > 0
+                                            ? t.substring(dash + 3).trim() : "";
+                                    addBotCommand(info, cmd, d);
                                 }
                             }
-                            if (!info.commands.isEmpty()) info.flags |= 4;
                         }
+                        if (FlashBridge.isSystemBot(bot)) {
+                            // Privacy menu item sends /privacy in the
+                            // original chat; server replies with the
+                            // Admin-edited privacy text. Without this
+                            // command the sheet opened Telegram's
+                            // external default policy page.
+                            addBotCommand(info, "privacy",
+                                    "Privacy policy");
+                        }
+                        if (!info.commands.isEmpty()) info.flags |= 4;
                         full.bot_info = info;
                         full.flags |= 1 << 3;
                         res.full_user = full;
                         res.users.add(FlashBridge.botUser(bot));
-                        FlashBridge.ok(cb, res);
+                        // Auto-Delete state for the original menu: the
+                        // direct bot chat's ttl_period, if opened.
+                        String me = FlashBridge.client().getUserId();
+                        FlashBridge.client().select("chats",
+                                "bot_id=eq." + botId
+                                        + "&owner_id=eq." + me
+                                        + "&select=ttl_period&limit=1",
+                                new FlashSupabaseClient.Callback<JSONArray>() {
+                                    @Override public void onSuccess(JSONArray chats) {
+                                        JSONObject chat = chats.length() > 0
+                                                ? chats.optJSONObject(0) : null;
+                                        int ttl = chat == null ? 0
+                                                : chat.optInt("ttl_period", 0);
+                                        if (ttl > 0) {
+                                            full.ttl_period = ttl;
+                                            full.flags |= 1 << 14;
+                                        }
+                                        FlashBridge.ok(cb, res);
+                                    }
+                                    @Override public void onError(int c, String m) {
+                                        FlashBridge.ok(cb, res);
+                                    }
+                                });
                     }
                     @Override public void onError(int code, String msg) {
                         FlashBridge.err(cb, 400, "USER_ID_INVALID");
                     }
-                });
+                }));
+    }
+
+    private static void addBotCommand(TL_bots.TL_botInfo info, String command,
+                                      String description) {
+        if (command == null || command.isEmpty()) return;
+        for (TLRPC.BotCommand existing : info.commands) {
+            if (command.equals(existing.command)) return;
+        }
+        TLRPC.TL_botCommand cmd = new TLRPC.TL_botCommand();
+        cmd.command = command;
+        cmd.description = description == null ? "" : description;
+        info.commands.add(cmd);
     }
 
     private static int parseInt(String value) {
@@ -1323,9 +1469,32 @@ final class FlashExtra {
                                     @Override public void onSuccess(JSONArray chats) {
                                         if (chats.length() > 0) {
                                             FlashBridge.err(cb, 400, "USERNAME_OCCUPIED");
-                                        } else {
-                                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                                            return;
                                         }
+                                        // Bots were not checked: @botfather
+                                        // (and any bot name) looked free in
+                                        // the original username screen.
+                                        FlashBridge.client().select("bots",
+                                                "username=eq." + encode(name)
+                                                        + "&select=id",
+                                                new FlashSupabaseClient.Callback<JSONArray>() {
+                                                    @Override public void onSuccess(JSONArray bots) {
+                                                        if (bots.length() > 0) {
+                                                            FlashBridge.err(cb, 400, "USERNAME_OCCUPIED");
+                                                        } else if ("botfather".equals(name)
+                                                                && !FlashBridge.viewerIsOwner()) {
+                                                            // Reserved forever for
+                                                            // the system bot, even
+                                                            // after an owner rename.
+                                                            FlashBridge.err(cb, 400, "USERNAME_OCCUPIED");
+                                                        } else {
+                                                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                                                        }
+                                                    }
+                                                    @Override public void onError(int c, String m) {
+                                                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                                                    }
+                                                });
                                     }
                                     @Override public void onError(int code, String msg) {
                                         FlashBridge.err(cb, 500, "FLASH_ERROR");
@@ -1475,12 +1644,53 @@ final class FlashExtra {
             FlashBridge.err(cb, 400, "PHOTO_INVALID");
             return;
         }
+        // Original bot edit screen sends req.bot (flag 32). It was
+        // ignored, so changing BotFather's photo would have replaced
+        // Naruto's own avatar. Bot photos go through the owner RPC.
+        String botId = req.bot == null ? null
+                : FlashBridge.uuidForLong(req.bot.user_id);
         String mime = FlashFiles.mime(req.file.name, "image/jpeg");
-        String path = FlashFiles.newPath(me, req.file.name, mime);
+        String path = FlashFiles.newPath(botId != null ? botId : me,
+                req.file.name, mime);
         FlashFiles.upload("avatars", path, bytes, mime, () -> {
             FlashFiles.forget(req.file);
-            setAvatar(path, bytes.length, cb);
+            if (botId != null) {
+                setBotPhoto(botId, path, bytes.length, cb);
+            } else {
+                setAvatar(path, bytes.length, cb);
+            }
         }, () -> FlashBridge.err(cb, 500, "FLASH_ERROR"));
+    }
+
+    private static void setBotPhoto(String botId, String path, long size,
+                                    RequestDelegate cb) {
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_bot", botId)
+                    .put("p_photo_url", path == null ? "" : path);
+            FlashBridge.client().rpc("owner_edit_bot_profile", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject bot = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            FlashBridge.pushBotRow(bot);
+                            TLRPC.TL_photos_photo res =
+                                    new TLRPC.TL_photos_photo();
+                            res.photo = path == null
+                                    ? new TLRPC.TL_photoEmpty()
+                                    : FlashFiles.photo(FlashFiles.mediaJson(
+                                            "avatars", path, "image/jpeg",
+                                            640, 640, 0, size, "avatar.jpg",
+                                            "photo"));
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 403, "BOT_EDIT_FORBIDDEN");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
     }
 
     private static void setAvatar(String path, long size, RequestDelegate cb) {
@@ -1511,6 +1721,24 @@ final class FlashExtra {
 
     private static void updateProfilePhoto(TLRPC.TL_photos_updateProfilePhoto req,
                                            RequestDelegate cb) {
+        String botId = req.bot == null ? null
+                : FlashBridge.uuidForLong(req.bot.user_id);
+        boolean clear = req.id == null
+                || req.id instanceof TLRPC.TL_inputPhotoEmpty;
+        if (botId != null) {
+            // Delete-photo from the original bot edit screen.
+            if (clear) {
+                setBotPhoto(botId, null, 0, cb);
+                return;
+            }
+            String[] botRef = FlashFiles.parseReference(req.id.file_reference);
+            if (botRef == null) {
+                FlashBridge.err(cb, 400, "PHOTO_INVALID");
+                return;
+            }
+            setBotPhoto(botId, botRef[1], parseLong(botRef[3]), cb);
+            return;
+        }
         String[] ref = req.id == null ? null
                 : FlashFiles.parseReference(req.id.file_reference);
         if (ref == null) {
@@ -1605,10 +1833,15 @@ final class FlashExtra {
                             FlashBridge.ok(cb, res);
                             return;
                         }
-                        FlashBridge.client().select("bots",
-                                "username=eq." + encode(name)
-                                        + "&is_active=eq.true&select="
-                                        + FlashBridge.BOT_SELECT,
+                        // @botfather stays reserved as an alias for the
+                        // system bot even if the owner renamed it, so
+                        // old links / deep links keep resolving.
+                        String botFilter = "botfather".equals(name)
+                                ? "or=(username.eq.botfather,is_system.eq.true)"
+                                        + "&is_active=eq.true&limit=1"
+                                : "username=eq." + encode(name)
+                                        + "&is_active=eq.true";
+                        FlashBridge.selectBots(botFilter,
                                 new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray bots) {
                                         JSONObject bot = bots.length() > 0

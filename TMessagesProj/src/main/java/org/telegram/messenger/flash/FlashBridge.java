@@ -49,7 +49,66 @@ public final class FlashBridge {
     private static String pendingCode = "";
     private static String pendingRecoveryEmail = "";
     private static boolean viewerIsOwner = false;
+    private static String viewerRoleUid = null;
     static JSONObject selfProfile;
+
+    // BotFather pencil root cause: the original profile screen shows the
+    // edit pencil for a bot only when user.bot && user.bot_can_edit
+    // (ProfileActivity.createActionBarMenu), and bot_can_edit was never
+    // set anywhere; a user.self hack on the profile path could not help
+    // because BotFather is a bots-table row built by botUser(), and
+    // self=true also swapped the whole menu to the own-profile menu
+    // (hiding Share/Privacy/Report/Delete-and-Block). Owner identity is
+    // therefore tracked here, refreshed from the server profile whenever
+    // it is seen, cached per-uid for cold start, and the server RPC/RLS
+    // (migration v41) remains the real gate: appointed admins and
+    // ordinary users never get the flag and cannot edit even directly.
+    static boolean viewerIsOwner() {
+        String me = client().getUserId();
+        if (me == null) return false;
+        if (me.equals(viewerRoleUid)) return viewerIsOwner;
+        if (selfProfile != null && me.equals(selfProfile.optString("id"))) {
+            rememberViewerRole(selfProfile);
+            return viewerIsOwner;
+        }
+        // Cold start before any profile load: per-uid cache only, so an
+        // account switch can never inherit the previous owner's pencil.
+        viewerIsOwner = idMap().getBoolean("role_owner_" + me, false);
+        viewerRoleUid = me;
+        return viewerIsOwner;
+    }
+
+    static void rememberViewerRole(JSONObject profile) {
+        if (profile == null) return;
+        String me = client().getUserId();
+        if (me == null || !me.equals(profile.optString("id"))) return;
+        selfProfile = profile;
+        viewerIsOwner = "owner".equals(profile.optString("role"));
+        viewerRoleUid = me;
+        idMap().edit().putBoolean("role_owner_" + me, viewerIsOwner).apply();
+    }
+
+    /** Load the signed-in profile once if role is still unknown. */
+    static void ensureSelfProfile(Runnable done) {
+        String me = client().getUserId();
+        if (me == null || (selfProfile != null
+                && me.equals(selfProfile.optString("id")))) {
+            if (done != null) done.run();
+            return;
+        }
+        client().select("profiles", "id=eq." + me + "&select=" + PROFILE_SELECT,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        if (rows.length() > 0) {
+                            rememberViewerRole(rows.optJSONObject(0));
+                        }
+                        if (done != null) done.run();
+                    }
+                    @Override public void onError(int code, String msg) {
+                        if (done != null) done.run();
+                    }
+                });
+    }
     static String selfPhone = "";
     private static String profileLinkBase = "https://flash.deltadev.me/";
     // Min-version / forced update (Admin: admin_set_min_version_v2, v24).
@@ -449,8 +508,27 @@ public final class FlashBridge {
                         ? user.emoji_status
                         : new TLRPC.TL_emojiStatusEmpty();
                 updates.updates.add(statusUpdate);
-                if (user.self) selfProfile = record;
+                if (user.self) rememberViewerRole(record);
                 pushUpdates(updates);
+            } else if ("bots".equals(table) && record != null) {
+                // BotFather (and any bot) profile edits reach a second
+                // account live: name/photo/username/verified refresh in
+                // the original profile + chat list without a reload.
+                // botUser() recomputes bot_can_edit for THIS viewer, so
+                // the pencil never leaks to appointed/ordinary accounts.
+                ensureSelfProfile(() -> {
+                    TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                    TLRPC.TL_user user = botUser(record);
+                    updates.users.add(user);
+                    TL_update.TL_updateUserName update =
+                            new TL_update.TL_updateUserName();
+                    update.user_id = user.id;
+                    update.first_name = user.first_name;
+                    update.last_name = "";
+                    updates.updates.add(update);
+                    pushUpdates(updates);
+                    loadDialogs(null);
+                });
             } else if ("user_presence".equals(table) && record != null) {
                 TLRPC.TL_updates updates = new TLRPC.TL_updates();
                 TL_update.TL_updateUserStatus update = new TL_update.TL_updateUserStatus();
@@ -768,6 +846,13 @@ public final class FlashBridge {
                         + (req.last_name == null ? "" : req.last_name)).trim();
                 updateProfileName(name, cb);
             } else if (object instanceof TLRPC.TL_auth_logOut) {
+                String me = client().getUserId();
+                if (me != null) {
+                    idMap().edit().remove("role_owner_" + me).apply();
+                }
+                viewerIsOwner = false;
+                viewerRoleUid = null;
+                selfProfile = null;
                 FlashRealtimeTransport.stop();
                 new FlashAuth(client()).signOut();
                 ok(cb, new TLRPC.TL_auth_loggedOut());
@@ -1299,8 +1384,7 @@ public final class FlashBridge {
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject profile = rows.length() > 0 ? rows.optJSONObject(0) : null;
-                        selfProfile = profile;
-                        viewerIsOwner = profile != null && "owner".equals(profile.optString("role"));
+                        rememberViewerRole(profile);
                         try { FlashPush.registerCurrent(); } catch (Exception e) { FileLog.e(e); }
                         try { startRealtime(); } catch (Exception e) { FileLog.e(e); }
                         loadAppConfig();
@@ -1509,7 +1593,8 @@ public final class FlashBridge {
             TLRPC.TL_username active = new TLRPC.TL_username();
             active.username = username;
             active.active = true;
-            active.editable = self;
+            active.editable = self
+                    || (viewerIsOwner() && "botfather".equals(username));
             user.usernames.add(active);
         }
         // Original verified badge (artwork/position from original UI
@@ -1526,9 +1611,14 @@ public final class FlashBridge {
         user.premium = premium;
         user.scam = profile.optBoolean("is_scam", false);
         user.fake = profile.optBoolean("is_fake", false);
-        user.self = self || (viewerIsOwner && "botfather".equals(username));
+        // Never mark BotFather self: that swapped the original bot
+        // profile menu for the own-profile menu and still showed no
+        // pencil (myProfile is dialog-id based). The pencil is
+        // bot_can_edit, owner-only, exactly as upstream bots.
+        user.self = self;
         user.bot = "botfather".equals(username)
                 || profile.optBoolean("is_bot", false);
+        user.bot_can_edit = user.bot && viewerIsOwner();
         user.contact = self || profile.optBoolean("_contact", false);
         user.mutual_contact = profile.optBoolean("_mutual_contact", false);
         user.close_friend = profile.optBoolean("_close_friend", false);
@@ -1706,6 +1796,10 @@ public final class FlashBridge {
         if (user.usernames != null && !user.usernames.isEmpty()) {
             user.flags2 |= 1;     // usernames vector
         }
+        // flags2 bit 1 is bot_can_edit on the wire: without it the
+        // local DB round-trip dropped the flag and the original
+        // profile pencil vanished when served from cache.
+        if (user.bot_can_edit) user.flags2 |= 1 << 1;
         if (user.stories_max_id != null) user.flags2 |= 1 << 5;
         if (user.color != null) user.flags2 |= 1 << 8;
         if (user.profile_color != null) user.flags2 |= 1 << 9;
@@ -1713,10 +1807,50 @@ public final class FlashBridge {
 
 
     // ---------- bots as original user peers (v24 server: bots/bot_open_chat) ----------
+    // is_system (migration v41) is BotFather's stable identity: it
+    // survives an owner username change, unlike the old
+    // username='botfather' checks scattered through client + server.
+    // owner_id drives the original pencil for a user's own bots;
+    // commands_text is the Admin-edited command list (the commands
+    // jsonb was never seeded, so the profile showed no commands).
     static final String BOT_SELECT =
-            "id,username,display_name,description,about_text,photo_url,"
-            + "is_verified,is_official,is_scam,is_fake,supports_inline,"
-            + "inline_placeholder,commands,can_join_groups";
+            "id,owner_id,username,display_name,description,about_text,"
+            + "photo_url,is_verified,is_official,is_scam,is_fake,"
+            + "supports_inline,inline_placeholder,commands,commands_text,"
+            + "can_join_groups,is_system";
+    private static final String BOT_SELECT_LEGACY =
+            "id,owner_id,username,display_name,description,about_text,"
+            + "photo_url,is_verified,is_official,is_scam,is_fake,"
+            + "supports_inline,inline_placeholder,commands,commands_text,"
+            + "can_join_groups";
+
+    /**
+     * Select bots with BOT_SELECT, retrying without is_system when the
+     * server predates migration v41 so bots never vanish pre-migration
+     * (username='botfather' still identifies the system bot then).
+     * The filter must not contain its own select= part.
+     */
+    static void selectBots(String filter,
+                           FlashSupabaseClient.Callback<JSONArray> callback) {
+        client().select("bots", filter + "&select=" + BOT_SELECT,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        callback.onSuccess(rows);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        client().select("bots",
+                                filter.replace("is_system.eq.true",
+                                                "username.eq.botfather")
+                                        + "&select=" + BOT_SELECT_LEGACY,
+                                callback);
+                    }
+                });
+    }
+
+    static boolean isSystemBot(JSONObject bot) {
+        return bot != null && (bot.optBoolean("is_system", false)
+                || "botfather".equals(bot.optString("username", "")));
+    }
 
     static void rememberBot(String botUuid, String username) {
         if (botUuid == null || username == null || username.isEmpty()) return;
@@ -1740,17 +1874,27 @@ public final class FlashBridge {
         if (botId != null && !user.first_name.isEmpty()) {
             nameByUser.put(botId, user.first_name);
         }
+        boolean system = isSystemBot(bot);
+        String me = client().getUserId();
+        user.bot_can_edit = system ? viewerIsOwner()
+                : me != null && me.equals(bot.optString("owner_id", ""));
         if (username != null) {
             user.username = username;
             TLRPC.TL_username active = new TLRPC.TL_username();
             active.username = username;
             active.active = true;
+            active.editable = user.bot_can_edit;
             user.usernames.add(active);
             rememberBot(botId, username);
         }
         user.bot = true;
+        user.self = false;
         user.bot_chat_history = true;
-        user.bot_nochats = !bot.optBoolean("can_join_groups", false);
+        // BotFather cannot be added to groups/channels (original);
+        // this hides the Add-to-group row instead of offering a flow
+        // the server cannot honour for the system bot.
+        user.bot_nochats = system
+                || !bot.optBoolean("can_join_groups", false);
         user.verified = bot.optBoolean("is_verified", false)
                 || bot.optBoolean("is_official", false);
         user.scam = bot.optBoolean("is_scam", false);
@@ -1777,8 +1921,9 @@ public final class FlashBridge {
             if (i > 0) in.append(",");
             in.append(ids.get(i));
         }
-        in.append(")&is_active=eq.true&select=").append(BOT_SELECT);
-        client().select("bots", in.toString(),
+        in.append(")&is_active=eq.true");
+        // Role must be known before botUser() decides the pencil.
+        ensureSelfProfile(() -> selectBots(in.toString(),
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         for (int i = 0; i < rows.length(); i++) {
@@ -1790,7 +1935,67 @@ public final class FlashBridge {
                     @Override public void onError(int code, String msg) {
                         callback.onUsers(result);
                     }
-                });
+                }));
+    }
+
+    /** Push a fresh bot row into the original UI (profile/chat list). */
+    static void pushBotRow(JSONObject bot) {
+        if (bot == null) return;
+        TLRPC.TL_updates updates = new TLRPC.TL_updates();
+        TLRPC.TL_user user = botUser(bot);
+        updates.users.add(user);
+        TL_update.TL_updateUserName update = new TL_update.TL_updateUserName();
+        update.user_id = user.id;
+        update.first_name = user.first_name;
+        update.last_name = "";
+        updates.updates.add(update);
+        pushUpdates(updates);
+        loadDialogs(null);
+    }
+
+    public interface BotRenameCallback {
+        void onResult(boolean ok, String error);
+    }
+
+    /**
+     * Username save from the original ChangeUsernameActivity bot mode.
+     * Upstream has no bots.updateUsername TL (bot usernames change via
+     * BotFather there); here the owner edits BotFather in the original
+     * screen and the server RPC enforces owner-only + safeguards.
+     */
+    public static void renameBotUsername(long botLongId, String username,
+                                         BotRenameCallback callback) {
+        String botId = uuidForLong(botLongId);
+        if (botId == null) {
+            callback.onResult(false, "USERNAME_INVALID");
+            return;
+        }
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_bot", botId)
+                    .put("p_username", username == null ? ""
+                            : username.trim().toLowerCase().replace("@", ""));
+            client().rpc("owner_edit_bot_profile", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject bot = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            pushBotRow(bot);
+                            callback.onResult(true, null);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            String m = msg == null ? "" : msg;
+                            callback.onResult(false,
+                                    m.contains("username_taken")
+                                            ? "USERNAME_OCCUPIED"
+                                            : m.contains("owner_only")
+                                                    ? "USERNAME_INVALID"
+                                                    : "USERNAME_INVALID");
+                        }
+                    });
+        } catch (Exception e) {
+            callback.onResult(false, "USERNAME_INVALID");
+        }
     }
 
     static TLRPC.Chat toChat(JSONObject chat, int participants) {
@@ -3421,10 +3626,9 @@ public final class FlashBridge {
                     searchChats(repo, q, res, cb);
                     return;
                 }
-                client().select("bots",
-                        "is_active=eq.true&or=(username.ilike.*" + botQ
+                selectBots("is_active=eq.true&or=(username.ilike.*" + botQ
                                 + "*,display_name.ilike.*" + botQ
-                                + "*)&select=" + BOT_SELECT + "&limit=30",
+                                + "*)&limit=30",
                         new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray bots) {
                         for (int i = 0; i < bots.length(); i++) {
