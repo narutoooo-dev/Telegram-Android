@@ -8,6 +8,7 @@
 
 package org.telegram.messenger;
 
+import org.telegram.messenger.flash.FlashStartupHeal;
 import org.telegram.messenger.simbinding.SimBindController;
 import android.annotation.SuppressLint;
 import android.app.Activity;
@@ -271,24 +272,29 @@ public class ApplicationLoader extends Application {
         } catch (Throwable e) {
             FileLog.e(e);
         }
-        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) { //TODO improve account
-            try {
-                UserConfig.getInstance(a).loadConfig();
-                MessagesController.getInstance(a);
-                if (a == 0) {
-                    SharedConfig.pushStringStatus = "__FIREBASE_GENERATING_SINCE_" + ConnectionsManager.getInstance(a).getCurrentTime() + "__";
-                } else {
-                    ConnectionsManager.getInstance(a);
-                }
-                TLRPC.User user = UserConfig.getInstance(a).getCurrentUser();
-                if (user != null) {
-                    MessagesController.getInstance(a).putUser(user, true);
-                    SendMessagesHelper.getInstance(a).checkUnsentMessages();
-                    FeedReports.resume(a);
-                }
-            } catch (Throwable e) {
-                FileLog.e(e);
+        // Selected account only on the cold-start path. The old loop
+        // constructed MessagesController (DB open + dialog filters +
+        // unread + pending tasks + ~75 pref reads) for ALL FOUR
+        // account slots before first frame, although at most one is
+        // signed in: that quadrupled startup work and let a corrupt
+        // unused slot's cache burn time/crash surface on every open.
+        // Other slots initialise lazily on first real use (account
+        // switcher / getInstance callers), exactly as upstream
+        // tolerates, and a deferred pass below warms any other
+        // signed-in slot after first frame.
+        final int selected = UserConfig.clampAccount(UserConfig.selectedAccount);
+        try {
+            UserConfig.getInstance(selected).loadConfig();
+            MessagesController.getInstance(selected);
+            SharedConfig.pushStringStatus = "__FIREBASE_GENERATING_SINCE_" + ConnectionsManager.getInstance(selected).getCurrentTime() + "__";
+            TLRPC.User user = UserConfig.getInstance(selected).getCurrentUser();
+            if (user != null) {
+                MessagesController.getInstance(selected).putUser(user, true);
+                SendMessagesHelper.getInstance(selected).checkUnsentMessages();
+                FeedReports.resume(selected);
             }
+        } catch (Throwable e) {
+            FileLog.e(e);
         }
 
         try {
@@ -301,24 +307,39 @@ public class ApplicationLoader extends Application {
             FileLog.d("app initied");
         }
 
-        try {
-            MediaController.getInstance();
-        } catch (Throwable e) {
-            FileLog.e(e);
-        }
-        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) { //TODO improve account
+        // Non-essential controllers move off the first-frame path:
+        // media/contacts/downloads/billing and any other signed-in
+        // account slot warm up after the chat list is on screen.
+        // Nothing here is needed to render cached dialogs.
+        AndroidUtilities.runOnUIThread(() -> {
             try {
-                ContactsController.getInstance(a).checkAppAccount();
-                DownloadController.getInstance(a);
+                MediaController.getInstance();
             } catch (Throwable e) {
                 FileLog.e(e);
             }
-        }
-        try {
-            BillingController.getInstance().startConnection();
-        } catch (Throwable e) {
-            FileLog.e(e);
-        }
+            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                try {
+                    UserConfig config = UserConfig.getInstance(a);
+                    if (a != selected) {
+                        config.loadConfig();
+                        if (config.getCurrentUser() == null) {
+                            continue;
+                        }
+                        MessagesController.getInstance(a)
+                                .putUser(config.getCurrentUser(), true);
+                    }
+                    ContactsController.getInstance(a).checkAppAccount();
+                    DownloadController.getInstance(a);
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                }
+            }
+            try {
+                BillingController.getInstance().startConnection();
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        }, 1500);
         applicationInited = true;
         // HTML widgets: the isolated engine's process up front, after the app's own start, so that a widget's first
         // frame does not wait for it.
@@ -379,6 +400,16 @@ public class ApplicationLoader extends Application {
         }
         if (applicationContext == null) {
             applicationContext = getApplicationContext();
+        }
+
+        // Crash-loop evidence first, before any cached state is read:
+        // if the previous two cold starts died before a stable chat
+        // list, this posts a rebuildable-cache quarantine ahead of
+        // the cached-dialogs read (session/chats/settings preserved).
+        try {
+            FlashStartupHeal.beginColdStart();
+        } catch (Throwable e) {
+            FileLog.e(e);
         }
 
         NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
@@ -822,4 +853,5 @@ public class ApplicationLoader extends Application {
         return null;
     }
 }
+
 

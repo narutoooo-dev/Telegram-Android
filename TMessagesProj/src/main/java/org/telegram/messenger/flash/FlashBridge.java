@@ -266,6 +266,25 @@ public final class FlashBridge {
             new java.util.concurrent.ConcurrentHashMap<>();
     static final Map<String, Integer> inboxSeqByChat =
             new java.util.concurrent.ConcurrentHashMap<>();
+    // Sync correctness (stage-fix-0252-sync): highest message seq seen
+    // per chat + globally, for seq-delta resync after reconnect and for
+    // catching realtime INSERTs missed while the socket was down.
+    static final Map<String, Integer> topSeqByChat =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    static final Map<String, Integer> pinnedMsgByChat =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicLong
+            globalMaxSeq = new java.util.concurrent.atomic.AtomicLong(0);
+    // Prefetch caches (server-perf track): top-dialog history pages and
+    // gifts home, warmed after bootstrap/dialogs so the original chat
+    // and gifts screens paint from cache, then refresh in background.
+    private static final Map<String, JSONObject> historyPrefetch =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, Long> historyPrefetchAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    static volatile JSONObject giftsHomeCache;
+    static volatile JSONObject bootstrapCache;
+    private static volatile boolean bootstrapLoaded;
     private static final Set<String> suppressedScheduledIds =
             java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     // Tombstones (v50): message uuids known deleted for me / for
@@ -519,19 +538,29 @@ public final class FlashBridge {
         String uuid = cleanText(msg.optString("id", null));
         long seq = msg.optLong("seq", 0);
         if (uuid == null || seq <= 0 || seq > Integer.MAX_VALUE) return 0;
-        if (idMapInt("m" + uuid, 0) != (int) seq) {
-            idMap().edit().putInt("m" + uuid, (int) seq)
-                    .putString("i" + seq, uuid).apply();
+        Integer known = seqByUuidCache.get(uuid);
+        if (known == null || known != (int) seq) {
+            seqByUuidCache.put(uuid, (int) seq);
+            uuidBySeqCache.put((int) seq, uuid);
+            if (idMapInt("m" + uuid, 0) != (int) seq) {
+                queueIdWrite("m" + uuid, (int) seq);
+                queueIdWrite("i" + seq, uuid);
+            }
         }
         healIdentityCache(true);
+        long prevMax;
+        do {
+            prevMax = globalMaxSeq.get();
+            if (seq <= prevMax) break;
+        } while (!globalMaxSeq.compareAndSet(prevMax, seq));
         return (int) seq;
     }
 
     /** Topic root service message: TL topic id = its seq (v45). */
     static void registerTopicRoot(String rootUuid, int rootSeq) {
         if (rootUuid == null || rootSeq <= 0) return;
-        idMap().edit().putInt("m" + rootUuid, rootSeq)
-                .putString("i" + rootSeq, rootUuid).apply();
+        queueIdWrite("m" + rootUuid, rootSeq);
+        queueIdWrite("i" + rootSeq, rootUuid);
     }
 
     static void markReadMessage(String chatUuid, String messageUuid) {
@@ -586,10 +615,13 @@ public final class FlashBridge {
             }
             public void onReconnectResync() {
                 // Replay queued offline deletes first so the resync
-                // below cannot resurrect them, then reload dialogs;
-                // dedup/tombstone sets prevent duplicates.
+                // below cannot resurrect them, then seq-delta resync
+                // (server-perf track): only messages newer than the
+                // highest seq already seen, plus my read markers.
+                // Full dialogs refetch only on cold start (no seq yet),
+                // a large gap, or a delta row for an unknown chat.
                 replayPendingDeletes();
-                loadDialogs(null);
+                deltaResync();
             }
         });
     }
@@ -748,7 +780,13 @@ public final class FlashBridge {
                 if (msg == null) return;
                 String chatUuid = cleanText(msg.optString("chat_id", null));
                 String sender = cleanText(msg.optString("sender_id", null));
-                registerMessageRow(msg);
+                int msgSeq = registerMessageRow(msg);
+                if (chatUuid != null && msgSeq > 0
+                        && !"DELETE".equals(event) && !isDeletedRow(msg)) {
+                    Integer prevTop = topSeqByChat.get(chatUuid);
+                    topSeqByChat.put(chatUuid, prevTop == null ? msgSeq
+                            : Math.max(prevTop, msgSeq));
+                }
                 // Delete-for-everyone is a soft delete: it arrives as
                 // an UPDATE carrying deleted_at, not a DELETE event.
                 // Pushing it as updateEditMessage (the old path)
@@ -1300,30 +1338,6 @@ public final class FlashBridge {
                     pushUpdates(updates);
                 }
                 loadDialogs(null);
-            } else if ("pinned_messages".equals(table)) {
-                // Pin/unpin on another account: push the original
-                // updatePinnedMessages so the open chat's pinned bar
-                // moves live (dialog reload alone never touched it).
-                JSONObject changed = record != null ? record : oldRecord;
-                String pinChat = changed == null ? null
-                        : cleanText(changed.optString("chat_id", null));
-                String pinMessage = changed == null ? null
-                        : cleanText(changed.optString("message_id", null));
-                TLRPC.Peer pinPeer = pinChat == null ? null
-                        : peerCache.get(pinChat);
-                if (pinPeer != null && pinMessage != null) {
-                    TL_update.TL_updatePinnedMessages update =
-                            new TL_update.TL_updatePinnedMessages();
-                    update.peer = pinPeer;
-                    update.pinned = record != null
-                            && !"DELETE".equals(event);
-                    update.flags |= 1; // pinned present
-                    update.messages.add(intId(pinMessage));
-                    TLRPC.TL_updates updates = new TLRPC.TL_updates();
-                    updates.updates.add(update);
-                    pushUpdates(updates);
-                }
-                loadDialogs(null);
             } else if ("chat_members".equals(table)
                     || "chat_invites".equals(table)
                     || "chat_join_requests".equals(table)
@@ -1434,12 +1448,77 @@ public final class FlashBridge {
         return FlashSupabaseClient.get(ApplicationLoader.applicationContext);
     }
 
+    private static volatile SharedPreferences idMapPrefs;
+
     private static SharedPreferences idMap() {
+        SharedPreferences prefs = idMapPrefs;
+        if (prefs != null) return prefs;
         Context ctx = ApplicationLoader.applicationContext;
         if (ctx == null) {
             throw new IllegalStateException("no application context yet");
         }
-        return ctx.getSharedPreferences("flash_id_map", Context.MODE_PRIVATE);
+        prefs = ctx.getSharedPreferences("flash_id_map", Context.MODE_PRIVATE);
+        idMapPrefs = prefs;
+        return prefs;
+    }
+
+    // In-memory id caches: a dialogs/history load resolves the same
+    // uuids hundreds of times; none of that may touch SharedPreferences
+    // (whose first get also blocks until the whole XML is parsed).
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long>
+            longIdCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Long, String>
+            uuidByLongCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, Integer>
+            seqByUuidCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, String>
+            uuidBySeqCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    // Batched id-map persistence: mappings are rebuildable from the
+    // server (seq ids arrive with every row; long ids are a pure
+    // hash), so they never need a disk write per message. Accumulate
+    // and flush at most every 2 s / 256 entries in ONE apply().
+    private static final java.util.concurrent.ConcurrentHashMap<String, Object>
+            pendingIdWrites = new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile boolean idFlushScheduled;
+
+    static void queueIdWrite(String key, Object value) {
+        if (key == null || value == null) return;
+        pendingIdWrites.put(key, value);
+        if (pendingIdWrites.size() >= 256) {
+            flushIdWrites();
+            return;
+        }
+        synchronized (FlashBridge.class) {
+            if (idFlushScheduled) return;
+            idFlushScheduled = true;
+        }
+        FlashGuard.delayed("id-map-flush", 2000, () -> {
+            synchronized (FlashBridge.class) {
+                idFlushScheduled = false;
+            }
+            flushIdWrites();
+        });
+    }
+
+    private static void flushIdWrites() {
+        if (pendingIdWrites.isEmpty()) return;
+        java.util.Map<String, Object> batch =
+                new java.util.HashMap<>(pendingIdWrites);
+        pendingIdWrites.keySet().removeAll(batch.keySet());
+        try {
+            SharedPreferences.Editor editor = idMap().edit();
+            for (java.util.Map.Entry<String, Object> e : batch.entrySet()) {
+                if (e.getValue() instanceof Integer) {
+                    editor.putInt(e.getKey(), (Integer) e.getValue());
+                } else {
+                    editor.putString(e.getKey(), String.valueOf(e.getValue()));
+                }
+            }
+            editor.apply();
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
     }
 
     // flash_id_map accumulated keys across builds; a type-drifted value
@@ -1448,16 +1527,22 @@ public final class FlashBridge {
     // ids, heal flags). Read defensively: wrong type = absent, the
     // next write replaces it. Never crash-loop on our own prefs.
     static boolean idMapBool(String key, boolean fallback) {
+        Object pending = pendingIdWrites.get(key);
+        if (pending instanceof Boolean) return (Boolean) pending;
         try { return idMap().getBoolean(key, fallback); }
         catch (Exception e) { return fallback; }
     }
 
     static int idMapInt(String key, int fallback) {
+        Object pending = pendingIdWrites.get(key);
+        if (pending instanceof Integer) return (Integer) pending;
         try { return idMap().getInt(key, fallback); }
         catch (Exception e) { return fallback; }
     }
 
     static String idMapString(String key) {
+        Object pending = pendingIdWrites.get(key);
+        if (pending instanceof String) return (String) pending;
         try { return idMap().getString(key, null); }
         catch (Exception e) { return null; }
     }
@@ -1465,12 +1550,20 @@ public final class FlashBridge {
     /** Deterministic positive 53-bit id for a Supabase UUID; mapping persisted. */
     static long longId(String uuid) {
         if (uuid == null) return 0;
+        Long cached = longIdCache.get(uuid);
+        if (cached != null) return cached;
         try {
             UUID u = UUID.fromString(uuid);
             long id = (u.getMostSignificantBits() ^ u.getLeastSignificantBits())
                     & ((1L << 53) - 1);
             if (id == 0) id = 1;
-            idMap().edit().putString("l" + id, uuid).apply();
+            longIdCache.put(uuid, id);
+            uuidByLongCache.put(id, uuid);
+            // Persist reverse mapping only when it is not already on
+            // disk, and batched -- never one apply() per call.
+            if (!uuid.equals(idMapString("l" + id))) {
+                queueIdWrite("l" + id, uuid);
+            }
             return id;
         } catch (Exception e) {
             return 0;
@@ -1479,8 +1572,14 @@ public final class FlashBridge {
 
     static int intId(String uuid) {
         if (uuid != null) {
+            Integer cachedSeq = seqByUuidCache.get(uuid);
+            if (cachedSeq != null && cachedSeq > 0) return cachedSeq;
             int seq = idMapInt("m" + uuid, 0);
-            if (seq > 0) return seq;
+            if (seq > 0) {
+                seqByUuidCache.put(uuid, seq);
+                uuidBySeqCache.put(seq, uuid);
+                return seq;
+            }
         }
         // Fallback for rows without a server seq yet (pre-v38) and for
         // non-message ids (stories/filters): keep the hash in
@@ -1488,17 +1587,29 @@ public final class FlashBridge {
         // bits (0x60000000 mask) that made ordinary messages render
         // "Only visible to @" with a blank recipient.
         long id = 0x10000000L | (longId(uuid) & 0x0fffffffL);
-        try { idMap().edit().putString("i" + id, uuid).apply(); }
-        catch (Exception e) { FileLog.e(e); }
+        if (uuid != null) {
+            uuidBySeqCache.put((int) id, uuid);
+            if (!uuid.equals(idMapString("i" + id))) {
+                queueIdWrite("i" + id, uuid);
+            }
+        }
         return (int) id;
     }
 
     static String uuidForLong(long id) {
-        return idMapString("l" + id);
+        String cached = uuidByLongCache.get(id);
+        if (cached != null) return cached;
+        String uuid = idMapString("l" + id);
+        if (uuid != null) uuidByLongCache.put(id, uuid);
+        return uuid;
     }
 
     static String uuidForInt(int id) {
-        return idMapString("i" + id);
+        String cached = uuidBySeqCache.get(id);
+        if (cached != null) return cached;
+        String uuid = idMapString("i" + id);
+        if (uuid != null) uuidBySeqCache.put(id, uuid);
+        return uuid;
     }
 
     static void ok(RequestDelegate cb, TLObject res) {
@@ -1640,7 +1751,14 @@ public final class FlashBridge {
         try {
             if (!hasSession()) return;
             long now = System.currentTimeMillis();
-            if (now - lastStartupSyncAt < 60_000) return;
+            // Dedupe only same-second bursts (onCreate + onResume +
+            // first TL request). The old 60 s throttle meant a
+            // Recents reopen inside a minute got NO token refresh,
+            // NO realtime restart and NO dialogs resync: false
+            // "Connecting" and a stale list -- reported as slow
+            // connection/messages on every reopen. loadDialogs and
+            // ensureFreshSession already coalesce/single-flight.
+            if (now - lastStartupSyncAt < 3_000) return;
             lastStartupSyncAt = now;
             applyLinkPrefix();
             FlashConnection.refresh();
@@ -1649,38 +1767,111 @@ public final class FlashBridge {
                 if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
                 FileLog.e(e);
             }
-            if (!selfRestoreInFlight) {
-                selfRestoreInFlight = true;
-                // A hung profile fetch must not poison enrichment for
-                // the whole process (the old once-per-process bug).
-                FlashGuard.delayed("self-profile-timeout", 20_000,
-                        () -> selfRestoreInFlight = false);
-                ensureSelfProfile(() -> {
-                    selfRestoreInFlight = false;
-                    try {
-                        UserConfig config = UserConfig.getInstance(
-                                UserConfig.selectedAccount);
-                        if (selfProfile != null && hasSession()) {
-                            TLRPC.TL_user self = toUser(selfProfile, true);
-                            if (self.id != 0) {
-                                config.setCurrentUser(self);
-                                config.saveConfig(true);
-                                MessagesController.getInstance(
-                                        UserConfig.selectedAccount)
-                                        .putUser(self, true);
-                            }
-                        }
-                    } catch (Throwable e) {
-                        if (e instanceof VirtualMachineError) {
-                            throw (VirtualMachineError) e;
-                        }
-                        FileLog.e(e);
-                    }
-                });
-            }
-            loadDialogs(null);
+            // One-call startup (server v51-v53): flash_bootstrap
+            // returns dialogs+me+settings+folders+contacts+flags+
+            // limits+freeze+balance+announcements in ONE round trip
+            // (~34KB lite), replacing the sequential profile ->
+            // dialogs -> freeze chain. Cached dialogs already render;
+            // this only replaces them when the answer lands. On any
+            // bootstrap failure, fall back to the old chain once.
+            bootstrapSync();
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
+    }
+
+    // bootstrapCache (declared with the prefetch caches above) holds
+    // the last flash_bootstrap payload for screens to consume
+    // without their own startup round trip.
+    private static volatile boolean bootstrapInFlight;
+
+    private static void bootstrapSync() {
+        synchronized (FlashBridge.class) {
+            if (bootstrapInFlight) return;
+            bootstrapInFlight = true;
+            // This IS the one cold-start bootstrap: loadDialogs must
+            // not fire a second one (gifts arrive via the prefetch
+            // in processDialogsRows instead of p_include_gifts).
+            bootstrapLoaded = true;
+            if (dialogsLoadInFlight) {
+                dialogsLoadPending = true;
+            } else {
+                dialogsLoadInFlight = true;
+            }
+        }
+        FlashGuard.delayed("bootstrap-watchdog", 30_000, () -> {
+            if (bootstrapInFlight) {
+                bootstrapInFlight = false;
+                finishDialogsLoad();
+            }
+        });
+        try {
+            client().rpc("flash_bootstrap",
+                    new JSONObject().put("p_include_gifts", false),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            bootstrapInFlight = false;
+                            try {
+                                JSONObject boot = rows != null && rows.length() > 0
+                                        ? rows.optJSONObject(0) : null;
+                                if (boot == null) {
+                                    onDialogsLoadError(null);
+                                    return;
+                                }
+                                bootstrapCache = boot;
+                                JSONObject me = boot.optJSONObject("me");
+                                if (me != null && hasSession()) {
+                                    rememberViewerRole(me);
+                                    TLRPC.TL_user self = toUser(me, true);
+                                    if (self.id != 0) {
+                                        UserConfig config = UserConfig.getInstance(
+                                                UserConfig.selectedAccount);
+                                        config.setCurrentUser(self);
+                                        config.saveConfig(true);
+                                        MessagesController.getInstance(
+                                                UserConfig.selectedAccount)
+                                                .putUser(self, true);
+                                    }
+                                }
+                                Object freeze = boot.opt("freeze");
+                                if (freeze instanceof JSONArray) {
+                                    JSONArray f = (JSONArray) freeze;
+                                    selfFreeze = f.length() > 0
+                                            ? f.optJSONObject(0) : null;
+                                    lastFreezeLoadAt = System.currentTimeMillis();
+                                } else if (freeze instanceof JSONObject) {
+                                    selfFreeze = (JSONObject) freeze;
+                                    lastFreezeLoadAt = System.currentTimeMillis();
+                                }
+                                JSONArray dialogs = boot.optJSONArray("dialogs");
+                                if (dialogs != null) {
+                                    processDialogsRows(dialogs, null, null);
+                                } else {
+                                    finishDialogsLoad();
+                                }
+                            } catch (Throwable e) {
+                                if (e instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) e;
+                                }
+                                FileLog.e(e);
+                                finishDialogsLoad();
+                            }
+                        }
+                        @Override public void onError(int code, String msg) {
+                            bootstrapInFlight = false;
+                            // Server without v51+ or transient failure:
+                            // old chain once, cached list stays up.
+                            FileLog.e("flash_bootstrap failed " + code
+                                    + " " + msg + "; falling back");
+                            finishDialogsLoad();
+                            ensureSelfProfile(null);
+                            loadDialogs(null);
+                        }
+                    });
+        } catch (Exception e) {
+            bootstrapInFlight = false;
+            finishDialogsLoad();
             FileLog.e(e);
         }
     }
@@ -1738,7 +1929,8 @@ public final class FlashBridge {
             } else if (object instanceof TLRPC.TL_messages_getHistory) {
                 TLRPC.TL_messages_getHistory req = (TLRPC.TL_messages_getHistory) object;
                 loadHistory(req.peer, req.limit <= 0 ? 50 : req.limit,
-                        req.offset_id, cb);
+                        req.offset_id, req.add_offset, req.min_id,
+                        req.max_id, cb);
             } else if (FlashBusiness.handleQuickReplySend(object, cb)) {
                 // quick-reply template creation (shortcut set)
             } else if (object instanceof TLRPC.TL_messages_sendMessage) {
@@ -1892,40 +2084,44 @@ public final class FlashBridge {
             } else if (object instanceof TLRPC.TL_messages_updatePinnedMessage) {
                 TLRPC.TL_messages_updatePinnedMessage req =
                         (TLRPC.TL_messages_updatePinnedMessage) object;
-                String messageUuid = uuidForInt(req.id);
                 resolveChat(req.peer, new ChatResolver() {
-                    @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
-                        if (messageUuid == null) { ok(cb, new TLRPC.TL_updates()); return; }
-                        FlashSupabaseClient.Callback<JSONArray> done =
-                                new FlashSupabaseClient.Callback<JSONArray>() {
-                                    @Override public void onSuccess(JSONArray rows) {
-                                        ok(cb, new TLRPC.TL_updates());
-                                    }
-                                    @Override public void onError(int code, String msg) {
-                                        err(cb, 403, "PIN_FORBIDDEN");
-                                    }
-                                };
-                        try {
-                            if (req.unpin) {
-                                client().delete("pinned_messages",
-                                        "chat_id=eq." + chatUuid
-                                                + "&message_id=eq." + messageUuid, done);
-                            } else {
-                                // Re-pinning hit the (chat,message) PK
-                                // and surfaced PIN_FORBIDDEN; upsert is
-                                // the original idempotent pin.
-                                client().upsert("pinned_messages",
-                                        "chat_id,message_id",
-                                        new JSONObject()
-                                                .put("chat_id", chatUuid)
-                                                .put("message_id", messageUuid)
-                                                .put("pinned_by",
-                                                        client().getUserId()),
-                                        done);
+                    @Override public void onChat(String chatUuid,
+                                                 TLRPC.Peer peer) {
+                        String messageUuid = uuidForInt(req.id);
+                        if (messageUuid != null) {
+                            applyPin(chatUuid, peer, req.id, messageUuid,
+                                    req.unpin, cb);
+                            return;
+                        }
+                        // Unmapped seq on this device: resolve it instead
+                        // of answering ok with no server write (the UI
+                        // pinned locally, the server never did, and the
+                        // pin vanished/reappeared on re-entry).
+                        client().select("messages",
+                                "chat_id=eq." + chatUuid + "&seq=eq."
+                                        + req.id + "&select=id,seq",
+                                new FlashSupabaseClient
+                                        .Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                JSONObject row = rows.length() > 0
+                                        ? rows.optJSONObject(0) : null;
+                                if (row == null) {
+                                    err(cb, 400, "MSG_ID_INVALID");
+                                    return;
+                                }
+                                registerMessageRow(row);
+                                applyPin(chatUuid, peer, req.id,
+                                        row.optString("id"), req.unpin, cb);
                             }
-                        } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
+                            @Override public void onError(int code,
+                                                          String msg) {
+                                err(cb, 400, "MSG_ID_INVALID");
+                            }
+                        });
                     }
-                    @Override public void onError() { err(cb, 400, "PEER_ID_INVALID"); }
+                    @Override public void onError() {
+                        err(cb, 400, "PEER_ID_INVALID");
+                    }
                 });
             } else if (object instanceof TLRPC.TL_messages_sendVote) {
                 sendVote((TLRPC.TL_messages_sendVote) object, cb);
@@ -4157,6 +4353,12 @@ public final class FlashBridge {
         if (message.edit_date > 0) message.flags |= 1 << 15;
         if (message.grouped_id != 0) message.flags |= 1 << 17;
         if (message.ttl_period > 0) message.flags |= 1 << 25;
+        // Real pin state only (v54 history/search rows carry it):
+        // FLAG_24 is the original pinned bit; never set it for rows
+        // the server did not mark pinned.
+        message.pinned = msg.optBoolean("is_pinned_msg", false)
+                || msg.optBoolean("_pinned", false);
+        if (message.pinned) message.flags |= 1 << 24;
         return message;
     }
 
@@ -4857,16 +5059,69 @@ public final class FlashBridge {
                 if (dialogsLoadInFlight) finishDialogsLoad();
             });
         }
-        client().rpc("get_dialogs_full", new JSONObject(),
+        // Cold start: ONE flash_bootstrap call (dialogs + me/settings/
+        // folders/flags/limits/freeze/balance + gifts home) instead of
+        // the sequential startup chain; the cached chat list paints
+        // first and this refreshes it in background. Later resyncs use
+        // the lighter get_dialogs_full / seq-delta path.
+        final boolean useBootstrap = !bootstrapLoaded && cb == null
+                && client().isLoggedIn();
+        if (useBootstrap) bootstrapLoaded = true;
+        JSONObject rpcArgs = new JSONObject();
+        if (useBootstrap) {
+            try { rpcArgs.put("p_include_gifts", true); }
+            catch (Exception ignored) {}
+        }
+        client().rpc(useBootstrap ? "flash_bootstrap" : "get_dialogs_full",
+                rpcArgs,
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
+                        processDialogsRows(rows, req, cb);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        onDialogsLoadError(cb);
+                    }
+                });
+    }
+
+    private static void onDialogsLoadError(RequestDelegate cb) {
+        if (cb == null) {
+            // Cached list stays on screen; retry the resync a few
+            // times instead of sitting on the Connecting skeleton.
+            finishDialogsLoad();
+            if (hasSession() && dialogsLoadRetries < 3) {
+                dialogsLoadRetries++;
+                FlashGuard.delayed("dialogs-retry",
+                        5_000L * dialogsLoadRetries,
+                        () -> loadDialogs(null));
+            }
+        }
+        err(cb, 500, "FLASH_ERROR");
+    }
+
+    /**
+     * Dialogs payload processing shared by get_dialogs_full and the
+     * one-call flash_bootstrap startup (v51-v53): identical merge
+     * into the original processLoadedDialogs, so cached-first render
+     * is replaced in place when the single bootstrap answer lands.
+     */
+    static void processDialogsRows(JSONArray rows,
+            TLRPC.TL_messages_getDialogs req, RequestDelegate cb) {
                         if (cb == null) {
                             dialogsLoadRetries = 0;
                             finishDialogsLoad();
                         }
                         try {
                             JSONArray dialogs = rows;
-                            if (rows.length() == 1 && rows.opt(0) instanceof JSONArray) {
+                            JSONObject boot = rows.length() == 1
+                                    ? rows.optJSONObject(0) : null;
+                            if (boot != null && boot.has("dialogs")) {
+                                bootstrapCache = boot;
+                                JSONObject gifts = boot.optJSONObject("gifts");
+                                if (gifts != null) giftsHomeCache = gifts;
+                                dialogs = boot.optJSONArray("dialogs");
+                                if (dialogs == null) dialogs = new JSONArray();
+                            } else if (rows.length() == 1 && rows.opt(0) instanceof JSONArray) {
                                 dialogs = rows.optJSONArray(0);
                             } else if (rows.length() == 1 && rows.opt(0) instanceof String) {
                                 dialogs = FlashSupabaseClient.stripNulls(
@@ -4880,6 +5135,8 @@ public final class FlashBridge {
                                     new HashMap<>();
                             Set<Long> seenCommunityChats = new HashSet<>();
                             Set<Long> seenDialogIds = new HashSet<>();
+                            ArrayList<String> syncTopChats =
+                                    new ArrayList<>();
                             for (int i = 0; i < dialogs.length(); i++) {
                                 JSONObject entry = dialogs.optJSONObject(i);
                                 if (entry == null) continue;
@@ -4959,13 +5216,10 @@ public final class FlashBridge {
                                                     && memberReadSeq > 0
                                                     && memberReadSeq
                                                             <= Integer.MAX_VALUE) {
-                                                idMap().edit()
-                                                        .putInt("m" + memberReadId,
-                                                                (int) memberReadSeq)
-                                                        .putString("i"
-                                                                + memberReadSeq,
-                                                                memberReadId)
-                                                        .apply();
+                                                queueIdWrite("m" + memberReadId,
+                                                        (int) memberReadSeq);
+                                                queueIdWrite("i" + memberReadSeq,
+                                                        memberReadId);
                                             }
                                         }
                                     }
@@ -5051,11 +5305,10 @@ public final class FlashBridge {
                                         "last_read_seq", 0);
                                 if (lastReadId != null && lastReadSeq > 0
                                         && lastReadSeq <= Integer.MAX_VALUE) {
-                                    idMap().edit()
-                                            .putInt("m" + lastReadId,
-                                                    (int) lastReadSeq)
-                                            .putString("i" + lastReadSeq,
-                                                    lastReadId).apply();
+                                    queueIdWrite("m" + lastReadId,
+                                            (int) lastReadSeq);
+                                    queueIdWrite("i" + lastReadSeq,
+                                            lastReadId);
                                     dialog.read_inbox_max_id =
                                             (int) lastReadSeq;
                                 } else if (lastReadId != null) {
@@ -5149,6 +5402,51 @@ public final class FlashBridge {
                                     top.unread = top.out
                                             ? top.id > dialog.read_outbox_max_id
                                             : top.id > dialog.read_inbox_max_id;
+                                    // Cursor at/past the top message =
+                                    // nothing unread, whatever a stale
+                                    // counter says (false badge after
+                                    // reading + replying).
+                                    if (dialog.read_inbox_max_id >= top.id) {
+                                        dialog.unread_count = 0;
+                                        dialog.unread_mentions_count = 0;
+                                        dialog.unread_reactions_count = 0;
+                                        dialog.unread_poll_votes_count = 0;
+                                    }
+                                    long pinnedMsg = entry.optLong(
+                                            "pinned_msg_id", 0);
+                                    if (chatUuid != null) {
+                                        if (pinnedMsg > 0
+                                                && pinnedMsg
+                                                        <= Integer.MAX_VALUE) {
+                                            pinnedMsgByChat.put(chatUuid,
+                                                    (int) pinnedMsg);
+                                        } else if (entry.has("pinned_msg_id")) {
+                                            pinnedMsgByChat.remove(chatUuid);
+                                        }
+                                        Integer prevTop =
+                                                topSeqByChat.put(chatUuid,
+                                                        top.id);
+                                        if (syncTopChats.size() < 5) {
+                                            syncTopChats.add(chatUuid);
+                                        }
+                                        // Top moved past what realtime
+                                        // delivered: missed INSERT(s)
+                                        // while disconnected. Fetch just
+                                        // the seq delta for this chat so
+                                        // the open chat/list merge them
+                                        // instead of showing them only
+                                        // after re-entry.
+                                        String topUuid = cleanText(
+                                                last.optString("id", null));
+                                        if (prevTop != null
+                                                && top.id > prevTop
+                                                && topUuid != null
+                                                && !seenMessageIds.contains(
+                                                        topUuid)) {
+                                            deltaSyncChat(chatUuid, peer,
+                                                    prevTop, top.id);
+                                        }
+                                    }
                                     if (chatUuid != null) {
                                         outboxSeqByChat.put(chatUuid,
                                                 dialog.read_outbox_max_id);
@@ -5290,6 +5588,7 @@ public final class FlashBridge {
                                 // built are the truth; overwrite the maps
                                 // before the original loader max()es them.
                                 healDialogReadMarkers(res);
+                                prefetchSyncCaches(syncTopChats);
                                 FlashCommunities.refresh(false);
                                 if (cb == null) {
                                     // Internal refresh (create/join/leave/
@@ -5340,23 +5639,6 @@ public final class FlashBridge {
                             FileLog.e(e);
                             err(cb, 500, "FLASH_ERROR");
                         }
-                    }
-                    @Override public void onError(int code, String msg) {
-                        if (cb == null) {
-                            // Cached list stays on screen; retry the
-                            // resync a few times instead of sitting on
-                            // the Connecting skeleton until restart.
-                            finishDialogsLoad();
-                            if (hasSession() && dialogsLoadRetries < 3) {
-                                dialogsLoadRetries++;
-                                FlashGuard.delayed("dialogs-retry",
-                                        5_000L * dialogsLoadRetries,
-                                        () -> loadDialogs(null));
-                            }
-                        }
-                        err(cb, 500, "FLASH_ERROR");
-                    }
-                });
     }
 
     private static void finishDialogsLoad() {
@@ -5564,72 +5846,398 @@ public final class FlashBridge {
         }
     }
 
-    static void loadHistory(TLRPC.InputPeer input, int limit, RequestDelegate cb) {
-        loadHistory(input, limit, 0, cb);
+    static void loadHistory(TLRPC.InputPeer input, int limit,
+                            RequestDelegate cb) {
+        loadHistory(input, limit, 0, 0, 0, 0, cb);
     }
 
     static void loadHistory(TLRPC.InputPeer input, int limit, int offsetId,
                             RequestDelegate cb) {
+        loadHistory(input, limit, offsetId, 0, 0, 0, cb);
+    }
+
+    /**
+     * History entry. Ordinary open / page-older is ONE
+     * flash_chat_history request (messages + reactions + attachments +
+     * receipts + pins + polls + members + profiles + markers + count,
+     * v51 perf + v54 sync fields), served from the prefetch cache when
+     * fresh so the original screen paints instantly, then refreshed in
+     * background. Jump windows (add_offset / min_id / max_id, used for
+     * first-unread, pinned and search jumps) go through
+     * flash_history_page, which counts the window in messages exactly
+     * like the original server; ignoring add_offset returned only the
+     * older half and messages vanished until re-entry.
+     */
+    static void loadHistory(TLRPC.InputPeer input, int limit, int offsetId,
+                            int addOffset, int minId, int maxId,
+                            RequestDelegate cb) {
         resolveChat(input, new ChatResolver() {
-            @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
-                String offsetUuid = offsetId == 0 ? null : uuidForInt(offsetId);
-                if (offsetUuid == null) {
-                    // offsetId may itself be a server seq whose uuid was
-                    // never mapped on this device: page by seq directly.
-                    loadHistoryPage(chatUuid, peer, limit,
-                            offsetId > 0 ? (long) offsetId : 0, null, null, cb);
-                    return;
+            @Override public void onChat(String chatUuid,
+                                         TLRPC.Peer peer) {
+                if (addOffset == 0 && minId == 0 && maxId == 0) {
+                    singleRequestHistory(chatUuid, peer, limit, offsetId,
+                            cb);
+                } else {
+                    windowHistory(chatUuid, peer, limit, offsetId,
+                            addOffset, minId, maxId, cb);
                 }
-                // Paging up: strictly older than the offset message, by
-                // server seq (created_at ties dropped same-second
-                // messages and hash ids scrambled the page order).
-                client().select("messages",
-                        "id=eq." + offsetUuid + "&select=created_at,seq",
-                        new FlashSupabaseClient.Callback<JSONArray>() {
-                            @Override public void onSuccess(JSONArray rows) {
-                                JSONObject row = rows.length() > 0
-                                        ? rows.optJSONObject(0) : null;
-                                long beforeSeq = row == null ? 0
-                                        : row.optLong("seq", 0);
-                                String before = row == null ? null
-                                        : row.optString("created_at", null);
-                                loadHistoryPage(chatUuid, peer, limit,
-                                        beforeSeq, before, offsetUuid, cb);
-                            }
-                            @Override public void onError(int code, String msg) {
-                                // Pre-v38 server has no seq column yet.
-                                client().select("messages",
-                                        "id=eq." + offsetUuid
-                                                + "&select=created_at",
-                                        new FlashSupabaseClient
-                                                .Callback<JSONArray>() {
-                                            @Override public void onSuccess(
-                                                    JSONArray rows) {
-                                                JSONObject row =
-                                                        rows.length() > 0
-                                                        ? rows.optJSONObject(0)
-                                                        : null;
-                                                loadHistoryPage(chatUuid, peer,
-                                                        limit, 0,
-                                                        row == null ? null
-                                                                : row.optString(
-                                                                        "created_at",
-                                                                        null),
-                                                        offsetUuid, cb);
-                                            }
-                                            @Override public void onError(
-                                                    int c, String m) {
-                                                loadHistoryPage(chatUuid, peer,
-                                                        limit, 0, null,
-                                                        offsetUuid, cb);
-                                            }
-                                        });
-                            }
-                        });
             }
             @Override public void onError() {
                 err(cb, 400, "PEER_ID_INVALID");
             }
+        });
+    }
+
+    private static JSONObject rpcObject(JSONArray rows) {
+        if (rows == null || rows.length() == 0) return null;
+        JSONObject obj = rows.optJSONObject(0);
+        if (obj != null) return obj;
+        String text = rows.optString(0, null);
+        if (text == null || text.isEmpty()) return null;
+        try {
+            return new JSONObject(text);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void singleRequestHistory(String chatUuid,
+                                             TLRPC.Peer peer, int limit,
+                                             int offsetId,
+                                             RequestDelegate cb) {
+        if (offsetId == 0) {
+            JSONObject cached = historyPrefetch.get(chatUuid);
+            Long at = historyPrefetchAt.get(chatUuid);
+            if (cached != null && at != null
+                    && System.currentTimeMillis() - at < 30_000) {
+                // Cached-first paint; refresh the cache behind it and
+                // let realtime/delta merge anything newer.
+                prefetchHistory(chatUuid);
+                buildEmbeddedHistory(chatUuid, peer, cached, cb);
+                return;
+            }
+        }
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_chat", chatUuid)
+                    .put("p_limit", limit);
+            if (offsetId > 0) args.put("p_before_seq", offsetId);
+            client().rpc("flash_chat_history", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    JSONObject result = rpcObject(rows);
+                    if (result == null || !result.has("messages")) {
+                        windowHistory(chatUuid, peer, limit, offsetId,
+                                0, 0, 0, cb);
+                        return;
+                    }
+                    if (offsetId == 0) {
+                        historyPrefetch.put(chatUuid, result);
+                        historyPrefetchAt.put(chatUuid,
+                                System.currentTimeMillis());
+                    }
+                    buildEmbeddedHistory(chatUuid, peer, result, cb);
+                }
+                @Override public void onError(int code, String msg) {
+                    windowHistory(chatUuid, peer, limit, offsetId,
+                            0, 0, 0, cb);
+                }
+            });
+        } catch (Exception e) {
+            windowHistory(chatUuid, peer, limit, offsetId, 0, 0, 0, cb);
+        }
+    }
+
+    private static void windowHistory(String chatUuid, TLRPC.Peer peer,
+                                      int limit, int offsetId,
+                                      int addOffset, int minId, int maxId,
+                                      RequestDelegate cb) {
+        try {
+            client().rpc("flash_history_page", new JSONObject()
+                    .put("p_chat", chatUuid)
+                    .put("p_offset_seq", offsetId)
+                    .put("p_add_offset", addOffset)
+                    .put("p_limit", limit)
+                    .put("p_min_seq", minId)
+                    .put("p_max_seq", maxId),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    JSONObject result = rpcObject(rows);
+                    JSONArray messages = result == null ? null
+                            : result.optJSONArray("messages");
+                    if (messages == null) {
+                        legacyHistory(chatUuid, peer, limit, offsetId, cb);
+                        return;
+                    }
+                    ensureMembers(chatUuid, () ->
+                            buildHistoryResult(chatUuid, peer, messages,
+                                    null, cb,
+                                    (int) result.optLong("count", 0),
+                                    (int) result.optLong(
+                                            "read_inbox_seq", -1),
+                                    (int) result.optLong(
+                                            "read_outbox_seq", -1)));
+                }
+                @Override public void onError(int code, String msg) {
+                    legacyHistory(chatUuid, peer, limit, offsetId, cb);
+                }
+            });
+        } catch (Exception e) {
+            legacyHistory(chatUuid, peer, limit, offsetId, cb);
+        }
+    }
+
+    private static void legacyHistory(String chatUuid, TLRPC.Peer peer,
+                                      int limit, int offsetId,
+                                      RequestDelegate cb) {
+        loadHistoryPage(chatUuid, peer, limit,
+                offsetId > 0 ? (long) offsetId : 0, null, null, cb);
+    }
+
+    /** Build the original history answer from one flash_chat_history
+     *  payload: no follow-up requests for members/profiles/reactions/
+     *  polls/receipts/markers. Bot senders (not in profiles) and a
+     *  chat object the controller does not know yet are the only
+     *  possible extra loads, fired in parallel. */
+    private static void buildEmbeddedHistory(String chatUuid,
+                                             TLRPC.Peer peer,
+                                             JSONObject result,
+                                             RequestDelegate cb) {
+        JSONArray rows = result.optJSONArray("messages");
+        ArrayList<JSONObject> sorted = sortMessageRows(
+                rows == null ? new JSONArray() : rows);
+        JSONArray members = result.optJSONArray("members");
+        if (members != null) registerMembers(chatUuid, members);
+        boolean channelPeer = peer instanceof TLRPC.TL_peerChannel;
+        int total = (int) result.optLong("count", 0);
+        TLRPC.messages_Messages res = channelPeer
+                ? new TLRPC.TL_messages_channelMessages()
+                : total > sorted.size()
+                        ? new TLRPC.TL_messages_messagesSlice()
+                        : new TLRPC.TL_messages_messages();
+        String me = client().getUserId();
+        JSONArray profiles = result.optJSONArray("profiles");
+        if (profiles != null) {
+            for (int i = 0; i < profiles.length(); i++) {
+                JSONObject profile = profiles.optJSONObject(i);
+                if (profile != null) {
+                    res.users.add(toUser(profile, me != null
+                            && me.equals(profile.optString("id"))));
+                }
+            }
+        }
+        Set<String> botSenderIds = new HashSet<>();
+        Set<String> senderIds = new HashSet<>();
+        for (JSONObject msg : sorted) {
+            String sender = cleanText(msg.optString("sender_id", null));
+            String bot = cleanText(msg.optString("sender_bot_id", null));
+            if (sender != null) senderIds.add(sender);
+            if (bot != null) {
+                senderIds.add(bot);
+                botSenderIds.add(bot);
+            }
+            res.messages.add(toMessage(msg, peer));
+        }
+        if (peer instanceof TLRPC.TL_peerUser) {
+            String peerUuid = uuidForLong(peer.user_id);
+            if (peerUuid != null) senderIds.add(peerUuid);
+            if (me != null) senderIds.add(me);
+        }
+        ensureUsers(res.users, new ArrayList<>(senderIds));
+        res.count = total > 0 ? total : res.messages.size();
+        if (channelPeer) {
+            res.pts = res.messages.isEmpty() ? 0 : res.messages.get(0).id;
+        }
+        if (!res.messages.isEmpty()) {
+            Integer prevTop = topSeqByChat.get(chatUuid);
+            int top = res.messages.get(0).id;
+            topSeqByChat.put(chatUuid,
+                    prevTop == null ? top : Math.max(prevTop, top));
+        }
+        long pinnedMsg = result.optLong("pinned_msg_id", 0);
+        if (pinnedMsg > 0 && pinnedMsg <= Integer.MAX_VALUE) {
+            pinnedMsgByChat.put(chatUuid, (int) pinnedMsg);
+        } else if (result.has("pinned_msg_id")) {
+            pinnedMsgByChat.remove(chatUuid);
+        }
+        JSONArray reactions = result.optJSONArray("reactions");
+        attachReactionsRows(reactions == null ? new JSONArray() : reactions,
+                res);
+        attachPollsEmbedded(sorted, res, result.optJSONArray("polls"));
+        Runnable finish = () -> applyHistoryReadState(chatUuid, peer,
+                sorted, res,
+                (int) result.optLong("read_inbox_seq", -1),
+                (int) result.optLong("read_outbox_seq", -1),
+                result.optJSONArray("receipts"),
+                () -> ok(cb, res));
+        // Parallel extras only when actually missing locally.
+        java.util.concurrent.atomic.AtomicInteger pending =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        Runnable join = () -> {
+            if (pending.decrementAndGet() <= 0) finish.run();
+        };
+        boolean needChat = (peer instanceof TLRPC.TL_peerChat
+                || peer instanceof TLRPC.TL_peerChannel)
+                && MessagesController.getInstance(
+                        UserConfig.selectedAccount)
+                        .getChat(Math.abs(dialogIdOfPeer(peer))) == null;
+        if (needChat) pending.incrementAndGet();
+        if (!botSenderIds.isEmpty()) pending.incrementAndGet();
+        if (pending.get() == 0) {
+            finish.run();
+            return;
+        }
+        if (needChat) {
+            ArrayList<String> chatIds = new ArrayList<>();
+            chatIds.add(chatUuid);
+            loadChats(chatIds, chats -> {
+                res.chats.addAll(chats);
+                join.run();
+            });
+        }
+        if (!botSenderIds.isEmpty()) {
+            loadProfiles(new ArrayList<>(botSenderIds), users -> {
+                for (TLRPC.User user : users) {
+                    boolean present = false;
+                    for (TLRPC.User existing : res.users) {
+                        if (existing.id == user.id) {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if (!present) res.users.add(user);
+                }
+                join.run();
+            });
+        }
+    }
+
+    /** Warm top-dialog history + gifts caches after dialogs/bootstrap. */
+    private static void prefetchSyncCaches(ArrayList<String> topChats) {
+        if (topChats != null) {
+            for (String chatUuid : topChats) prefetchHistory(chatUuid);
+        }
+        if (giftsHomeCache == null && client().isLoggedIn()) {
+            try {
+                client().rpc("flash_gifts_home", new JSONObject(),
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject gifts = rpcObject(rows);
+                        if (gifts != null) giftsHomeCache = gifts;
+                    }
+                    @Override public void onError(int code, String msg) {}
+                });
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private static void prefetchHistory(String chatUuid) {
+        if (chatUuid == null || !client().isLoggedIn()) return;
+        Long at = historyPrefetchAt.get(chatUuid);
+        if (at != null && System.currentTimeMillis() - at < 10_000) return;
+        historyPrefetchAt.put(chatUuid, System.currentTimeMillis());
+        try {
+            client().rpc("flash_chat_history", new JSONObject()
+                    .put("p_chat", chatUuid).put("p_limit", 50),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    JSONObject result = rpcObject(rows);
+                    if (result != null && result.has("messages")) {
+                        historyPrefetch.put(chatUuid, result);
+                        historyPrefetchAt.put(chatUuid,
+                                System.currentTimeMillis());
+                    }
+                }
+                @Override public void onError(int code, String msg) {}
+            });
+        } catch (Exception ignored) {}
+    }
+
+    /**
+     * Seq-delta resync after reconnect: fetch only messages newer than
+     * the highest seq seen, merge through the same dedup/tombstone
+     * path as realtime, and refresh my read markers. Full dialogs
+     * refetch only when there is no seq baseline, the gap is large, or
+     * a delta row belongs to a chat this device does not know yet.
+     */
+    private static void deltaResync() {
+        long after = globalMaxSeq.get();
+        if (after <= 0 || !client().isLoggedIn()) {
+            loadDialogs(null);
+            return;
+        }
+        client().select("messages",
+                "seq=gt." + after + "&deleted_at=is.null"
+                        + "&order=seq.asc&limit=200&select=*",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+            @Override public void onSuccess(JSONArray rows) {
+                boolean needDialogs = rows.length() >= 200;
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject row = rows.optJSONObject(i);
+                    if (row == null) continue;
+                    String chatUuid = cleanText(
+                            row.optString("chat_id", null));
+                    if (chatUuid == null
+                            || peerCache.get(chatUuid) == null) {
+                        needDialogs = true;
+                        continue;
+                    }
+                    handleRealtimeChange("messages", "INSERT", row, null);
+                }
+                refreshMyReadMarkers();
+                if (needDialogs) loadDialogs(null);
+            }
+            @Override public void onError(int code, String msg) {
+                loadDialogs(null);
+            }
+        });
+    }
+
+    private static void refreshMyReadMarkers() {
+        String me = client().getUserId();
+        if (me == null) return;
+        client().select("chat_members",
+                "user_id=eq." + me
+                        + "&select=chat_id,last_read_seq,"
+                        + "last_read_message_id",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+            @Override public void onSuccess(JSONArray rows) {
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject row = rows.optJSONObject(i);
+                    if (row == null) continue;
+                    String chatUuid = cleanText(
+                            row.optString("chat_id", null));
+                    long seq = row.optLong("last_read_seq", 0);
+                    TLRPC.Peer peer = chatUuid == null ? null
+                            : peerCache.get(chatUuid);
+                    if (peer != null && seq > 0
+                            && seq <= Integer.MAX_VALUE) {
+                        pushReadMarkers(chatUuid, peer, (int) seq, 0);
+                    }
+                }
+            }
+            @Override public void onError(int code, String msg) {}
+        });
+    }
+
+    /** Fetch and merge just the missed seq range of one chat. */
+    private static void deltaSyncChat(String chatUuid, TLRPC.Peer peer,
+                                      int afterSeq, int topSeq) {
+        client().select("messages",
+                "chat_id=eq." + chatUuid + "&seq=gt." + afterSeq
+                        + "&seq=lte." + topSeq + "&deleted_at=is.null"
+                        + "&order=seq.asc&limit=100&select=*",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+            @Override public void onSuccess(JSONArray rows) {
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject row = rows.optJSONObject(i);
+                    if (row != null) {
+                        handleRealtimeChange("messages", "INSERT",
+                                row, null);
+                    }
+                }
+            }
+            @Override public void onError(int code, String msg) {}
         });
     }
 
@@ -5731,6 +6339,16 @@ public final class FlashBridge {
                                            JSONArray rows,
                                            String excludeUuid,
                                            RequestDelegate cb) {
+        buildHistoryResult(chatUuid, peer, rows, excludeUuid, cb,
+                0, -1, -1);
+    }
+
+    private static void buildHistoryResult(String chatUuid, TLRPC.Peer peer,
+                                           JSONArray rows,
+                                           String excludeUuid,
+                                           RequestDelegate cb,
+                                           int totalCount, int inboxPreset,
+                                           int outboxPreset) {
         ArrayList<JSONObject> sorted = sortMessageRows(rows);
         // Reply targets outside this page: register their seq ids so
         // reply headers point at the real message, not a hash fallback.
@@ -5751,29 +6369,42 @@ public final class FlashBridge {
                                 registerMessageRow(found.optJSONObject(i));
                             }
                             finishHistoryResult(chatUuid, peer, sorted,
-                                    excludeUuid, cb);
+                                    excludeUuid, cb, totalCount,
+                                    inboxPreset, outboxPreset);
                         }
                         @Override public void onError(int code, String msg) {
                             finishHistoryResult(chatUuid, peer, sorted,
-                                    excludeUuid, cb);
+                                    excludeUuid, cb, totalCount,
+                                    inboxPreset, outboxPreset);
                         }
                     });
             return;
         }
-        finishHistoryResult(chatUuid, peer, sorted, excludeUuid, cb);
+        finishHistoryResult(chatUuid, peer, sorted, excludeUuid, cb,
+                totalCount, inboxPreset, outboxPreset);
     }
 
     private static void finishHistoryResult(String chatUuid, TLRPC.Peer peer,
                                             ArrayList<JSONObject> sorted,
                                             String excludeUuid,
-                                            RequestDelegate cb) {
+                                            RequestDelegate cb,
+                                            int totalCount, int inboxPreset,
+                                            int outboxPreset) {
         // Channels/megagroups must answer TL_messages_channelMessages
         // (pts-bearing); a plain TL_messages_messages made the original
-        // channel entry path skip dialog/pts setup.
+        // channel entry path skip dialog/pts setup. Non-channel pages
+        // are a slice with the real total when more history exists.
         boolean channelPeer = peer instanceof TLRPC.TL_peerChannel;
+        int pageSize = 0;
+        for (JSONObject msg : sorted) {
+            if (excludeUuid == null
+                    || !excludeUuid.equals(msg.optString("id"))) pageSize++;
+        }
         TLRPC.messages_Messages res = channelPeer
                 ? new TLRPC.TL_messages_channelMessages()
-                : new TLRPC.TL_messages_messages();
+                : totalCount > pageSize
+                        ? new TLRPC.TL_messages_messagesSlice()
+                        : new TLRPC.TL_messages_messages();
         Set<String> senderIds = new HashSet<>();
         for (JSONObject msg : sorted) {
             if (excludeUuid != null
@@ -5786,16 +6417,17 @@ public final class FlashBridge {
             }
             if (sender != null) senderIds.add(sender);
         }
-        // Sender profiles first: bubble names and channel-signature
-        // authors come from the name cache toUser fills.
         if (peer instanceof TLRPC.TL_peerUser) {
             String peerUuid = uuidForLong(peer.user_id);
             if (peerUuid != null) senderIds.add(peerUuid);
             String me = client().getUserId();
             if (me != null) senderIds.add(me);
         }
-        loadProfiles(new ArrayList<>(senderIds), users -> {
-            res.users.addAll(users);
+        // Profiles and chat object in parallel, then reactions and
+        // polls in parallel: no sequential round-trip chain.
+        java.util.concurrent.atomic.AtomicInteger stage =
+                new java.util.concurrent.atomic.AtomicInteger(2);
+        Runnable build = () -> {
             for (JSONObject msg : sorted) {
                 if (excludeUuid != null
                         && excludeUuid.equals(msg.optString("id"))) {
@@ -5803,27 +6435,47 @@ public final class FlashBridge {
                 }
                 res.messages.add(toMessage(msg, peer));
             }
-            res.count = res.messages.size();
+            res.count = totalCount > 0 ? totalCount : res.messages.size();
             if (channelPeer) {
                 res.pts = res.messages.isEmpty() ? 0
                         : res.messages.get(0).id;
             }
-            Runnable finish = () -> applyHistoryReadState(chatUuid, peer,
-                    sorted, res, () -> ok(cb, res));
-            if (peer instanceof TLRPC.TL_peerChat
-                    || peer instanceof TLRPC.TL_peerChannel) {
-                ArrayList<String> chatIds = new ArrayList<>();
-                chatIds.add(chatUuid);
-                loadChats(chatIds, chats -> {
-                    res.chats.addAll(chats);
-                    attachReactions(chatUuid, res,
-                            () -> attachPolls(sorted, res, peer, finish));
-                });
-            } else {
-                attachReactions(chatUuid, res,
-                        () -> attachPolls(sorted, res, peer, finish));
+            if (!res.messages.isEmpty()) {
+                Integer prevTop = topSeqByChat.get(chatUuid);
+                int top = res.messages.get(0).id;
+                topSeqByChat.put(chatUuid,
+                        prevTop == null ? top : Math.max(prevTop, top));
             }
+            java.util.concurrent.atomic.AtomicInteger attachStage =
+                    new java.util.concurrent.atomic.AtomicInteger(2);
+            Runnable attachJoin = () -> {
+                if (attachStage.decrementAndGet() <= 0) {
+                    applyHistoryReadState(chatUuid, peer, sorted, res,
+                            inboxPreset, outboxPreset, null,
+                            () -> ok(cb, res));
+                }
+            };
+            attachReactions(chatUuid, res, attachJoin);
+            attachPolls(sorted, res, peer, attachJoin);
+        };
+        Runnable join = () -> {
+            if (stage.decrementAndGet() <= 0) build.run();
+        };
+        loadProfiles(new ArrayList<>(senderIds), users -> {
+            res.users.addAll(users);
+            join.run();
         });
+        if (peer instanceof TLRPC.TL_peerChat
+                || peer instanceof TLRPC.TL_peerChannel) {
+            ArrayList<String> chatIds = new ArrayList<>();
+            chatIds.add(chatUuid);
+            loadChats(chatIds, chats -> {
+                res.chats.addAll(chats);
+                join.run();
+            });
+        } else {
+            join.run();
+        }
     }
 
     interface UsersCallback {
@@ -6085,7 +6737,7 @@ public final class FlashBridge {
         String me = client().getUserId();
         client().select("chat_members",
                 "chat_id=eq." + chatUuid
-                        + "&select=user_id,last_read_message_id,last_read_at",
+                        + "&select=user_id,last_read_message_id,last_read_at,last_read_seq",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         ArrayList<String> readIds = new ArrayList<>();
@@ -6115,8 +6767,11 @@ public final class FlashBridge {
                                         row.optString("user_id", null));
                                 String readId = cleanText(row.optString(
                                         "last_read_message_id", null));
-                                int seq = readId == null ? 0
-                                        : idMap().getInt("m" + readId, 0);
+                                int seq = (int) Math.max(
+                                        row.optLong("last_read_seq", 0),
+                                        readId == null ? 0
+                                                : idMap().getInt(
+                                                        "m" + readId, 0));
                                 if (userId != null && userId.equals(me)) {
                                     inbox = Math.max(inbox, seq);
                                 } else {
@@ -6166,7 +6821,16 @@ public final class FlashBridge {
     private static void applyHistoryReadState(String chatUuid,
             TLRPC.Peer peer, ArrayList<JSONObject> sorted,
             TLRPC.messages_Messages res, Runnable done) {
-        loadReadMarkers(chatUuid, (inboxMax, outboxMax, selfChat) -> {
+        applyHistoryReadState(chatUuid, peer, sorted, res, -1, -1, null,
+                done);
+    }
+
+    private static void applyHistoryReadState(String chatUuid,
+            TLRPC.Peer peer, ArrayList<JSONObject> sorted,
+            TLRPC.messages_Messages res, int inboxPreset,
+            int outboxPreset, JSONArray embeddedReceipts,
+            Runnable done) {
+        ReadMarkersCallback stamp = (inboxMax, outboxMax, selfChat) -> {
             String type = chatTypeOf(chatUuid);
             boolean broadcast = "channel".equals(type);
             int outbox = outboxMax;
@@ -6225,8 +6889,50 @@ public final class FlashBridge {
                     FileLog.e(e);
                 }
             }
-            applyContentReadState(chatUuid, sorted, res, done);
-        });
+            if (embeddedReceipts != null) {
+                applyEmbeddedContentReadState(embeddedReceipts, res);
+                done.run();
+            } else {
+                applyContentReadState(chatUuid, sorted, res, done);
+            }
+        };
+        if (inboxPreset >= 0 && outboxPreset >= 0) {
+            // Markers arrived with the history payload (one request);
+            // self-chat is re-checked against the peer inside stamp.
+            stamp.onMarkers(inboxPreset, outboxPreset, true);
+        } else {
+            loadReadMarkers(chatUuid, stamp);
+        }
+    }
+
+    private static void applyEmbeddedContentReadState(
+            JSONArray receipts, TLRPC.messages_Messages res) {
+        String me = client().getUserId();
+        Set<String> playedByMe = new HashSet<>();
+        Set<String> playedByOther = new HashSet<>();
+        for (int i = 0; i < receipts.length(); i++) {
+            JSONObject row = receipts.optJSONObject(i);
+            if (row == null || cleanText(
+                    row.optString("content_read_at", null)) == null) {
+                continue;
+            }
+            String messageId = cleanText(row.optString("message_id", null));
+            if (messageId == null) continue;
+            if (me != null && me.equals(row.optString("user_id"))) {
+                playedByMe.add(messageId);
+            } else {
+                playedByOther.add(messageId);
+            }
+        }
+        for (TLRPC.Message message : res.messages) {
+            if (!message.media_unread) continue;
+            String uuid = uuidForInt(message.id);
+            if (uuid == null) continue;
+            if (message.out ? playedByOther.contains(uuid)
+                    : playedByMe.contains(uuid)) {
+                message.media_unread = false;
+            }
+        }
     }
 
     /** Played state for voice/video notes from message_receipts
@@ -6440,7 +7146,7 @@ public final class FlashBridge {
                         }
                         client().select("chat_members",
                                 "chat_id=eq." + chatUuid
-                                        + "&select=user_id,last_read_message_id,last_read_at",
+                                        + "&select=user_id,last_read_message_id,last_read_at,last_read_seq",
                                 new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(
                                             JSONArray members) {
@@ -6756,6 +7462,68 @@ public final class FlashBridge {
         });
     }
 
+    /** Pin/unpin one message; answer carries the original pinned
+     *  update so the open chat bar/list repaint from the response,
+     *  not only from a later realtime echo. */
+    private static void applyPin(String chatUuid, TLRPC.Peer peer,
+                                 int msgSeq, String messageUuid,
+                                 boolean unpin, RequestDelegate cb) {
+        FlashSupabaseClient.Callback<JSONArray> done =
+                new FlashSupabaseClient.Callback<JSONArray>() {
+            @Override public void onSuccess(JSONArray rows) {
+                if (unpin) {
+                    Integer current = pinnedMsgByChat.get(chatUuid);
+                    if (current != null && current == msgSeq) {
+                        pinnedMsgByChat.remove(chatUuid);
+                    }
+                } else {
+                    pinnedMsgByChat.put(chatUuid, msgSeq);
+                }
+                TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                if (peer instanceof TLRPC.TL_peerChannel) {
+                    TL_update.TL_updatePinnedChannelMessages update =
+                            new TL_update.TL_updatePinnedChannelMessages();
+                    update.pinned = !unpin;
+                    update.channel_id = peer.channel_id;
+                    update.messages.add(msgSeq);
+                    update.pts = msgSeq;
+                    update.pts_count = 1;
+                    updates.updates.add(update);
+                } else {
+                    TL_update.TL_updatePinnedMessages update =
+                            new TL_update.TL_updatePinnedMessages();
+                    update.pinned = !unpin;
+                    update.flags |= unpin ? 0 : 1;
+                    update.peer = peer;
+                    update.messages.add(msgSeq);
+                    update.pts = msgSeq;
+                    update.pts_count = 1;
+                    updates.updates.add(update);
+                }
+                ok(cb, updates);
+            }
+            @Override public void onError(int code, String msg) {
+                err(cb, 403, "PIN_FORBIDDEN");
+            }
+        };
+        try {
+            if (unpin) {
+                client().delete("pinned_messages",
+                        "chat_id=eq." + chatUuid
+                                + "&message_id=eq." + messageUuid, done);
+            } else {
+                // Re-pinning hit the (chat,message) PK and surfaced
+                // PIN_FORBIDDEN; upsert is the original idempotent pin.
+                client().upsert("pinned_messages", "chat_id,message_id",
+                        new JSONObject()
+                                .put("chat_id", chatUuid)
+                                .put("message_id", messageUuid)
+                                .put("pinned_by", client().getUserId()),
+                        done);
+            }
+        } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
+    }
+
     /** Original unpin-all in chat settings/menu. */
     static void unpinAllMessages(TLRPC.InputPeer input, RequestDelegate cb) {
         resolveChat(input, new ChatResolver() {
@@ -6764,6 +7532,7 @@ public final class FlashBridge {
                         "chat_id=eq." + chatUuid,
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
+                                pinnedMsgByChat.remove(chatUuid);
                                 ok(cb, new TLRPC.TL_messages_affectedHistory());
                                 loadDialogs(null);
                             }
@@ -6895,44 +7664,43 @@ public final class FlashBridge {
     static void readHistory(TLRPC.InputPeer input, int maxId, RequestDelegate cb) {
         resolveChat(input, new ChatResolver() {
             @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
-                if (maxId > 0) {
-                    Integer prev = inboxSeqByChat.get(chatUuid);
-                    inboxSeqByChat.put(chatUuid,
-                            prev == null ? maxId : Math.max(prev, maxId));
-                }
-                String messageUuid = uuidForInt(maxId);
-                if (messageUuid != null) {
-                    markReadOnServer(chatUuid, messageUuid, cb);
-                    return;
-                }
                 if (maxId <= 0) {
                     ok(cb, new TLRPC.TL_messages_affectedHistory());
                     return;
                 }
-                // max_id is a server seq whose uuid was never mapped on
-                // this device (fresh cache): resolve it instead of
-                // silently never marking read on the server, which left
-                // the sender on one tick and my unread badge stale.
-                client().select("messages",
-                        "chat_id=eq." + chatUuid + "&seq=eq." + maxId
-                                + "&select=id,seq",
-                        new FlashSupabaseClient.Callback<JSONArray>() {
-                            @Override public void onSuccess(JSONArray rows) {
-                                JSONObject row = rows.length() > 0
-                                        ? rows.optJSONObject(0) : null;
-                                if (row == null) {
-                                    ok(cb, new TLRPC.TL_messages_affectedHistory());
-                                    return;
-                                }
-                                registerMessageRow(row);
-                                markReadOnServer(chatUuid,
-                                        row.optString("id"), cb);
+                Integer prev = inboxSeqByChat.get(chatUuid);
+                int marker = prev == null ? maxId : Math.max(prev, maxId);
+                inboxSeqByChat.put(chatUuid, marker);
+                // Clear the badge/preview now, in the original update
+                // shape; the server cursor below is monotonic and
+                // confirms it. Waiting for a dialogs refetch was the
+                // false-unread-after-reading bug.
+                pushReadMarkers(chatUuid, peer, marker, 0);
+                // max_id IS a server seq: mark by seq so an unmapped
+                // uuid on this device can never silently skip the
+                // server mark (v54 mark_read_seq).
+                try {
+                    client().rpc("mark_read_seq", new JSONObject()
+                            .put("p_chat", chatUuid)
+                            .put("p_seq", maxId),
+                            new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            ok(cb, new TLRPC.TL_messages_affectedHistory());
+                        }
+                        @Override public void onError(int code, String msg) {
+                            String uuid = uuidForInt(maxId);
+                            if (uuid != null) {
+                                markReadOnServer(chatUuid, uuid, cb);
+                            } else {
+                                FileLog.e("mark_read_seq failed: " + msg);
+                                ok(cb, new TLRPC
+                                        .TL_messages_affectedHistory());
                             }
-                            @Override public void onError(int code,
-                                    String msg) {
-                                ok(cb, new TLRPC.TL_messages_affectedHistory());
-                            }
-                        });
+                        }
+                    });
+                } catch (Exception e) {
+                    ok(cb, new TLRPC.TL_messages_affectedHistory());
+                }
             }
             @Override public void onError() {
                 ok(cb, new TLRPC.TL_messages_affectedHistory());
@@ -7597,65 +8365,106 @@ public final class FlashBridge {
     static void attachReactions(String chatUuid,
                                         TLRPC.messages_Messages res,
                                         Runnable done) {
+        // Scope to this page's messages: loading every reaction in the
+        // chat on every history page was a growing sequential cost.
+        ArrayList<String> ids = new ArrayList<>();
+        for (TLRPC.Message message : res.messages) {
+            String uuid = uuidForInt(message.id);
+            if (uuid != null) ids.add(uuid);
+        }
+        if (ids.isEmpty()) {
+            done.run();
+            return;
+        }
         client().select("message_reactions",
-                "chat_id=eq." + chatUuid
+                "message_id=in.(" + String.join(",", ids) + ")"
                         + "&select=message_id,emoji,user_id,stars_amount",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
-                        Map<Integer, TLRPC.TL_messageReactions> byMessage =
-                                new HashMap<>();
-                        String me = client().getUserId();
-                        for (int i = 0; i < rows.length(); i++) {
-                            JSONObject row = rows.optJSONObject(i);
-                            if (row == null) continue;
-                            int msgId = intId(row.optString("message_id"));
-                            String cleaned = cleanText(row.optString("emoji", null));
-                            if (cleaned == null) continue;
-                            String emoji = storedReactionKey(cleaned);
-                            if (emoji.isEmpty()) continue;
-                            TLRPC.TL_messageReactions reactions = byMessage.get(msgId);
-                            if (reactions == null) {
-                                reactions = new TLRPC.TL_messageReactions();
-                                byMessage.put(msgId, reactions);
-                            }
-                            TLRPC.TL_reactionCount found = null;
-                            for (TLRPC.ReactionCount rc : reactions.results) {
-                                if (rc instanceof TLRPC.TL_reactionCount
-                                        && emoji.equals(storedKeyOf(
-                                                rc.reaction))) {
-                                    found = (TLRPC.TL_reactionCount) rc;
-                                    break;
-                                }
-                            }
-                            if (found == null) {
-                                found = new TLRPC.TL_reactionCount();
-                                found.reaction = reactionFromStored(emoji);
-                                if (found.reaction == null) continue;
-                                reactions.results.add(found);
-                            }
-                            found.count += "paid".equals(emoji)
-                                    ? (int) Math.max(1,
-                                            row.optLong("stars_amount", 1))
-                                    : 1;
-                            if (me != null && me.equals(row.optString("user_id"))) {
-                                found.chosen = true;
-                                found.flags |= 1; // chosen_order present
-                            }
-                        }
-                        for (TLRPC.Message message : res.messages) {
-                            TLRPC.TL_messageReactions reactions =
-                                    byMessage.get(message.id);
-                            if (reactions != null) {
-                                        message.reactions = reactions;
-                                        message.flags |= 1 << 20;
-                                    }
-                        }
+                        attachReactionsRows(rows, res);
                         done.run();
                     }
                     @Override public void onError(int code, String msg) {
                         done.run();
                     }
                 });
+    }
+
+    /** Reactions already embedded in the history payload. */
+    static void attachReactionsRows(JSONArray rows,
+                                    TLRPC.messages_Messages res) {
+        Map<Integer, TLRPC.TL_messageReactions> byMessage =
+                new HashMap<>();
+        String me = client().getUserId();
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null) continue;
+            int msgId = intId(row.optString("message_id"));
+            String cleaned = cleanText(row.optString("emoji", null));
+            if (cleaned == null) continue;
+            String emoji = storedReactionKey(cleaned);
+            if (emoji.isEmpty()) continue;
+            TLRPC.TL_messageReactions reactions = byMessage.get(msgId);
+            if (reactions == null) {
+                reactions = new TLRPC.TL_messageReactions();
+                byMessage.put(msgId, reactions);
+            }
+            TLRPC.TL_reactionCount found = null;
+            for (TLRPC.ReactionCount rc : reactions.results) {
+                if (rc instanceof TLRPC.TL_reactionCount
+                        && emoji.equals(storedKeyOf(rc.reaction))) {
+                    found = (TLRPC.TL_reactionCount) rc;
+                    break;
+                }
+            }
+            if (found == null) {
+                found = new TLRPC.TL_reactionCount();
+                found.reaction = reactionFromStored(emoji);
+                if (found.reaction == null) continue;
+                reactions.results.add(found);
+            }
+            found.count += "paid".equals(emoji)
+                    ? (int) Math.max(1, row.optLong("stars_amount", 1))
+                    : 1;
+            if (me != null && me.equals(row.optString("user_id"))) {
+                found.chosen = true;
+                found.flags |= 1; // chosen_order present
+            }
+        }
+        for (TLRPC.Message message : res.messages) {
+            TLRPC.TL_messageReactions reactions =
+                    byMessage.get(message.id);
+            if (reactions != null) {
+                message.reactions = reactions;
+                message.flags |= 1 << 20;
+            }
+        }
+    }
+
+    /** Polls + votes already embedded in the history payload. */
+    static void attachPollsEmbedded(ArrayList<JSONObject> rows,
+                                    TLRPC.messages_Messages res,
+                                    JSONArray polls) {
+        if (polls == null || polls.length() == 0) return;
+        Map<Integer, JSONObject> byIntId = new HashMap<>();
+        for (JSONObject row : rows) {
+            if (row != null) byIntId.put(messageIdOf(row), row);
+        }
+        Map<String, JSONObject> pollByMessage = new HashMap<>();
+        JSONArray votes = new JSONArray();
+        for (int i = 0; i < polls.length(); i++) {
+            JSONObject poll = polls.optJSONObject(i);
+            if (poll == null) continue;
+            pollByMessage.put(poll.optString("message_id"), poll);
+            JSONArray pollVotes = poll.optJSONArray("votes");
+            if (pollVotes != null) {
+                for (int j = 0; j < pollVotes.length(); j++) {
+                    JSONObject vote = pollVotes.optJSONObject(j);
+                    if (vote != null) votes.put(vote);
+                }
+            }
+        }
+        applyPollVotes(res, byIntId, pollByMessage, votes);
     }
 
     // ---------- shared helpers for FlashStories / FlashExtra ----------
@@ -10362,6 +11171,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

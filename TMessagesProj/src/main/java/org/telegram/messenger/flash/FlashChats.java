@@ -1107,6 +1107,7 @@ final class FlashChats {
                             "id=eq." + packId, patch,
                             new FlashSupabaseClient.Callback<JSONArray>() {
                                 @Override public void onSuccess(JSONArray rows) {
+                                    invalidateStickerCache();
                                     getStickerSet(req.stickerset, cb);
                                 }
                                 @Override public void onError(int c, String m) {
@@ -1131,6 +1132,7 @@ final class FlashChats {
                         "id=eq." + packId,
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
+                                invalidateStickerCache();
                                 FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
                             }
                             @Override public void onError(int c, String m) {
@@ -1713,6 +1715,11 @@ final class FlashChats {
                             (inboxMax, outboxMax, selfChat) -> {
                                 full.read_inbox_max_id = inboxMax;
                                 full.read_outbox_max_id = outboxMax;
+                                Integer pinnedMsg = FlashBridge
+                                        .pinnedMsgByChat.get(chatUuid);
+                                if (pinnedMsg != null) {
+                                    full.pinned_msg_id = pinnedMsg;
+                                }
                                 res.full_chat = full;
                                 res.chats.add(FlashBridge.toChat(chat,
                                         members.length()));
@@ -4534,7 +4541,15 @@ final class FlashChats {
         if (filter instanceof TLRPC.TL_inputMessagesFilterUrl) {
             return "&text=ilike.*http*";
         }
-        return "";
+        if (filter instanceof TLRPC.TL_inputMessagesFilterPhoneCalls) {
+            return "&kind=eq.call";
+        }
+        // Pinned is handled by searchPinnedMessages before this point.
+        // Any other unhandled filter must match NOTHING: returning ""
+        // here is what made the pinned bar/list contain every message
+        // in the chat (the original loadPinnedMessages searches with
+        // TL_inputMessagesFilterPinned and an empty query).
+        return "&kind=eq.__flash_no_match__";
     }
 
     private static void searchMessages(TLRPC.InputPeer peer, String query,
@@ -4574,10 +4589,85 @@ final class FlashChats {
         searchMessagesIn(null, q, limit, 0, filter, offsetId, cb);
     }
 
+    /**
+     * Original pinned bar/list (MediaDataController.loadPinnedMessages:
+     * messages.search with TL_inputMessagesFilterPinned, offset_id =
+     * oldest pinned seq already loaded). Only rows in pinned_messages
+     * for this chat, newest first, with the real total count so the
+     * original storage replaces the poisoned all-messages pinned cache
+     * on the first load (maxId=0 deletes chat_pinned_v2 first).
+     */
+    private static void searchPinnedMessages(String chatId, int limit,
+                                             int offsetId,
+                                             RequestDelegate cb) {
+        if (chatId == null) {
+            FlashBridge.ok(cb, new TLRPC.TL_messages_messages());
+            return;
+        }
+        int pageLimit = limit > 0 ? Math.min(limit, 100) : 40;
+        FlashBridge.client().select("pinned_messages",
+                "chat_id=eq." + chatId
+                        + "&select=message_id,pinned_at"
+                        + "&order=pinned_at.desc",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+            @Override public void onSuccess(JSONArray pins) {
+                ArrayList<String> ids = new ArrayList<>();
+                for (int i = 0; i < pins.length(); i++) {
+                    JSONObject pin = pins.optJSONObject(i);
+                    String id = pin == null ? null : FlashBridge.cleanText(
+                            pin.optString("message_id", null));
+                    if (id != null && !ids.contains(id)) ids.add(id);
+                }
+                int total = ids.size();
+                if (ids.isEmpty()) {
+                    TLRPC.TL_messages_messages empty =
+                            new TLRPC.TL_messages_messages();
+                    empty.count = 0;
+                    FlashBridge.ok(cb, empty);
+                    return;
+                }
+                String query = "id=in.(" + String.join(",", ids) + ")"
+                        + "&chat_id=eq." + chatId
+                        + "&deleted_at=is.null"
+                        + (offsetId > 0 ? "&seq=lt." + offsetId : "")
+                        + "&select=*&order=seq.desc&limit=" + pageLimit;
+                FlashBridge.client().select("messages", query,
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        for (int i = 0; i < rows.length(); i++) {
+                            JSONObject row = rows.optJSONObject(i);
+                            if (row != null) {
+                                try { row.put("_pinned", true); }
+                                catch (Exception ignored) {}
+                            }
+                        }
+                        buildMessagesResult(rows, cb, false, total);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        TLRPC.TL_messages_messages empty =
+                                new TLRPC.TL_messages_messages();
+                        empty.count = 0;
+                        FlashBridge.ok(cb, empty);
+                    }
+                });
+            }
+            @Override public void onError(int code, String msg) {
+                TLRPC.TL_messages_messages empty =
+                        new TLRPC.TL_messages_messages();
+                empty.count = 0;
+                FlashBridge.ok(cb, empty);
+            }
+        });
+    }
+
     private static void searchMessagesIn(String chatId, String q, int limit,
                                          int topMsgId,
                                          TLRPC.MessagesFilter filter,
                                          int offsetId, RequestDelegate cb) {
+        if (filter instanceof TLRPC.TL_inputMessagesFilterPinned) {
+            searchPinnedMessages(chatId, limit, offsetId, cb);
+            return;
+        }
         // Escape LIKE wildcards in the user query itself, or a search
         // for "100%" / "a_b" matched unrelated messages.
         String like = q.replace("\\", "\\\\")
@@ -6056,41 +6146,176 @@ final class FlashChats {
         return document;
     }
 
+    // ---- sticker session cache (kills the polling storm) ----
+    private static final long STICKER_CACHE_TTL_MS = 3_600_000L;
+    private static volatile JSONArray stickerPacksCache;
+    private static volatile long stickerPacksCacheAt;
+    private static volatile boolean stickerPacksInFlight;
+    private static final java.util.List<RequestDelegate> stickerWaiters =
+            new java.util.ArrayList<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, JSONArray>
+            stickerItemsCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile long stickerItemsCacheAt;
+
+    static void invalidateStickerCache() {
+        stickerPacksCache = null;
+        stickerPacksCacheAt = 0;
+        stickerItemsCache.clear();
+        stickerItemsCacheAt = 0;
+    }
+
+    private static String stickerPacksHash(JSONArray rows) {
+        long hash = rows == null ? 0 : rows.length();
+        if (rows != null) {
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.optJSONObject(i);
+                if (row != null) {
+                    hash = hash * 31 + row.optInt("hash", 1);
+                    hash = hash * 31 + row.optInt("count", 0);
+                }
+            }
+        }
+        return String.valueOf(hash);
+    }
+
+    private static void answerAllStickers(JSONArray rows, boolean emojiOnly,
+            RequestDelegate cb) {
+        TLRPC.TL_messages_allStickers res =
+                new TLRPC.TL_messages_allStickers();
+        res.hash = stickerPacksHash(rows);
+        if (rows != null) {
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.optJSONObject(i);
+                if (row == null) continue;
+                String kind = row.optString("kind", "");
+                boolean emoji = "emoji".equals(kind)
+                        || "custom_emoji".equals(kind);
+                if (emojiOnly == emoji || !emojiOnly) {
+                    res.sets.add(toStickerSet(row));
+                }
+            }
+        }
+        FlashBridge.ok(cb, res);
+    }
+
     private static void allStickers(boolean emojiOnly, RequestDelegate cb) {
+        JSONArray cached = stickerPacksCache;
+        if (cached != null
+                && System.currentTimeMillis() - stickerPacksCacheAt
+                        < STICKER_CACHE_TTL_MS) {
+            answerAllStickers(cached, emojiOnly, cb);
+            return;
+        }
+        synchronized (FlashChats.class) {
+            if (stickerPacksInFlight) {
+                // Coalesce: the original loader fires this from
+                // several surfaces at once; one fetch answers all.
+                stickerWaiters.add(() -> allStickers(emojiOnly, cb));
+                return;
+            }
+            stickerPacksInFlight = true;
+        }
+        fetchAllStickers(emojiOnly, cb);
+    }
+
+    private static void fetchAllStickers(boolean emojiOnly, RequestDelegate cb) {
         // Flash packs store kind=custom_emoji; filtering kind=emoji
         // returned zero rows, so custom sets never joined the picker
         // alongside the standard set.
-        String filter = "select=*" + (emojiOnly ? "&kind=in.(emoji,custom_emoji)" : "");
-        FlashBridge.client().select("sticker_packs", filter,
+        // One unfiltered fetch serves sticker + emoji kinds from
+        // cache; empty result is cached too (never retry-looped).
+        FlashBridge.client().select("sticker_packs", "select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
-                        if (emojiOnly) {
-                            TLRPC.TL_messages_allStickers res =
-                                    new TLRPC.TL_messages_allStickers();
-                            res.hash = "47";
-                            for (int i = 0; i < rows.length(); i++) {
-                                JSONObject row = rows.optJSONObject(i);
-                                if (row != null) res.sets.add(toStickerSet(row));
-                            }
-                            FlashBridge.ok(cb, res);
-                        } else {
-                            TLRPC.TL_messages_allStickers res =
-                                    new TLRPC.TL_messages_allStickers();
-                            res.hash = "47";
-                            for (int i = 0; i < rows.length(); i++) {
-                                JSONObject row = rows.optJSONObject(i);
-                                if (row != null) res.sets.add(toStickerSet(row));
-                            }
-                            FlashBridge.ok(cb, res);
-                        }
+                        stickerPacksCache = rows == null
+                                ? new JSONArray() : rows;
+                        stickerPacksCacheAt = System.currentTimeMillis();
+                        finishStickerFetch();
+                        answerAllStickers(stickerPacksCache, emojiOnly, cb);
                     }
                     @Override public void onError(int code, String msg) {
-                        TLRPC.TL_messages_allStickers res =
-                                new TLRPC.TL_messages_allStickers();
-                        res.hash = "47";
-                        FlashBridge.ok(cb, res);
+                        // Cache the empty answer briefly so a failing
+                        // endpoint is not polled by the original
+                        // loader; next panel open after TTL retries.
+                        stickerPacksCache = new JSONArray();
+                        stickerPacksCacheAt = System.currentTimeMillis()
+                                - STICKER_CACHE_TTL_MS + 60_000L;
+                        finishStickerFetch();
+                        answerAllStickers(stickerPacksCache, emojiOnly, cb);
                     }
                 });
+    }
+
+    private static void finishStickerFetch() {
+        java.util.List<RequestDelegate> waiters;
+        synchronized (FlashChats.class) {
+            stickerPacksInFlight = false;
+            waiters = new java.util.ArrayList<>(stickerWaiters);
+            stickerWaiters.clear();
+        }
+        for (RequestDelegate waiter : waiters) {
+            try { waiter.run(null, null); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static JSONObject cachedStickerPack(
+            TLRPC.InputStickerSet input) {
+        JSONArray rows = stickerPacksCache;
+        if (rows == null
+                || System.currentTimeMillis() - stickerPacksCacheAt
+                        >= STICKER_CACHE_TTL_MS) {
+            return null;
+        }
+        String wantId = null;
+        String wantName = null;
+        if (input instanceof TLRPC.TL_inputStickerSetID) {
+            wantId = FlashBridge.uuidForLong(
+                    ((TLRPC.TL_inputStickerSetID) input).id);
+        } else if (input instanceof TLRPC.TL_inputStickerSetShortName) {
+            wantName = ((TLRPC.TL_inputStickerSetShortName) input).short_name;
+        } else {
+            return null;
+        }
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null) continue;
+            if (wantId != null && wantId.equals(row.optString("id"))) {
+                return row;
+            }
+            if (wantName != null
+                    && wantName.equals(row.optString("short_name"))) {
+                return row;
+            }
+        }
+        return null;
+    }
+
+    private static void answerStickerSet(JSONObject pack, JSONArray items,
+            RequestDelegate cb) {
+        TLRPC.TL_messages_stickerSet res =
+                new TLRPC.TL_messages_stickerSet();
+        res.set = toStickerSet(pack);
+        res.set.count = items == null ? 0 : items.length();
+        if (items != null) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) continue;
+                TLRPC.TL_document doc = FlashFiles.document(
+                        stickerItemMedia(item));
+                if (doc != null) {
+                    doc.id = FlashBridge.longId(item.optString("id"));
+                    doc.access_hash = doc.id;
+                    res.documents.add(doc);
+                }
+                TLRPC.TL_stickerPack stickerPack =
+                        new TLRPC.TL_stickerPack();
+                stickerPack.emoticon = item.optString("emoji", "");
+                stickerPack.documents.add(
+                        FlashBridge.longId(item.optString("id")));
+                res.packs.add(stickerPack);
+            }
+        }
+        FlashBridge.ok(cb, res);
     }
 
     private static TLRPC.TL_stickerSet toStickerSet(JSONObject row) {
@@ -6110,6 +6335,20 @@ final class FlashChats {
 
     private static void getStickerSet(TLRPC.InputStickerSet input,
                                       RequestDelegate cb) {
+        // Cached pack (by id or short_name) + cached items: opening
+        // the sticker panel / a pack link must not re-query both
+        // tables every time (25.5k sticker_items calls measured).
+        JSONObject cachedPack = cachedStickerPack(input);
+        if (cachedPack != null) {
+            JSONArray items = stickerItemsCache.get(
+                    cachedPack.optString("id"));
+            if (items != null
+                    && System.currentTimeMillis() - stickerItemsCacheAt
+                            < STICKER_CACHE_TTL_MS) {
+                answerStickerSet(cachedPack, items, cb);
+                return;
+            }
+        }
         String filter;
         if (input instanceof TLRPC.TL_inputStickerSetShortName) {
             filter = "short_name=eq." + FlashExtra.encode(
@@ -6135,11 +6374,27 @@ final class FlashChats {
                             FlashBridge.err(cb, 400, "STICKERSET_INVALID");
                             return;
                         }
+                        JSONArray cachedItems = stickerItemsCache.get(
+                                pack.optString("id"));
+                        if (cachedItems != null
+                                && System.currentTimeMillis()
+                                        - stickerItemsCacheAt
+                                        < STICKER_CACHE_TTL_MS) {
+                            answerStickerSet(pack, cachedItems, cb);
+                            return;
+                        }
                         FlashBridge.client().select("sticker_items",
                                 "pack_id=eq." + pack.optString("id")
                                         + "&select=*&order=sort_order.asc",
                                 new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray items) {
+                                        stickerItemsCache.put(
+                                                pack.optString("id"),
+                                                items == null
+                                                        ? new JSONArray()
+                                                        : items);
+                                        stickerItemsCacheAt =
+                                                System.currentTimeMillis();
                                         TLRPC.TL_messages_stickerSet res =
                                                 new TLRPC.TL_messages_stickerSet();
                                         res.set = toStickerSet(pack);
@@ -6200,6 +6455,7 @@ final class FlashChats {
                         "user_id,pack_id", row,
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
+                                invalidateStickerCache();
                                 FlashBridge.ok(cb,
                                         new TLRPC.TL_messages_stickerSetInstallResultSuccess());
                             }
@@ -6215,6 +6471,7 @@ final class FlashChats {
                     "user_id=eq." + me + "&pack_id=eq." + packId,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
+                            invalidateStickerCache();
                             FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
                         }
                         @Override public void onError(int code, String msg) {
@@ -6311,9 +6568,11 @@ final class FlashChats {
                                                     "user_id,pack_id", installed,
                                                     new FlashSupabaseClient.Callback<JSONArray>() {
                                                         @Override public void onSuccess(JSONArray r) {
+                                                            invalidateStickerCache();
                                                             getStickerSetById(packId, cb);
                                                         }
                                                         @Override public void onError(int c, String m) {
+                                                            invalidateStickerCache();
                                                             getStickerSetById(packId, cb);
                                                         }
                                                     });
@@ -6414,6 +6673,7 @@ final class FlashChats {
                 "document_id=eq." + document.id,
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
+                        invalidateStickerCache();
                         FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
                     }
                     @Override public void onError(int code, String msg) {
@@ -6434,6 +6694,7 @@ final class FlashChats {
                     "document_id=eq." + document.id, patch,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
+                            invalidateStickerCache();
                             FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
                         }
                         @Override public void onError(int code, String msg) {
@@ -6491,6 +6752,7 @@ final class FlashChats {
     }
 
 }
+
 
 
 

@@ -117,6 +117,7 @@ import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.flash.FlashBridge;
+import org.telegram.messenger.flash.FlashStartupHeal;
 import org.telegram.messenger.FingerprintController;
 import org.telegram.messenger.FlagSecureReason;
 import org.telegram.messenger.GenericProvider;
@@ -7326,6 +7327,12 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
         }
+        // Crash-loop breaker: only a start that reaches the original
+        // screens AND stays alive a few seconds counts as healthy.
+        // A poisoned cached row crashes during first render, before
+        // this fires, so the next start sees the evidence.
+        AndroidUtilities.runOnUIThread(
+                FlashStartupHeal::markStable, 3000);
         showLanguageAlert(false);
         Utilities.stageQueue.postRunnable(() -> {
             ApplicationLoader.mainInterfacePausedStageQueue = false;
@@ -9627,6 +9634,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 }
+
 
 
 

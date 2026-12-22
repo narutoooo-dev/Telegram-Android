@@ -105,7 +105,10 @@ public final class FlashSupabaseClient {
     }
 
     private static FlashSupabaseClient instance;
-    private final ExecutorService pool = Executors.newFixedThreadPool(4);
+    // 8: startup fires dialogs+profile+stories+gifts+presence in
+    // parallel; 4 threads serialised them behind each other (and
+    // behind any slow upload) on every reopen.
+    private final ExecutorService pool = Executors.newFixedThreadPool(8);
     private final FlashSessionStore store;
     private volatile String accessToken;
     private volatile String refreshToken;
@@ -287,8 +290,14 @@ public final class FlashSupabaseClient {
                       boolean auth) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setRequestMethod(method);
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(30000);
+        // Fail fast enough that a dead route surfaces as Connecting
+        // and retries, instead of a 15 s + 30 s silent stall per
+        // request on mobile data. Keep-alive reuses the TLS session
+        // across the parallel startup requests.
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(20000);
+        conn.setRequestProperty("Connection", "keep-alive");
+        conn.setRequestProperty("Accept-Encoding", "gzip");
         // External media (searched GIFs) must not receive our Supabase
         // headers: only our own storage/API hosts get them.
         if (auth || url.startsWith(FlashServerConfig.STORAGE_URL)
@@ -307,6 +316,9 @@ public final class FlashSupabaseClient {
         }
         int code = conn.getResponseCode();
         InputStream in = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
+        if (in != null && "gzip".equalsIgnoreCase(conn.getContentEncoding())) {
+            in = new java.util.zip.GZIPInputStream(in);
+        }
         StringBuilder sb = new StringBuilder();
         if (in != null) {
             try (BufferedReader r = new BufferedReader(
@@ -459,6 +471,9 @@ public final class FlashSupabaseClient {
         }
         int code = conn.getResponseCode();
         InputStream in = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
+        if (in != null && "gzip".equalsIgnoreCase(conn.getContentEncoding())) {
+            in = new java.util.zip.GZIPInputStream(in);
+        }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         if (in != null) {
             byte[] buf = new byte[32768];
@@ -547,6 +562,7 @@ public final class FlashSupabaseClient {
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, false, callback);
     }
 }
+
 
 
 

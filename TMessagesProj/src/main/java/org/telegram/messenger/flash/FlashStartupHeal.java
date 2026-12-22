@@ -1,0 +1,172 @@
+package org.telegram.messenger.flash;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.FileLog;
+import org.telegram.messenger.MessagesStorage;
+import org.telegram.messenger.UserConfig;
+
+/**
+ * Versioned cold-start self-heal (v3) + crash-loop breaker.
+ *
+ * Why the previous heals did not cure Naruto's device (2026-12-22
+ * verdict: still crashes on exit/reopen, only uninstall recovers):
+ * they were one-shot, keyed to specific known poison (labels/seq/
+ * receipts, one top-message row, theme accents, UserConfig blob).
+ * The installed copy can carry ANY rebuildable-cache row written by
+ * an older build -- a dialog/message/user/chat/story/news TL blob
+ * with a null field the original screens dereference while rendering
+ * the CACHED chat list, i.e. before the server resync can replace
+ * it. One such row crashes every cold start deterministically, and
+ * no flag-keyed heal ever runs again once its flag committed.
+ *
+ * This breaker is evidence-based instead of guess-based:
+ *  - beginColdStart() commits "startup_in_progress" in its OWN tiny
+ *    prefs file (never flash_id_map: that file grew to tens of
+ *    thousands of id mappings and merely parsing it blocks first
+ *    access) before any subsystem that reads cached state.
+ *  - markStable() clears it once the original chat list has been
+ *    on screen for a few seconds (LaunchActivity).
+ *  - If a cold start finds the flag still set, the previous start
+ *    died before reaching a stable chat list (crash, ANR kill, or
+ *    force-stop inside the first seconds). One such death can be
+ *    the user swiping Recents immediately, so nothing is touched.
+ *  - Two CONSECUTIVE incomplete starts = a loop no user gesture
+ *    explains: quarantine ONLY rebuildable cache (dialogs/messages/
+ *    stories/news/hints/filters cache via
+ *    MessagesStorage.flashQuarantineRebuildableCache, posted on the
+ *    storage queue BEFORE the cached-dialogs read, so the poisoned
+ *    rows are gone before first render) and let the server rebuild
+ *    it through the normal startupSync. Session, account, users,
+ *    chats, contacts, drafts, unsent/scheduled messages and every
+ *    setting are preserved; nothing here logs out or wipes data.
+ *  - After a quarantine the counter resets, so a healthy install
+ *    never re-clears; if it still dies twice more, it quarantines
+ *    again (the poison was re-downloaded/re-written), which is the
+ *    correct narrow response each time, never an uninstall.
+ *
+ * All state is committed synchronously: apply() would lose the
+ * marker in exactly the process death this exists to detect.
+ */
+public final class FlashStartupHeal {
+
+    /** Bump when the quarantine scope changes; recorded for support. */
+    static final int HEAL_VERSION = 3;
+    private static final int LOOP_THRESHOLD = 2;
+
+    private static volatile boolean begun;
+    private static volatile boolean quarantinePosted;
+
+    private FlashStartupHeal() {}
+
+    private static SharedPreferences prefs() {
+        Context ctx = ApplicationLoader.applicationContext;
+        if (ctx == null) return null;
+        return ctx.getSharedPreferences("flash_heal", Context.MODE_PRIVATE);
+    }
+
+    private static int intPref(SharedPreferences p, String key, int fallback) {
+        try { return p.getInt(key, fallback); }
+        catch (Exception e) { return fallback; }
+    }
+
+    private static boolean boolPref(SharedPreferences p, String key) {
+        try { return p.getBoolean(key, false); }
+        catch (Exception e) { return false; }
+    }
+
+    /**
+     * Call as early as possible in Application.onCreate, before
+     * postInitApplication reads any cached account state. Returns
+     * true when a crash loop was detected and a cache quarantine
+     * was posted (caller must still open normally; the server
+     * resync rebuilds the list behind the original screens).
+     */
+    public static boolean beginColdStart() {
+        if (begun) return quarantinePosted;
+        begun = true;
+        try {
+            // Admin is a separate app sharing this Application class
+            // but never reaches LaunchActivity.markStable(); its
+            // starts must not count as incomplete main-app starts.
+            Context ctx0 = ApplicationLoader.applicationContext;
+            if (ctx0 != null && ctx0.getPackageName() != null
+                    && ctx0.getPackageName().endsWith(".admin")) {
+                return false;
+            }
+            SharedPreferences p = prefs();
+            if (p == null) return false;
+            boolean previousDied = boolPref(p, "startup_in_progress");
+            int incomplete = previousDied
+                    ? intPref(p, "incomplete_starts", 0) + 1 : 0;
+            boolean loop = incomplete >= LOOP_THRESHOLD;
+            SharedPreferences.Editor editor = p.edit()
+                    .putInt("heal_version", HEAL_VERSION)
+                    .putBoolean("startup_in_progress", true)
+                    .putInt("incomplete_starts", loop ? 0 : incomplete)
+                    .putLong("last_start_at", System.currentTimeMillis());
+            if (loop) {
+                editor.putInt("quarantines",
+                        intPref(p, "quarantines", 0) + 1);
+            }
+            editor.commit();
+            if (loop) {
+                FileLog.e("FlashStartupHeal: " + incomplete
+                        + " consecutive incomplete cold starts; "
+                        + "quarantining rebuildable cache only "
+                        + "(session/account/chats/settings preserved)");
+                quarantinePosted = true;
+                // Posted on the storage queue now, ahead of the
+                // cached-dialogs read DialogsActivity issues later
+                // in this same start, so first render never sees
+                // the poisoned rows. Server rebuilds via the
+                // normal startupSync dialogs resync.
+                try {
+                    MessagesStorage.getInstance(UserConfig.clampAccount(
+                            UserConfig.selectedAccount))
+                            .flashQuarantineRebuildableCache(null);
+                } catch (Throwable e) {
+                    if (e instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) e;
+                    }
+                    FileLog.e(e);
+                }
+            }
+            return quarantinePosted;
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) {
+                throw (VirtualMachineError) e;
+            }
+            // The breaker itself must never become the crash.
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    /**
+     * The original chat list reached the screen and stayed there:
+     * this start was healthy, reset the loop evidence. Idempotent;
+     * safe to call on every resume.
+     */
+    public static void markStable() {
+        try {
+            SharedPreferences p = prefs();
+            if (p == null) return;
+            if (!boolPref(p, "startup_in_progress")
+                    && intPref(p, "incomplete_starts", 0) == 0) {
+                return;
+            }
+            p.edit()
+                    .putBoolean("startup_in_progress", false)
+                    .putInt("incomplete_starts", 0)
+                    .commit();
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) {
+                throw (VirtualMachineError) e;
+            }
+            FileLog.e(e);
+        }
+    }
+}

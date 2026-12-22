@@ -412,10 +412,20 @@ public class MessagesStorage extends BaseController {
                 NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.onDatabaseMigration, false);
             }
         });
-        checkDeferredIndexes();
-        loadDialogFilters();
-        loadUnreadMessages();
-        loadPendingTasks();
+        if (database != null && databaseCreated) {
+            checkDeferredIndexes();
+            loadDialogFilters();
+            loadUnreadMessages();
+            loadPendingTasks();
+        } else {
+            // Open failed (non-malformed): running the loaders here
+            // NPE'd on the storage queue and left half-loaded state
+            // for the UI. Skip them; cached-first render shows an
+            // empty list and the server resync rebuilds, session
+            // untouched. openSync still counts down below.
+            FileLog.e("openDatabase: skipping cache loaders, databaseCreated="
+                    + databaseCreated);
+        }
         try {
             openSync.countDown();
         } catch (Throwable ignore) {
@@ -2222,6 +2232,72 @@ public class MessagesStorage extends BaseController {
      *               NOT cleared: unsent/scheduled local messages are
      *               user data, not rebuildable cache.
      */
+    /**
+     * Crash-loop quarantine (FlashStartupHeal v3): drop ONLY
+     * rebuildable cache tables -- dialogs/messages plus stories,
+     * news feed, hints, filter cache and recent-search rows whose
+     * TL blobs an older build may have written with null fields the
+     * original screens dereference on first render. Users, chats,
+     * contacts, drafts, scheduled/unsent messages, settings and the
+     * session are untouched; the server rebuilds everything dropped
+     * through the normal dialogs/stories resync. Posted on the
+     * storage queue ahead of the cached-dialogs read.
+     */
+    public void flashQuarantineRebuildableCache(Runnable onDone) {
+        storageQueue.postRunnable(() -> {
+            try {
+                String[] tables = {
+                        "messages_v2", "messages_topics", "dialogs",
+                        "saved_dialogs", "messages_holes",
+                        "messages_holes_topics", "media_v4",
+                        "media_holes_v2", "media_holes_topics",
+                        "chat_pinned_v2", "chat_pinned_count",
+                        "channel_admins_v3", "channel_users_v2",
+                        "chat_settings_v2", "polls_v2",
+                        "reaction_mentions", "reaction_mentions_topics",
+                        "poll_votes_mentions", "poll_votes_mentions_topics",
+                        "ephemeral_messages",
+                        "bot_keyboard", "bot_keyboard_topics",
+                        "media_counts_v2", "media_counts_topics",
+                        "stories", "stories_counter", "profile_stories",
+                        "profile_stories_albums",
+                        "profile_stories_albums_links", "story_pushes",
+                        "news_feed_messages", "news_feed_state",
+                        "chat_hints", "dialog_filter_cache",
+                        "search_recent", "hashtag_recent_v2",
+                        "unread_push_messages", "dialog_photos",
+                        "dialog_photos_count", "premium_promo",
+                        "app_config", "star_gifts2", "effects"
+                };
+                for (String table : tables) {
+                    try {
+                        database.executeFast("DELETE FROM " + table)
+                                .stepThis().dispose();
+                    } catch (Exception ignored) {
+                        // Table absent in this schema version.
+                    }
+                }
+                FileLog.e("flashQuarantineRebuildableCache done");
+            } catch (Exception e) {
+                checkSQLException(e);
+            } finally {
+                if (onDone != null) {
+                    try {
+                        onDone.run();
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                }
+            }
+        });
+    }
+
+    /** A cached message is renderable only with peer/text/entities. */
+    private static boolean flashMessagePoisoned(TLRPC.Message message) {
+        return message == null || message.peer_id == null
+                || message.message == null || message.entities == null;
+    }
+
     public void flashResetMessageIdentityCache(Runnable onDone) {
         storageQueue.postRunnable(() -> {
             try {
@@ -3246,7 +3322,27 @@ public class MessagesStorage extends BaseController {
 
                 NativeByteBuffer data = cursor.byteBufferValue(4);
                 if (data != null) {
-                    TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                    TLRPC.Message message = null;
+                    try {
+                        message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                    // Same quarantine as getDialogs: this path (pinned/
+                    // filter dialogs at startup) was NOT covered, so one
+                    // poisoned row crashed every cold start before the
+                    // server resync could replace it.
+                    if (flashMessagePoisoned(message)) {
+                        try {
+                            database.executeFast(String.format(Locale.US,
+                                    "DELETE FROM messages_v2 WHERE uid = %d AND mid = %d",
+                                    dialog.id, cursor.intValue(6)))
+                                    .stepThis().dispose();
+                        } catch (Exception e) {
+                            FileLog.e(e);
+                        }
+                        message = null;
+                    }
                     if (message != null) {
                         message.readAttachPath(data, getUserConfig().clientUserId);
                         data.reuse();
@@ -4709,7 +4805,26 @@ public class MessagesStorage extends BaseController {
                         NativeByteBuffer data = cursor.byteBufferValue(1);
                         if (data != null) {
                             magic = data.readInt32(false);
-                            TLRPC.Message message = TLRPC.Message.TLdeserialize(data, magic, false);
+                            TLRPC.Message message = null;
+                            try {
+                                message = TLRPC.Message.TLdeserialize(data, magic, false);
+                            } catch (Exception e) {
+                                FileLog.e(e);
+                            }
+                            if (flashMessagePoisoned(message)) {
+                                // Quarantine only this unread cache row;
+                                // dialog/server state rebuild it.
+                                try {
+                                    database.executeFast(String.format(Locale.US,
+                                            "DELETE FROM messages_v2 WHERE uid = %d AND mid = %d",
+                                            cursor.longValue(5), cursor.intValue(3)))
+                                            .stepThis().dispose();
+                                } catch (Exception e) {
+                                    FileLog.e(e);
+                                }
+                                data.reuse();
+                                continue;
+                            }
                             message.readAttachPath(data, getUserConfig().clientUserId);
                             data.reuse();
                             MessageObject.setUnreadFlags(message, cursor.intValue(0));
@@ -8186,11 +8301,20 @@ public class MessagesStorage extends BaseController {
             while (cursor.next()) {
                 NativeByteBuffer data = cursor.byteBufferValue(0);
                 if (data != null) {
-                    TLRPC.UserFull info = TLRPC.UserFull.TLdeserialize(data, data.readInt32(false), false);
-                    info.pinned_msg_id = cursor.intValue(1);
-                    arrayList.add(info);
+                    TLRPC.UserFull info = null;
+                    try {
+                        info = TLRPC.UserFull.TLdeserialize(data, data.readInt32(false), false);
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
                     data.reuse();
-
+                    if (info != null) {
+                        info.pinned_msg_id = cursor.intValue(1);
+                        arrayList.add(info);
+                    }
+                    // Null/corrupt UserFull: skip this row only; the
+                    // profile resync rebuilds it. Previously the NPE
+                    // aborted the whole load on every cold start.
                 }
             }
             cursor.dispose();
@@ -18175,7 +18299,23 @@ public class MessagesStorage extends BaseController {
                                 continue;
                             }
                             if (data != null) {
-                                TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                TLRPC.Message message = null;
+                                try {
+                                    message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                } catch (Exception e) {
+                                    FileLog.e(e);
+                                }
+                                if (flashMessagePoisoned(message)) {
+                                    try {
+                                        database.executeFast(String.format(Locale.US,
+                                                "DELETE FROM messages_v2 WHERE uid = %d AND mid = %d",
+                                                did, cursor.intValue(3)))
+                                                .stepThis().dispose();
+                                    } catch (Exception e) {
+                                        FileLog.e(e);
+                                    }
+                                    message = null;
+                                }
                                 if (message != null) {
                                     message.readAttachPath(data, getUserConfig().clientUserId);
                                     data.reuse();

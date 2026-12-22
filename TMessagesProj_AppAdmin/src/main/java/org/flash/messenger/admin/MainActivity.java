@@ -104,18 +104,28 @@ public class MainActivity extends Activity {
         }
         AndroidUtilities.checkDisplaySize(this, null);
         LocaleController.isRTL = true;
-        int night = getResources().getConfiguration().uiMode
-                & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
-        if (night == android.content.res.Configuration.UI_MODE_NIGHT_YES
-                && !Theme.isCurrentThemeDark()) {
-            Theme.ThemeInfo nightTheme = Theme.getTheme("Night");
-            if (nightTheme != null) Theme.applyTheme(nightTheme, false, true);
+        try {
+            int night = getResources().getConfiguration().uiMode
+                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+            if (night == android.content.res.Configuration.UI_MODE_NIGHT_YES
+                    && !Theme.isCurrentThemeDark()) {
+                Theme.ThemeInfo nightTheme = Theme.getTheme("Night");
+                if (nightTheme != null) Theme.applyTheme(nightTheme, false, true);
+            }
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            org.telegram.messenger.FileLog.e(e);
         }
         // Original Telegram cells draw with Theme's shared paints/drawables
         // (e.g. TextSettingsCell -> Theme.dividerPaint, ProfileSearchCell ->
         // Theme.dialogs_verifiedDrawable / dialogs_scamDrawable).
-        Theme.createCommonChatResources();
-        Theme.createDialogsResources(this);
+        try {
+            Theme.createCommonChatResources();
+            Theme.createDialogsResources(this);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            org.telegram.messenger.FileLog.e(e);
+        }
         store = new FlashSessionStore(this, "flash_admin");
         token = store.get("token");
         refreshToken = store.get("refresh");
@@ -124,8 +134,25 @@ public class MainActivity extends Activity {
         // read: saveSession writes null as removal, so a partial read
         // must never delete the surviving token.
         if (token != null && refreshToken != null) saveSession(token, refreshToken);
-        if (token == null && refreshToken == null) showLogin();
-        else verifyAdmin();
+        if (token == null && refreshToken == null) {
+            showLogin();
+        } else {
+            JSONObject cachedMe = cachedAdminMe();
+            if (cachedMe != null) {
+                // Instant first frame from the last server-verified
+                // profile; verifyAdmin below still re-checks role
+                // and ban state on the server before any action can
+                // succeed (RLS/RPC are the real gate).
+                try { showHome(cachedMe); }
+                catch (Throwable e) {
+                    if (e instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) e;
+                    }
+                    org.telegram.messenger.FileLog.e(e);
+                }
+            }
+            verifyAdmin();
+        }
     }
 
     @Override protected void onResume() {
@@ -154,7 +181,36 @@ public class MainActivity extends Activity {
         store.putAll(session);
     }
 
+    /** Last server-verified admin profile, display cache only. */
+    private JSONObject cachedAdminMe() {
+        try {
+            String json = getSharedPreferences("flash_admin_cache",
+                    MODE_PRIVATE).getString("me", null);
+            if (json == null) return null;
+            JSONObject me = new JSONObject(json);
+            String role = me.optString("role", "");
+            return ("owner".equals(role) || "admin".equals(role))
+                    && !me.optBoolean("is_banned") ? me : null;
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) {
+                throw (VirtualMachineError) e;
+            }
+            return null;
+        }
+    }
+
+    private void cacheAdminMe(JSONObject me) {
+        try {
+            getSharedPreferences("flash_admin_cache", MODE_PRIVATE)
+                    .edit().putString("me", me.toString()).apply();
+        } catch (Throwable ignored) {}
+    }
+
     private void clearSessionLocal() {
+        try {
+            getSharedPreferences("flash_admin_cache", MODE_PRIVATE)
+                    .edit().remove("me").apply();
+        } catch (Throwable ignored) {}
         token = null;
         refreshToken = null;
         store.clear("token", "refresh");
@@ -1166,6 +1222,7 @@ public class MainActivity extends Activity {
                         && ("owner".equals(role) || "admin".equals(role))
                         && !me.optBoolean("is_banned")) {
                     sessionEnded = false;
+                    cacheAdminMe(me);
                     showHome(me);
                 } else if (error == null) {
                     endSession(me != null && me.optBoolean("is_banned")
@@ -4553,5 +4610,6 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 

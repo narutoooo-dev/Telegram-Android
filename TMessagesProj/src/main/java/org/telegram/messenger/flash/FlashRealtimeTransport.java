@@ -32,23 +32,20 @@ public final class FlashRealtimeTransport {
         void onReconnectResync();
     }
 
+    // Narrow subscription (server v53): WAL/RLS checking for 51
+    // tables was the #1 server cost. Only tables that drive the
+    // chat list, an open chat, badges or live rollout stay
+    // subscribed; admin/marketplace/feed/community/sticker screens
+    // reload their own data on open (sticker packs are session-
+    // cached with a 1 h TTL instead of realtime-invalidated).
     private static final String[] TABLES = {
-            "messages", "message_reactions", "message_receipts", "polls", "poll_votes",
-            "stories", "story_views", "chat_members", "chats", "profiles",
-            "user_presence", "announcements", "feature_flags", "gifts_catalog",
-            "gift_ownership", "stars_balances", "premium_usernames", "reports",
-            "bots", "sticker_packs", "app_limits", "call_signals",
-            "story_reactions", "story_hidden_peers", "story_read_state",
-            "chat_folders", "sticker_items", "installed_sticker_packs",
-            "gift_transfers", "username_auctions", "username_bids",
-            "app_config", "blocks", "contacts", "pinned_messages",
-            "user_settings", "feed_hidden_channels", "feed_post_reactions",
-            "stars_ledger", "chat_invites", "chat_join_requests",
-            "forum_topics",
-            "community_peers", "community_peer_requests",
-            "community_bans", "community_collapsed",
-            // v50: delete-for-me tombstones (other device) + Admin
-            // freeze/unfreeze must reach this account live.
+            "messages", "message_reactions", "message_receipts",
+            "polls", "poll_votes", "stories", "chat_members", "chats",
+            "profiles", "user_presence", "announcements",
+            "feature_flags", "app_limits", "app_config",
+            "gift_ownership", "stars_balances", "call_signals",
+            "chat_folders", "blocks", "contacts", "pinned_messages",
+            "user_settings", "forum_topics",
             "message_deletions", "freezes"
     };
 
@@ -63,7 +60,9 @@ public final class FlashRealtimeTransport {
     private volatile boolean running;
     private volatile boolean everConnected;
     private int ref;
-    private int backoffSeconds = 2;
+    private int backoffSeconds = 1;
+    private volatile boolean connecting;
+    private volatile java.util.concurrent.ScheduledFuture<?> reconnectFuture;
 
     private FlashRealtimeTransport(FlashSupabaseClient client, Listener listener) {
         this.client = client;
@@ -71,12 +70,28 @@ public final class FlashRealtimeTransport {
     }
 
     public static synchronized void start(FlashSupabaseClient client, Listener listener) {
-        if (instance != null && instance.running) return;
+        if (instance != null && instance.running) {
+            // Foreground/reopen while a backoff (up to 30 s) is still
+            // pending: the old code returned here and the app sat on
+            // "Connecting" with no socket until the timer fired.
+            // Reconnect NOW unless a connect is already in flight or
+            // the socket is open.
+            FlashRealtimeTransport t = instance;
+            if (!t.connecting && (t.socket == null || !t.socket.isOpen())) {
+                java.util.concurrent.ScheduledFuture<?> pending =
+                        t.reconnectFuture;
+                if (pending != null) pending.cancel(false);
+                t.reconnectScheduled.set(false);
+                t.backoffSeconds = 1;
+                t.connect();
+            }
+            return;
+        }
         instance = new FlashRealtimeTransport(client, listener);
         instance.running = true;
         instance.connect();
         instance.scheduler.scheduleWithFixedDelay(instance::heartbeat,
-                25, 25, TimeUnit.SECONDS);
+                30, 30, TimeUnit.SECONDS);
     }
 
     public static synchronized void stop() {
@@ -115,7 +130,8 @@ public final class FlashRealtimeTransport {
     }
 
     private void connect() {
-        if (!running) return;
+        if (!running || connecting) return;
+        connecting = true;
         new Thread(() -> {
             try {
                 String url = FlashServerConfig.SUPABASE_URL
@@ -123,7 +139,7 @@ public final class FlashRealtimeTransport {
                         + "/realtime/v1/websocket?apikey="
                         + FlashServerConfig.SUPABASE_ANON_KEY + "&vsn=1.0.0";
                 WebSocket ws = new WebSocketFactory()
-                        .setConnectionTimeout(15000)
+                        .setConnectionTimeout(8000)
                         .createSocket(url);
                 ws.addHeader("apikey", FlashServerConfig.SUPABASE_ANON_KEY);
                 ws.addListener(new WebSocketAdapter() {
@@ -133,7 +149,7 @@ public final class FlashRealtimeTransport {
                         // the process right after reopen/reconnect.
                         try {
                             FlashConnection.onRealtimeOpen();
-                            backoffSeconds = 2;
+                            backoffSeconds = 1;
                             sendJoinInbox();
                             for (String chatId : joinedChats) sendJoinChat(chatId);
                             if (everConnected) listener.onReconnectResync();
@@ -165,6 +181,8 @@ public final class FlashRealtimeTransport {
                 FileLog.e(e);
                 FlashConnection.onRealtimeClosed();
                 scheduleReconnect();
+            } finally {
+                connecting = false;
             }
         }, "flash-realtime").start();
     }
@@ -178,9 +196,9 @@ public final class FlashRealtimeTransport {
             return;
         }
         int delay = backoffSeconds;
-        backoffSeconds = Math.min(backoffSeconds * 2, 60);
+        backoffSeconds = Math.min(backoffSeconds * 2, 30);
         try {
-            scheduler.schedule(() -> {
+            reconnectFuture = scheduler.schedule(() -> {
                 reconnectScheduled.set(false);
                 connect();
             }, delay, TimeUnit.SECONDS);
@@ -333,5 +351,6 @@ public final class FlashRealtimeTransport {
         }
     }
 }
+
 
 
