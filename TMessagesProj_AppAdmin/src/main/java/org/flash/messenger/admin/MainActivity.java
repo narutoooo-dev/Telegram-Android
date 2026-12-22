@@ -1300,6 +1300,7 @@ public class MainActivity extends Activity {
         iconRow("البوتات", R.drawable.msg_bots, true, v -> showBots());
         iconRow("تعديل BotFather (المالك فقط)", R.drawable.msg_bot, true, v -> editBotFather());
         iconRow("الهدايا وإنشاء هدية", R.drawable.msg_gift_premium, true, v -> showGifts());
+        iconRow("تقييم النجوم والمستويات", R.drawable.msg_premium_liststar, true, v -> showRatingConfig());
         iconRow("اليوزرات المميزة", R.drawable.msg_premium_badge, true, v -> showUsernames());
         iconRow("الدفع والأسعار (المالك فقط)", R.drawable.msg_payment_card, true, v -> showPayments());
         iconRow("الملصقات", R.drawable.msg_premium_stickers, true, v -> showStickers());
@@ -1819,6 +1820,8 @@ public class MainActivity extends Activity {
                                 "p_delta", amount, "p_note", "admin",
                                 "p_idempotency_key", "admin-" + java.util.UUID.randomUUID())));
                 }));
+        row("تقييم النجوم والمستوى", null, false,
+                v -> showUserRating(u));
         shadow();
         header("التحذيرات والحظر");
         row(u.optBoolean("is_scam") ? "إزالة تحذير SCAM" : "وضع تحذير SCAM", null, true,
@@ -4243,6 +4246,101 @@ public class MainActivity extends Activity {
 
     private interface AmountCb { void run(long amount); }
 
+    // ---------- star rating / level (v65): spender level badge on
+    // the original profile header; points + thresholds Admin-owned.
+    private void showUserRating(JSONObject u) {
+        screen("تقييم النجوم", true);
+        info("المستوى يرتفع بإنفاق النجوم على الهدايا (مباشرة 100٪، إعادة بيع 20٪)، وينخفض عند تحويل هدية لنجوم (-85٪) أو الاسترداد (-10 أضعاف). استلام هدية لا يرفع مستوى المستلم.");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        root.addView(box, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        detailRowInto(box, "المستوى", "…", true);
+        rpc("flash_star_rating", obj("p_user", u.optString("id")),
+                (rows, error) -> ui(() -> {
+                    box.removeAllViews();
+                    JSONObject r = rows != null && rows.length() > 0
+                            ? rows.optJSONObject(0) : null;
+                    if (error != null || r == null) {
+                        detailRowInto(box, "المستوى",
+                                "تعذّر التحميل", false);
+                        return;
+                    }
+                    detailRowInto(box, "المستوى",
+                            String.valueOf(r.optInt("level")), true);
+                    detailRowInto(box, "النقاط",
+                            String.valueOf(r.optLong("stars")), true);
+                    detailRowInto(box, "المستوى التالي عند",
+                            r.isNull("next_level_stars") ? "-"
+                                    : String.valueOf(
+                                            r.optLong("next_level_stars")),
+                            false);
+                }));
+        shadow();
+        row("تعيين النقاط يدويًا", null, false, v -> customAmount(
+                "نقاط التقييم (يمكن أن تكون سالبة)", points ->
+                        confirmSummary("تعيين نقاط التقييم",
+                            new String[]{"المستخدم", "النقاط"},
+                            new String[]{u.optString("display_name", ""),
+                                    String.valueOf(points)},
+                            "تنفيذ", points < 0,
+                            () -> rpcDone("admin_set_rating_points",
+                                    obj("p_user", u.optString("id"),
+                                        "p_points", points,
+                                        "p_reason", "admin")))));
+        shadow();
+    }
+
+    private void showRatingConfig() {
+        screen("تقييم النجوم والمستويات", true);
+        info("حدود المستويات بالنقاط مفصولة بفواصل، مثال: 1,5000,12000. التغيير يسري فورًا على كل البروفايلات.");
+        EditTextBoldCursor thresholds =
+                field("حدود المستويات", false);
+        rpc("flash_rating_config", obj(), (rows, error) -> ui(() -> {
+            JSONObject cfg = rows != null && rows.length() > 0
+                    ? rows.optJSONObject(0) : null;
+            JSONArray th = cfg == null ? null
+                    : cfg.optJSONArray("thresholds");
+            if (th != null) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < th.length(); i++) {
+                    if (i > 0) sb.append(",");
+                    sb.append(th.optLong(i));
+                }
+                thresholds.setText(sb.toString());
+            }
+        }));
+        row("حفظ الحدود", null, false, v -> {
+            try {
+                JSONArray th = new JSONArray();
+                long prev = -1;
+                for (String part : thresholds.getText().toString()
+                        .split(",")) {
+                    long value = Long.parseLong(part.trim());
+                    if (value <= prev) {
+                        toast("الحدود يجب أن تكون متزايدة");
+                        return;
+                    }
+                    prev = value;
+                    th.put(value);
+                }
+                if (th.length() == 0) {
+                    toast("أدخل حدًا واحدًا على الأقل");
+                    return;
+                }
+                JSONObject cfg = obj("thresholds", th,
+                        "step_after", 14000, "direct_pct", 100,
+                        "resale_pct", 20, "paid_pct", 20,
+                        "convert_pct", 85, "refund_mult", 10);
+                rpcDone("admin_set_rating_config",
+                        obj("p_config", cfg));
+            } catch (Exception e) {
+                toast("أدخل أرقامًا مفصولة بفواصل");
+            }
+        });
+        shadow();
+    }
+
     private void customAmount(String title, AmountCb cb) {
         screen(title, true);
         EditTextBoldCursor amount = field(title, false);
@@ -4713,6 +4811,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 

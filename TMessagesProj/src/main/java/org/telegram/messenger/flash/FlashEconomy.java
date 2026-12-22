@@ -633,6 +633,24 @@ final class FlashEconomy {
         FlashBridge.ok(cb, res);
     }
 
+    /**
+     * Gift caption as original textWithEntities, or null when there is
+     * no caption. Whitespace-only = no caption (never an empty bubble);
+     * entities (bold/custom emoji/mention...) ride along from
+     * message_entities (v65) -- they used to be dropped at send time,
+     * so a formatted caption lost its formatting everywhere.
+     */
+    static TLRPC.TL_textWithEntities giftCaption(JSONObject row) {
+        if (row == null) return null;
+        String message = row.optString("message", "");
+        if (message == null || message.trim().isEmpty()
+                || "null".equals(message)) {
+            return null;
+        }
+        return FlashBridge.textWithEntities(message,
+                row.optJSONArray("message_entities"));
+    }
+
     /** One owned gift row (+ its catalog row) as an original SavedStarGift. */
     private static TL_stars.TL_savedStarGift toSavedGift(JSONObject row) {
         JSONObject catalog = row.optJSONObject("gifts_catalog");
@@ -679,11 +697,9 @@ final class FlashEconomy {
             saved.from_id = peer;
             saved.flags |= 2;
         }
-        String message = row.optString("message", "");
-        if (!message.isEmpty() && !"null".equals(message)) {
-            TLRPC.TL_textWithEntities text = new TLRPC.TL_textWithEntities();
-            text.text = message;
-            saved.message = text;
+        TLRPC.TL_textWithEntities caption = giftCaption(row);
+        if (caption != null) {
+            saved.message = caption;
             saved.flags |= 4;
         }
         saved.unsaved = !row.optBoolean("is_displayed", true);
@@ -1691,7 +1707,14 @@ final class FlashEconomy {
         message.peer_id = peer;
         String me = FlashBridge.client().getUserId();
         message.out = senderUuid != null && senderUuid.equals(me);
-        if (senderUuid != null && !senderUuid.isEmpty()
+        // Anonymous gift: nobody but the sender themself gets the
+        // sender peer on the service message (the tile/detail read
+        // name_hidden + action.from_id, already omitted below; the
+        // message-level from_id used to leak the sender to the
+        // recipient and every group member).
+        boolean anonymous = own.optBoolean("name_hidden", false)
+                && !message.out;
+        if (!anonymous && senderUuid != null && !senderUuid.isEmpty()
                 && !"null".equals(senderUuid)) {
             TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
             from.user_id = FlashBridge.longId(senderUuid);
@@ -1709,7 +1732,7 @@ final class FlashEconomy {
                 && !"null".equals(media.optString("from_id", ""))) {
             fromUuid = media.optString("from_id", "");
         }
-        String text = own.optString("message", "");
+        TLRPC.TL_textWithEntities caption = giftCaption(own);
         if (collectible) {
             TLRPC.TL_messageActionStarGiftUnique action =
                     new TLRPC.TL_messageActionStarGiftUnique();
@@ -1726,11 +1749,9 @@ final class FlashEconomy {
                 from.user_id = FlashBridge.longId(fromUuid);
                 action.from_id = from;
             }
-            if (!text.isEmpty() && !"null".equals(text)) {
-                TLRPC.TL_textWithEntities t =
-                        new TLRPC.TL_textWithEntities();
-                t.text = text;
-                action.message = t;
+            if (caption != null) {
+                action.message = caption;
+                action.flags |= 1 << 18; // message present
             }
             message.action = action;
         } else {
@@ -1762,11 +1783,8 @@ final class FlashEconomy {
             action.peer = peer;
             action.saved_id = FlashBridge.longId(own.optString("id"));
             action.flags |= 1 << 12;
-            if (!text.isEmpty() && !"null".equals(text)) {
-                TLRPC.TL_textWithEntities t =
-                        new TLRPC.TL_textWithEntities();
-                t.text = text;
-                action.message = t;
+            if (caption != null) {
+                action.message = caption;
                 action.flags |= 1 << 1;
             }
             message.action = action;
@@ -2008,6 +2026,16 @@ final class FlashEconomy {
 
     private static void paymentResult(JSONObject result,
                                       RequestDelegate cb) {
+        // Gift service message push (caption + anonymous semantics in
+        // push-send); normal sends already request this, gift
+        // purchases never did, so a killed-app recipient got nothing.
+        String giftMessageId = result == null ? null
+                : result.optString("message_id", null);
+        if (giftMessageId != null && !giftMessageId.isEmpty()
+                && !"null".equals(giftMessageId)) {
+            try { FlashPush.requestMessagePush(giftMessageId); }
+            catch (Exception ignored) {}
+        }
         String own = result == null ? null
                 : result.optString("ownership_id", null);
         giftUpdates(own, result, updates -> {
@@ -2045,8 +2073,12 @@ final class FlashEconomy {
                                 ? invoice.message.text : "")
                         .put("p_hide_name", invoice.hide_name)
                         .put("p_include_upgrade", invoice.include_upgrade)
-                        .put("p_idempotency_key", idempotency);
-                FlashBridge.client().rpc("buy_gift_v3", args,
+                        .put("p_idempotency_key", idempotency)
+                        .put("p_message_entities", invoice.message == null
+                                ? new JSONArray()
+                                : FlashBridge.entitiesJson(
+                                        invoice.message.entities));
+                FlashBridge.client().rpc("buy_gift_v4", args,
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
                                 paymentResult(rows.length() > 0
@@ -2058,7 +2090,8 @@ final class FlashEconomy {
                                 // user-only RPC rather than failing the
                                 // purchase outright.
                                 if ((code == 404 || msg != null
-                                        && msg.contains("buy_gift_v3"))
+                                        && (msg.contains("buy_gift_v4")
+                                            || msg.contains("buy_gift_v3")))
                                         && recipient[1] == null) {
                                     buyGiftLegacy(giftUuid, recipient[0],
                                             invoice, cb);
@@ -2089,8 +2122,12 @@ final class FlashEconomy {
                                 && invoice.message.text != null
                                 ? invoice.message.text : "")
                         .put("p_hide_name", !invoice.show_name)
-                        .put("p_idempotency_key", idempotency);
-                FlashBridge.client().rpc("buy_resale_gift", args,
+                        .put("p_idempotency_key", idempotency)
+                        .put("p_message_entities", invoice.message == null
+                                ? new JSONArray()
+                                : FlashBridge.entitiesJson(
+                                        invoice.message.entities));
+                FlashBridge.client().rpc("buy_resale_gift_v2", args,
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
                                 paymentResult(rows.length() > 0
@@ -2098,6 +2135,33 @@ final class FlashEconomy {
                             }
                             @Override public void onError(int code,
                                                           String msg) {
+                                if (code == 404 || msg != null
+                                        && msg.contains(
+                                                "buy_resale_gift_v2")) {
+                                    // Pre-v65 server: caption text
+                                    // still lands via the old RPC.
+                                    try {
+                                        args.remove(
+                                                "p_message_entities");
+                                    } catch (Exception ignored) {}
+                                    FlashBridge.client().rpc(
+                                            "buy_resale_gift", args,
+                                            new FlashSupabaseClient
+                                                    .Callback<JSONArray>() {
+                                        @Override public void onSuccess(
+                                                JSONArray rows) {
+                                            paymentResult(rows.length() > 0
+                                                    ? rows.optJSONObject(0)
+                                                    : null, cb);
+                                        }
+                                        @Override public void onError(
+                                                int c2, String m2) {
+                                            FlashBridge.err(cb, 400,
+                                                    giftError(m2));
+                                        }
+                                    });
+                                    return;
+                                }
                                 FlashBridge.err(cb, 400, giftError(msg));
                             }
                         });
@@ -2883,6 +2947,7 @@ final class FlashEconomy {
         FlashCalls.realtimeCall(record);
     }
 }
+
 
 
 

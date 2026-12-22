@@ -1019,10 +1019,82 @@ public class ChatAttachAlertDocumentLayout extends ChatAttachAlert.AttachAlertLa
             } else {
                 checkDirectory(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS));
                 sortRecentItems();
+                loadRecentDocumentsFromMediaStore();
             }
         } catch (Exception e) {
             FileLog.e(e);
         }
+    }
+
+    /**
+     * Recent documents beyond the Downloads folder. Scoped storage
+     * makes the raw Downloads listing empty on modern Android, so
+     * the File tab looked blank; MediaStore still indexes the
+     * user's documents. Async + deduped merge: the Downloads rows
+     * above paint first, these append without a loading state.
+     */
+    private void loadRecentDocumentsFromMediaStore() {
+        Utilities.globalQueue.postRunnable(() -> {
+            ArrayList<ListItem> found = new ArrayList<>();
+            try {
+                String[] projection = {
+                        MediaStore.Files.FileColumns.DATA,
+                        MediaStore.Files.FileColumns.DISPLAY_NAME,
+                        MediaStore.Files.FileColumns.SIZE,
+                        MediaStore.Files.FileColumns.MIME_TYPE
+                };
+                String selection = MediaStore.Files.FileColumns.MIME_TYPE
+                        + " LIKE 'application/%' OR "
+                        + MediaStore.Files.FileColumns.MIME_TYPE
+                        + " LIKE 'text/%'";
+                try (Cursor cursor = ApplicationLoader.applicationContext
+                        .getContentResolver().query(
+                                MediaStore.Files.getContentUri("external"),
+                                projection, selection, null,
+                                MediaStore.Files.FileColumns.DATE_MODIFIED
+                                        + " DESC")) {
+                    while (cursor != null && cursor.moveToNext()
+                            && found.size() < 100) {
+                        String path = cursor.getString(0);
+                        if (path == null) continue;
+                        File file = new File(path);
+                        if (!file.exists() || file.length() == 0) continue;
+                        ListItem item = new ListItem();
+                        item.title = file.getName();
+                        item.file = file;
+                        String fname = file.getName();
+                        String[] sp = fname.split("\\.");
+                        item.ext = sp.length > 1 ? sp[sp.length - 1] : "?";
+                        item.subtitle = AndroidUtilities
+                                .formatFileSize(file.length());
+                        found.add(item);
+                    }
+                }
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+            if (found.isEmpty()) return;
+            AndroidUtilities.runOnUIThread(() -> {
+                java.util.HashSet<String> existing =
+                        new java.util.HashSet<>();
+                for (ListItem item : listAdapter.recentItems) {
+                    if (item.file != null) {
+                        existing.add(item.file.getAbsolutePath());
+                    }
+                }
+                boolean changed = false;
+                for (ListItem item : found) {
+                    if (existing.add(item.file.getAbsolutePath())) {
+                        listAdapter.recentItems.add(item);
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    sortRecentItems();
+                    listAdapter.notifyDataSetChanged();
+                }
+            });
+        });
     }
 
     private void checkDirectory(File rootDir) {
@@ -2367,3 +2439,4 @@ public class ChatAttachAlertDocumentLayout extends ChatAttachAlert.AttachAlertLa
         return false;
     }
 }
+

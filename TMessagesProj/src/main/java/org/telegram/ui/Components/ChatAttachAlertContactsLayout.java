@@ -813,6 +813,18 @@ public class ChatAttachAlertContactsLayout extends ChatAttachAlert.AttachAlertLa
     @Override
     public void onShow(ChatAttachAlert.AttachAlertLayout previousLayout) {
         layoutManager.scrollToPositionWithOffset(0, 0);
+        // Cached sections paint instantly; refresh server contacts in
+        // the background so a contact added elsewhere appears here
+        // without reopening the chat (contactsDidLoad rebinds us).
+        ContactsController controller =
+                ContactsController.getInstance(parentAlert.currentAccount);
+        if (controller.contacts.isEmpty()
+                || controller.phoneBookSectionsArray.isEmpty()) {
+            controller.loadContacts(false, 0);
+        }
+        if (listAdapter != null) {
+            listAdapter.notifyDataSetChanged();
+        }
     }
 
     @Override
@@ -943,7 +955,7 @@ public class ChatAttachAlertContactsLayout extends ChatAttachAlert.AttachAlertLa
                 }
                 if (user != null) {
                     final TLRPC.User finalUser = user;
-                    userCell.setData(user, null, () -> PhoneFormat.getInstance().format("+" + finalUser.phone), divider);
+                    userCell.setData(user, null, () -> finalUser.phone != null && !finalUser.phone.isEmpty() ? PhoneFormat.getInstance().format("+" + finalUser.phone) : (finalUser.username != null && !finalUser.username.isEmpty() ? "@" + finalUser.username : ""), divider);
                 }
 
                 userCell.setChecked(selectedContacts.containsKey(ListItemID.of(object)), false);
@@ -1182,7 +1194,7 @@ public class ChatAttachAlertContactsLayout extends ChatAttachAlert.AttachAlertLa
                 }
                 if (user != null) {
                     final TLRPC.User finalUser = user;
-                    userCell.setData(user, searchResultNames.get(position - 1), () -> PhoneFormat.getInstance().format("+" + finalUser.phone), divider);
+                    userCell.setData(user, searchResultNames.get(position - 1), () -> finalUser.phone != null && !finalUser.phone.isEmpty() ? PhoneFormat.getInstance().format("+" + finalUser.phone) : (finalUser.username != null && !finalUser.username.isEmpty() ? "@" + finalUser.username : ""), divider);
                 }
 
                 userCell.setChecked(selectedContacts.containsKey(ListItemID.of(object)), false);
@@ -1281,3 +1293,4 @@ public class ChatAttachAlertContactsLayout extends ChatAttachAlert.AttachAlertLa
         return false;
     }
 }
+

@@ -81,6 +81,12 @@ public class ChatAttachAlertAudioLayout extends ChatAttachAlert.AttachAlertLayou
 
     private boolean loadingAudio;
 
+    // Cached-first local music: reopening the tab paints the last
+    // scan instantly and refreshes behind it; the skeleton only ever
+    // shows on the very first scan (2026-12-22 stuck-skeleton report).
+    private static ArrayList<MediaController.AudioEntry> cachedAudioEntries;
+    private static long cachedAudioAt;
+
     private ArrayList<MediaController.AudioEntry> audioEntries = new ArrayList<>();
     private final HashSet<MediaController.AudioEntry> selectedAudios = new HashSet<>();
 
@@ -724,7 +730,35 @@ public class ChatAttachAlertAudioLayout extends ChatAttachAlert.AttachAlertLayou
     }
 
     private void loadAudio() {
-        loadingAudio = true;
+        if (cachedAudioEntries != null) {
+            audioEntries = cachedAudioEntries;
+            loadingAudio = false;
+            if (System.currentTimeMillis() - cachedAudioAt < 60_000) {
+                return;
+            }
+        } else {
+            // Without audio permission MediaStore returns nothing;
+            // show the original empty state at once instead of
+            // skeleton rows that can never fill.
+            String permission = android.os.Build.VERSION.SDK_INT >= 33
+                    ? android.Manifest.permission.READ_MEDIA_AUDIO
+                    : android.Manifest.permission.READ_EXTERNAL_STORAGE;
+            boolean granted = ApplicationLoader.applicationContext
+                    .checkSelfPermission(permission)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            loadingAudio = granted;
+            if (!granted) {
+                return;
+            }
+            // Watchdog: a saturated globalQueue / slow MediaStore
+            // must not leave skeleton rows up forever.
+            AndroidUtilities.runOnUIThread(() -> {
+                if (loadingAudio && audioEntries.isEmpty()) {
+                    loadingAudio = false;
+                    updateWithSavingScroll();
+                }
+            }, 5000);
+        }
         Utilities.globalQueue.postRunnable(() -> {
             String[] projection = {
                     MediaStore.Audio.Media._ID,
@@ -786,18 +820,10 @@ public class ChatAttachAlertAudioLayout extends ChatAttachAlert.AttachAlertLayou
 
                     audioEntry.messageObject = new MessageObject(parentAlert.currentAccount, message, false, true);
 
-                    final AudioInfo info = AudioInfo.getAudioInfo(file);
-                    if (info != null && info.getCover() != null) {
-                        final int size = dp(44);
-                        final Bitmap bitmap = info.getCover();
-                        if (bitmap.getWidth() > size || bitmap.getHeight() > size) {
-                            final float scale = Math.min((float) size / bitmap.getWidth(), (float) size / bitmap.getHeight());
-                            audioEntry.messageObject.audioCover = Bitmap.createScaledBitmap(bitmap, (int) (bitmap.getWidth() * scale), (int) (bitmap.getHeight() * scale), true);
-                        } else {
-                            audioEntry.messageObject.audioCover = bitmap;
-                        }
-                    }
-
+                    // Covers are extracted AFTER the list publishes
+                    // (second pass below): per-file AudioInfo parsing
+                    // in this loop held the whole tab on skeleton
+                    // rows for large libraries.
                     newAudioEntries.add(audioEntry);
                     id--;
                 }
@@ -807,8 +833,38 @@ public class ChatAttachAlertAudioLayout extends ChatAttachAlert.AttachAlertLayou
             AndroidUtilities.runOnUIThread(() -> {
                 loadingAudio = false;
                 audioEntries = newAudioEntries;
+                cachedAudioEntries = newAudioEntries;
+                cachedAudioAt = System.currentTimeMillis();
                 updateWithSavingScroll();
             });
+            // Second pass: covers, capped, then one rebind.
+            int coverLimit = Math.min(newAudioEntries.size(), 200);
+            for (int i = 0; i < coverLimit; i++) {
+                MediaController.AudioEntry entry = newAudioEntries.get(i);
+                if (entry.path == null || entry.messageObject == null
+                        || entry.messageObject.audioCover != null) {
+                    continue;
+                }
+                try {
+                    AudioInfo info = AudioInfo.getAudioInfo(
+                            new File(entry.path));
+                    if (info != null && info.getCover() != null) {
+                        int size = dp(44);
+                        Bitmap bitmap = info.getCover();
+                        entry.messageObject.audioCover =
+                                bitmap.getWidth() > size
+                                        || bitmap.getHeight() > size
+                                        ? Bitmap.createScaledBitmap(bitmap,
+                                                (int) (bitmap.getWidth()
+                                                        * Math.min((float) size / bitmap.getWidth(), (float) size / bitmap.getHeight())),
+                                                (int) (bitmap.getHeight()
+                                                        * Math.min((float) size / bitmap.getWidth(), (float) size / bitmap.getHeight())),
+                                                true)
+                                        : bitmap;
+                    }
+                } catch (Exception ignored) {}
+            }
+            AndroidUtilities.runOnUIThread(this::updateWithSavingScroll);
         });
     }
 
@@ -898,10 +954,22 @@ public class ChatAttachAlertAudioLayout extends ChatAttachAlert.AttachAlertLayou
 
                 searchChatsNextRate = res.next_rate;
                 searchChatsHasMore = res.next_rate != 0 || (res.count > 0 && foundInChats.size() < res.count);
-
+            }
+            // Rebind on error too, or the skeleton rows stay painted
+            // after the request already finished.
+            updateWithSavingScroll();
+        });
+        // Watchdog: a lost callback must not skeleton this section
+        // forever; the next keystroke/onShow retries the search.
+        final int chatsRequestId = searchChatsRequestId;
+        AndroidUtilities.runOnUIThread(() -> {
+            if (searchChatsRequestId == chatsRequestId
+                    && chatsRequestId >= 0) {
+                searchChatsRequestId = -1;
+                loadingSearchChats = false;
                 updateWithSavingScroll();
             }
-        });
+        }, 8000);
 
         updateWithSavingScroll();
     }
@@ -942,13 +1010,21 @@ public class ChatAttachAlertAudioLayout extends ChatAttachAlert.AttachAlertLayou
 
         final String botUsername = messagesController.config.musicSearchUsername.get();
         if (TextUtils.isEmpty(botUsername)) {
+            // No global music bot on our server: section stays absent,
+            // never skeleton.
+            loadingSearchGlobal = false;
+            updateWithSavingScroll();
             return;
         }
         if (globalAudioBot == null) {
             globalAudioBot = messagesController.getUser(botUsername);
         }
         if (globalAudioBot == null) {
-            if (resolvingGlobalAudioBot || failedToResolveGlobalAudioBot) return;
+            if (resolvingGlobalAudioBot || failedToResolveGlobalAudioBot) {
+                loadingSearchGlobal = false;
+                updateWithSavingScroll();
+                return;
+            }
             resolvingGlobalAudioBot = true;
             messagesController.getUserNameResolver().resolve(botUsername, botId -> {
                 resolvingGlobalAudioBot = false;
@@ -956,6 +1032,9 @@ public class ChatAttachAlertAudioLayout extends ChatAttachAlert.AttachAlertLayou
                 failedToResolveGlobalAudioBot = globalAudioBot == null;
                 if (globalAudioBot != null) {
                     searchGlobal();
+                } else {
+                    loadingSearchGlobal = false;
+                    updateWithSavingScroll();
                 }
             });
             return;
@@ -1156,3 +1235,4 @@ public class ChatAttachAlertAudioLayout extends ChatAttachAlert.AttachAlertLayou
         return false;
     }
 }
+

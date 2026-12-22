@@ -359,6 +359,13 @@ public abstract class BaseLocationAdapter extends AdapterWithDiffUtils {
                     }
                 }
             } catch (Exception ignore) {}
+            if (locations.isEmpty()) {
+                // Geocoder backend absent/hung/empty on this device:
+                // fall back to OpenStreetMap Nominatim search so the
+                // original search list still answers (nearby places
+                // included) instead of spinning on skeleton rows.
+                locations.addAll(nominatimSearch(query));
+            }
             AndroidUtilities.runOnUIThread(() -> {
                 if (id != searchId) {
                     return;
@@ -378,4 +385,59 @@ public abstract class BaseLocationAdapter extends AdapterWithDiffUtils {
     protected void update(boolean animated) {
         notifyDataSetChanged();
     }
+
+    /** Blocking Nominatim place search (globalQueue only). */
+    private ArrayList<TLRPC.TL_messageMediaVenue> nominatimSearch(String query) {
+        ArrayList<TLRPC.TL_messageMediaVenue> result = new ArrayList<>();
+        java.net.HttpURLConnection connection = null;
+        try {
+            String url = "https://nominatim.openstreetmap.org/search"
+                    + "?format=jsonv2&limit=8&q="
+                    + java.net.URLEncoder.encode(query, "UTF-8");
+            connection = (java.net.HttpURLConnection)
+                    new java.net.URL(url).openConnection();
+            connection.setRequestProperty("User-Agent",
+                    "FlashMessenger/1.0 (org.flash.messenger)");
+            connection.setConnectTimeout(4000);
+            connection.setReadTimeout(4000);
+            try (java.io.InputStream input = connection.getInputStream()) {
+                java.io.ByteArrayOutputStream output =
+                        new java.io.ByteArrayOutputStream();
+                byte[] buffer = new byte[4096];
+                int read;
+                while ((read = input.read(buffer)) > 0) {
+                    output.write(buffer, 0, read);
+                }
+                org.json.JSONArray rows = new org.json.JSONArray(
+                        output.toString("UTF-8"));
+                for (int i = 0; i < rows.length(); i++) {
+                    org.json.JSONObject row = rows.optJSONObject(i);
+                    if (row == null) continue;
+                    double lat = row.optDouble("lat", Double.NaN);
+                    double lng = row.optDouble("lon", Double.NaN);
+                    String name = row.optString("display_name", "");
+                    if (Double.isNaN(lat) || Double.isNaN(lng)
+                            || name.isEmpty()) continue;
+                    TLRPC.TL_messageMediaVenue venue =
+                            new TLRPC.TL_messageMediaVenue();
+                    venue.geo = new TLRPC.TL_geoPoint();
+                    venue.geo.lat = lat;
+                    venue.geo._long = lng;
+                    venue.query_id = -1;
+                    String[] parts = name.split(", ", 2);
+                    venue.title = parts[0];
+                    venue.address = parts.length > 1 ? parts[1] : name;
+                    venue.icon = "pin";
+                    result.add(venue);
+                }
+            }
+        } catch (Exception e) {
+            org.telegram.messenger.FileLog.d(
+                    "Nominatim search failed: " + e);
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+        return result;
+    }
 }
+

@@ -1730,6 +1730,34 @@ public class ContactsController extends BaseController {
                     }
                     performWriteContactsToPhoneBook();
                     updateUnregisteredContacts();
+                    if (phoneBookSectionsArray.isEmpty()
+                            && !contactsArr.isEmpty()) {
+                        // Phonebook sync off / READ_CONTACTS denied:
+                        // sections were never built, so the Contact
+                        // tab showed empty despite server contacts.
+                        // List the server contacts themselves
+                        // (cached-first; phonebook merge replaces
+                        // this when it later runs).
+                        HashMap<String, ArrayList<Object>> dict =
+                                new HashMap<>();
+                        ArrayList<String> sections = new ArrayList<>();
+                        for (TLRPC.TL_contact value : contactsArr) {
+                            TLRPC.User user = usersDict.get(value.user_id);
+                            if (user == null) continue;
+                            String key = Contact.getLetter(user.first_name,
+                                    user.last_name);
+                            ArrayList<Object> arr = dict.get(key);
+                            if (arr == null) {
+                                arr = new ArrayList<>();
+                                dict.put(key, arr);
+                                sections.add(key);
+                            }
+                            arr.add(user);
+                        }
+                        Collections.sort(sections);
+                        phoneBookSectionsDict = dict;
+                        phoneBookSectionsArray = sections;
+                    }
 
                     getNotificationCenter().postNotificationName(NotificationCenter.contactsDidLoad);
 
@@ -1803,11 +1831,19 @@ public class ContactsController extends BaseController {
                 for (int a = 0, size = contactsCopy.size(); a < size; a++) {
                     TLRPC.TL_contact value = contactsCopy.get(a);
                     TLRPC.User user = getMessagesController().getUser(value.user_id);
-                    if (user == null || TextUtils.isEmpty(user.phone)) {
+                    if (user == null) {
                         continue;
                     }
-                    String phone = user.phone.substring(Math.max(0, user.phone.length() - 7));
-                    Contact contact = phoneBookByShortPhonesFinal.get(phone);
+                    // Phone privacy hides most numbers on our server:
+                    // skipping phone-less users here made every server
+                    // contact vanish from the Contact attach tab (and
+                    // contacts sections) -- "No contacts yet" over a
+                    // non-empty contacts table. Phone is only needed
+                    // to match a phonebook entry, never to list.
+                    Contact contact = TextUtils.isEmpty(user.phone) ? null
+                            : phoneBookByShortPhonesFinal.get(user.phone
+                                    .substring(Math.max(0,
+                                            user.phone.length() - 7)));
                     if (contact != null) {
                         if (contact.user == null) {
                             contact.user = user;
@@ -3182,3 +3218,4 @@ public class ContactsController extends BaseController {
         return null;
     }
 }
+

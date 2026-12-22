@@ -1621,12 +1621,32 @@ public final class FlashBridge {
                 FlashCommunities.realtime(table);
             } else if ("gift_ownership".equals(table)
                     || "gifts_catalog".equals(table)
-                    || "gift_transfers".equals(table)) {
+                    || "gift_transfers".equals(table)
+                    || "stars_ledger".equals(table)) {
                 // Gift received/listed/pinned or catalog edited in
                 // Admin: profile gift tabs and the store reload from
                 // server on open; dialogs resync so a gift service
                 // message in an unknown chat still surfaces.
                 loadDialogs(null);
+                // Star rating (level) is spender-based: a gift
+                // purchase/resale/convert or an Admin rating change
+                // moves the buyer's badge. Refresh the cached
+                // UserFull of every affected user so an OPEN profile
+                // (second account watching) repaints the level badge
+                // realtime, not only on re-entry.
+                JSONObject changed = record != null ? record : oldRecord;
+                if (changed != null) {
+                    java.util.LinkedHashSet<String> ratingUsers =
+                            new java.util.LinkedHashSet<>();
+                    for (String key : new String[]{"user_id",
+                            "acquired_from", "owner_id"}) {
+                        String v = cleanText(changed.optString(key, null));
+                        if (v != null) ratingUsers.add(v);
+                    }
+                    for (String ratingUser : ratingUsers) {
+                        refreshStarRating(ratingUser);
+                    }
+                }
             }
             // usernames/flags/limits/bots/stickers/settings: subscribed;
             // affected original screens reload from server on open, and
@@ -1634,6 +1654,83 @@ public final class FlashBridge {
         } catch (Exception e) {
             FileLog.e(e);
         }
+    }
+
+    /**
+     * Fetch one user's star rating (level) and repaint the cached
+     * UserFull + open profile. Level 0 / no points = no badge
+     * (original: stars_rating absent), negative = red badge.
+     */
+    static void refreshStarRating(String userUuid) {
+        if (userUuid == null) return;
+        try {
+            client().rpc("flash_star_rating",
+                    new JSONObject().put("p_user", userUuid),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject row = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            if (row == null) return;
+                            long dialogId = longId(userUuid);
+                            try {
+                                org.telegram.messenger.MessagesController mc =
+                                        org.telegram.messenger
+                                                .MessagesController
+                                                .getInstance(
+                                                        UserConfig
+                                                                .selectedAccount);
+                                TLRPC.UserFull full =
+                                        mc.getUserFull(dialogId);
+                                if (full == null) return;
+                                full.stars_rating = starRatingOf(row);
+                                if (full.stars_rating != null) {
+                                    full.flags2 |= 1 << 17;
+                                } else {
+                                    full.flags2 &= ~(1 << 17);
+                                }
+                                AndroidUtilitiesRun(() ->
+                                        org.telegram.messenger
+                                                .NotificationCenter
+                                                .getInstance(UserConfig
+                                                        .selectedAccount)
+                                                .postNotificationName(
+                                                        org.telegram
+                                                                .messenger
+                                                                .NotificationCenter
+                                                                .userInfoDidLoad,
+                                                        dialogId, full));
+                            } catch (Exception e) {
+                                FileLog.e(e);
+                            }
+                        }
+                        @Override public void onError(int code,
+                                                      String msg) {
+                            // Profile reload on open still fetches it.
+                        }
+                    });
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    /** Server rating json -> original Tl_starsRating (null at 0). */
+    static org.telegram.tgnet.tl.TL_stars.Tl_starsRating starRatingOf(
+            JSONObject row) {
+        if (row == null) return null;
+        long stars = row.optLong("stars", 0);
+        int level = row.optInt("level", 0);
+        if (stars == 0 && level == 0) return null;
+        org.telegram.tgnet.tl.TL_stars.Tl_starsRating rating =
+                new org.telegram.tgnet.tl.TL_stars.Tl_starsRating();
+        rating.level = level;
+        rating.stars = stars;
+        rating.current_level_stars =
+                row.optLong("current_level_stars", 0);
+        if (!row.isNull("next_level_stars")) {
+            rating.next_level_stars = row.optLong("next_level_stars", 0);
+            rating.flags |= 1;
+        }
+        return rating;
     }
 
     private static void deliverRealtimeChannelPost(String chatUuid,
@@ -4642,6 +4739,8 @@ public final class FlashBridge {
                         .put("acquired_from",
                                 giftMedia.optString("from_id", ""))
                         .put("message", giftMedia.optString("message", ""))
+                        .put("message_entities",
+                                giftMedia.optJSONArray("message_entities"))
                         .put("name_hidden",
                                 giftMedia.optBoolean("name_hidden", false))
                         .put("is_displayed",
@@ -12788,6 +12887,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

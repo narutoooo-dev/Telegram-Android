@@ -43,7 +43,7 @@ public final class FlashRealtimeTransport {
             "polls", "poll_votes", "stories", "chat_members", "chats",
             "profiles", "user_presence", "announcements",
             "feature_flags", "app_limits", "app_config",
-            "gift_ownership", "stars_balances", "call_signals",
+            "gift_ownership", "stars_balances", "stars_ledger", "call_signals",
             "chat_folders", "blocks", "contacts", "pinned_messages",
             "user_settings", "forum_topics",
             "message_deletions", "freezes",
@@ -360,6 +360,7 @@ public final class FlashRealtimeTransport {
         }
     }
 }
+
 
 
 

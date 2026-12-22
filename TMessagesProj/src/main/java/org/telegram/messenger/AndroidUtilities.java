@@ -3009,10 +3009,14 @@ public class AndroidUtilities {
                     return String.format(Locale.US, "https://maps.googleapis.com/maps/api/staticmap?center=%.6f,%.6f&zoom=%d&size=%dx%d&maptype=roadmap&scale=%d&key=%s", lat, lon, zoom, width, height, scale, k);
                 }
             } else {
+                // No Google static-map key on our server: the keyless
+                // Google URL returns an error image, so every location
+                // bubble thumbnail was blank. The Yandex static shape
+                // above (provider 1/3) works without a key; use it.
                 if (marker) {
-                    return String.format(Locale.US, "https://maps.googleapis.com/maps/api/staticmap?center=%.6f,%.6f&zoom=%d&size=%dx%d&maptype=roadmap&scale=%d&markers=color:red%%7Csize:mid%%7C%.6f,%.6f&sensor=false", lat, lon, zoom, width, height, scale, lat, lon);
+                    return String.format(Locale.US, "https://static-maps.yandex.ru/1.x/?ll=%.6f,%.6f&z=%d&size=%d,%d&l=map&scale=%d&pt=%.6f,%.6f,vkbkm&lang=en_US", lon, lat, zoom, width * scale, height * scale, scale, lon, lat);
                 } else {
-                    return String.format(Locale.US, "https://maps.googleapis.com/maps/api/staticmap?center=%.6f,%.6f&zoom=%d&size=%dx%d&maptype=roadmap&scale=%d", lat, lon, zoom, width, height, scale);
+                    return String.format(Locale.US, "https://static-maps.yandex.ru/1.x/?ll=%.6f,%.6f&z=%d&size=%d,%d&l=map&scale=%d&lang=en_US", lon, lat, zoom, width * scale, height * scale, scale);
                 }
             }
         }
@@ -7159,3 +7163,4 @@ public class AndroidUtilities {
         return null;
     }
 }
+

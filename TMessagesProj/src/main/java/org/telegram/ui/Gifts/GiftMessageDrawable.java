@@ -165,8 +165,18 @@ public class GiftMessageDrawable extends Drawable {
 
         StaticLayout balanced = firstLayout;
 
-        if (lineCount > 1) {
-            final int balancedTextWidth = (int) Math.ceil(maxLineWidth);
+        // Caption RTL fix (2026-12-22): the bubble shrinks to
+        // maxLineWidth, but an RTL (Arabic) line in a full-width
+        // ALIGN_NORMAL layout is drawn at the layout's right edge --
+        // outside the shrunken bubble, so the caption bubble rendered
+        // EMPTY (Legendary Lightning #1, caption stored on server).
+        // Rebuild the layout at the measured text width for every
+        // line count, not only multiline, so RTL aligns inside the
+        // bubble exactly like LTR. Same drawable = detail sheet,
+        // chat tile and send preview all fixed together.
+        {
+            final int balancedTextWidth = Math.max(1,
+                    (int) Math.ceil(maxLineWidth));
             if (balancedTextWidth < textMaxWidth) {
                 final StaticLayout secondLayout = new StaticLayout(
                         message, textPaint, balancedTextWidth,

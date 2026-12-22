@@ -1308,7 +1308,7 @@ final class FlashExtra {
         final TLRPC.TL_userFull giftHolder = new TLRPC.TL_userFull();
         final Object[] fullHolder = new Object[2];
         final java.util.concurrent.atomic.AtomicInteger gatePending =
-                new java.util.concurrent.atomic.AtomicInteger(3);
+                new java.util.concurrent.atomic.AtomicInteger(4);
         final Runnable gate = () -> {
             if (gatePending.decrementAndGet() > 0) return;
             TLRPC.TL_users_userFull res =
@@ -1317,12 +1317,21 @@ final class FlashExtra {
             if (res == null || full == null) return;
             full.stargifts_count = giftHolder.stargifts_count;
             if (full.stargifts_count > 0) full.flags2 |= 1 << 8;
+            // Star rating level badge (original StarRatingView next
+            // to last-seen + LimitPreview sheet on tap). It was never
+            // set, so no level showed on any profile (2026-12-22
+            // screenshot: recipient with gifts, no badge). flags2.17
+            // is stars_rating on the wire; without it the local DB
+            // round-trip drops the badge on reopen.
+            full.stars_rating = giftHolder.stars_rating;
+            if (full.stars_rating != null) full.flags2 |= 1 << 17;
             FlashBridge.ok(cb, res);
         };
         ArrayList<String> prefetchIds = new ArrayList<>();
         prefetchIds.add(userId);
         FlashBridge.loadVisiblePhones(prefetchIds, gate);
         applyGiftCount(giftHolder, userId, selfPrefetch, gate);
+        applyStarRating(giftHolder, userId, gate);
         // Scrubbed server read (v48): direct profiles select showed
         // photo/bio/birthday to every second account regardless of
         // the owner's privacy settings.
@@ -1515,6 +1524,42 @@ final class FlashExtra {
                         done.run();
                     }
                 });
+    }
+
+    /**
+     * Star rating (level) for the profile header badge + rating
+     * sheet, from the server ledger (v65 flash_star_rating: direct
+     * gift spend 100%, resale/paid 20%, convert -85%, refund -10x,
+     * Admin-editable thresholds). Spender-based like the original:
+     * receiving a gift does not raise the recipient, buying one
+     * raises the buyer -- both accounts in the 2026-12-22 report had
+     * bought gifts, so both badges now show. A failed fetch never
+     * blocks the profile.
+     */
+    private static void applyStarRating(TLRPC.TL_userFull full,
+            String userId, Runnable done) {
+        try {
+            FlashBridge.client().rpc("flash_star_rating",
+                    new JSONObject().put("p_user", userId),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject row = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            full.stars_rating =
+                                    FlashBridge.starRatingOf(row);
+                            if (full.stars_rating != null) {
+                                full.flags2 |= 1 << 17;
+                            }
+                            done.run();
+                        }
+                        @Override public void onError(int code,
+                                                      String msg) {
+                            done.run();
+                        }
+                    });
+        } catch (Exception e) {
+            done.run();
+        }
     }
 
     /**
@@ -2991,6 +3036,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 

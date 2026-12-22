@@ -985,6 +985,16 @@ final class FlashChats {
             getContacts(cb);
             return true;
         }
+        if (request instanceof TLRPC.TL_getSavedMusic) {
+            // Was unhandled -> FLASH_UNSUPPORTED: the Music tab's
+            // profile section and profile music never loaded.
+            getSavedMusic((TLRPC.TL_getSavedMusic) request, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_account_saveMusic) {
+            saveMusic((TLRPC.TL_account_saveMusic) request, cb);
+            return true;
+        }
         if (request instanceof TLRPC.TL_contacts_addContact) {
             TLRPC.TL_contacts_addContact req = (TLRPC.TL_contacts_addContact) request;
             addContact(req.id, req.first_name, req.last_name, req.phone, cb);
@@ -5008,8 +5018,27 @@ final class FlashChats {
         // for "100%" / "a_b" matched unrelated messages.
         String like = q.replace("\\", "\\\\")
                 .replace("%", "\\%").replace("_", "\\_");
-        String base = (q.isEmpty() ? ""
-                        : "text=ilike.*" + FlashExtra.encode(like) + "*&")
+        // Music/File tabs search by track/file name: those live in
+        // the media snapshot (title/performer/file_name), while the
+        // message text is usually empty -- text-only matching made
+        // every Music search return nothing.
+        boolean mediaNameSearch = !q.isEmpty()
+                && (filter instanceof TLRPC.TL_inputMessagesFilterMusic
+                || filter instanceof TLRPC.TL_inputMessagesFilterDocument);
+        String textFilter;
+        if (q.isEmpty()) {
+            textFilter = "";
+        } else if (mediaNameSearch) {
+            String pattern = "*" + FlashExtra.encode(like) + "*";
+            textFilter = "or=(text.ilike." + pattern
+                    + ",media->>title.ilike." + pattern
+                    + ",media->>performer.ilike." + pattern
+                    + ",media->>file_name.ilike." + pattern
+                    + ",media->>name.ilike." + pattern + ")&";
+        } else {
+            textFilter = "text=ilike.*" + FlashExtra.encode(like) + "*&";
+        }
+        String base = textFilter
                 + (chatId == null ? "" : "chat_id=eq." + chatId + "&")
                 + (topMsgId == 0 ? "" : "topic_seq=eq." + topMsgId + "&")
                 + (offsetId > 0 ? "seq=lt." + offsetId + "&" : "")
@@ -7097,11 +7126,200 @@ final class FlashChats {
                 });
     }
 
+
+    // ---------- saved (profile) music ----------
+
+    /** Original profile-music list (Music tab top section + profile).
+     *  Backed by saved_music (v66); the RPC enforces the owner's
+     *  saved_music privacy for other viewers. */
+    private static void getSavedMusic(TLRPC.TL_getSavedMusic req,
+                                      RequestDelegate cb) {
+        String me = FlashBridge.client().getUserId();
+        String owner = req.id == null
+                || req.id instanceof TLRPC.TL_inputUserSelf
+                ? me : FlashBridge.uuidForLong(req.id.user_id);
+        if (owner == null) {
+            TLRPC.TL_savedMusic empty = new TLRPC.TL_savedMusic();
+            FlashBridge.ok(cb, empty);
+            return;
+        }
+        int limit = req.limit > 0 ? Math.min(req.limit, 100) : 30;
+        int offset = Math.max(0, req.offset);
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_owner", owner)
+                    .put("p_offset", offset)
+                    .put("p_limit", limit);
+            FlashBridge.client().rpc("flash_saved_music", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            TLRPC.TL_savedMusic res =
+                                    new TLRPC.TL_savedMusic();
+                            for (int i = 0; i < rows.length(); i++) {
+                                JSONObject row = rows.optJSONObject(i);
+                                if (row == null) continue;
+                                res.count = row.optInt("total", res.count);
+                                JSONObject media =
+                                        row.optJSONObject("media");
+                                if (media == null) continue;
+                                TLRPC.TL_document document =
+                                        FlashFiles.document(media);
+                                if (document != null) {
+                                    res.documents.add(document);
+                                }
+                            }
+                            if (res.count < res.documents.size()) {
+                                res.count = res.documents.size();
+                            }
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            // Pre-v66 server: empty list, never an
+                            // error banner over the Music tab.
+                            FlashBridge.ok(cb, new TLRPC.TL_savedMusic());
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.ok(cb, new TLRPC.TL_savedMusic());
+        }
+    }
+
+    /** Save / unsave / reorder profile music (original long-press
+     *  and drag actions). The media snapshot is resolved from the
+     *  message that carries this file, so title/performer/cover
+     *  survive on every account. */
+    private static void saveMusic(TLRPC.TL_account_saveMusic req,
+                                  RequestDelegate cb) {
+        String me = FlashBridge.client().getUserId();
+        String[] ref = req.id == null ? null
+                : FlashFiles.parseReference(req.id.file_reference);
+        if (me == null || ref == null) {
+            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+            return;
+        }
+        String bucket = ref[0];
+        String path = ref[1];
+        String key = bucket + "/" + path;
+        if (req.unsave) {
+            FlashBridge.client().delete("saved_music",
+                    "owner_id=eq." + me + "&document_key=eq."
+                            + FlashExtra.encode(key),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        }
+                    });
+            return;
+        }
+        // Reorder: after_id set -> place right after that track.
+        String[] afterRef = req.after_id == null ? null
+                : FlashFiles.parseReference(req.after_id.file_reference);
+        String afterKey = afterRef == null ? null
+                : afterRef[0] + "/" + afterRef[1];
+        FlashBridge.client().select("messages",
+                "media->>path=eq." + FlashExtra.encode(path)
+                        + "&select=media&limit=1",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject media = rows.length() > 0
+                                && rows.optJSONObject(0) != null
+                                ? rows.optJSONObject(0)
+                                        .optJSONObject("media")
+                                : null;
+                        if (media == null) {
+                            long size = 0;
+                            long durationMs = 0;
+                            try {
+                                size = Long.parseLong(ref[3]);
+                                durationMs = Long.parseLong(ref[6]);
+                            } catch (Exception ignored) {}
+                            media = FlashFiles.mediaJson(bucket, path,
+                                    ref[2], 0, 0, durationMs, size,
+                                    ref[7], "audio");
+                        }
+                        upsertSavedMusic(me, key, media, afterKey, cb);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        JSONObject media = FlashFiles.mediaJson(bucket,
+                                path, ref[2], 0, 0, 0, 0, ref[7],
+                                "audio");
+                        upsertSavedMusic(me, key, media, afterKey, cb);
+                    }
+                });
+    }
+
+    private static void upsertSavedMusic(String me, String key,
+                                         JSONObject media, String afterKey,
+                                         RequestDelegate cb) {
+        Runnable write = () -> {
+            try {
+                JSONObject row = new JSONObject()
+                        .put("owner_id", me)
+                        .put("document_key", key)
+                        .put("media", media)
+                        .put("position", System.currentTimeMillis());
+                FlashBridge.client().upsert("saved_music",
+                        "owner_id,document_key", row,
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray r) {
+                                FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                            }
+                            @Override public void onError(int c, String m) {
+                                FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                            }
+                        });
+            } catch (Exception e) {
+                FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+            }
+        };
+        if (afterKey == null) {
+            write.run();
+            return;
+        }
+        // Position just below the after track (list is newest-first
+        // by position desc; a fresh save lands on top).
+        FlashBridge.client().select("saved_music",
+                "owner_id=eq." + me + "&document_key=eq."
+                        + FlashExtra.encode(afterKey)
+                        + "&select=position&limit=1",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        double position = rows.length() > 0
+                                && rows.optJSONObject(0) != null
+                                ? rows.optJSONObject(0)
+                                        .optDouble("position", 0) - 0.5
+                                : System.currentTimeMillis();
+                        try {
+                            JSONObject row = new JSONObject()
+                                    .put("owner_id", me)
+                                    .put("document_key", key)
+                                    .put("media", media)
+                                    .put("position", position);
+                            FlashBridge.client().upsert("saved_music",
+                                    "owner_id,document_key", row,
+                                    new FlashSupabaseClient
+                                            .Callback<JSONArray>() {
+                                        @Override public void onSuccess(
+                                                JSONArray r) {
+                                            FlashBridge.ok(cb,
+                                                    new TLRPC.TL_boolTrue());
+                                        }
+                                        @Override public void onError(
+                                                int c, String m) {
+                                            FlashBridge.ok(cb,
+                                                    new TLRPC.TL_boolTrue());
+                                        }
+                                    });
+                        } catch (Exception e) {
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        }
+                    }
+                    @Override public void onError(int code, String msg) {
+                        write.run();
+                    }
+                });
+    }
 }
-
-
-
-
-
-
-

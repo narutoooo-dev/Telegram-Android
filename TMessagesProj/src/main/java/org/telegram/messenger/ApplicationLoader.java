@@ -8,6 +8,7 @@
 
 package org.telegram.messenger;
 
+import org.telegram.messenger.flash.FlashMapsProvider;
 import org.telegram.messenger.flash.FlashStartupHeal;
 import org.telegram.messenger.simbinding.SimBindController;
 import android.annotation.SuppressLint;
@@ -105,7 +106,27 @@ public class ApplicationLoader extends Application {
     }
 
     protected IMapsProvider onCreateMapsProvider() {
-        return new GoogleMapsProvider();
+        // No Google Maps API key ships in this build (no
+        // com.google.android.geo.API_KEY meta-data), so the Google
+        // provider rendered a permanently blank map in the Location
+        // tab. Use the keyless OSM provider behind the same original
+        // screens; if a real key is ever added to the manifest, the
+        // original Google provider takes over again automatically.
+        try {
+            ApplicationInfo info = getPackageManager().getApplicationInfo(
+                    getPackageName(),
+                    android.content.pm.PackageManager.GET_META_DATA);
+            String key = info.metaData == null ? null
+                    : info.metaData.getString(
+                            "com.google.android.geo.API_KEY");
+            if (key != null && !key.trim().isEmpty()
+                    && !key.contains("${")) {
+                return new GoogleMapsProvider();
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        return new FlashMapsProvider();
     }
 
     public static PushListenerController.IPushListenerServiceProvider getPushProvider() {
@@ -853,5 +874,6 @@ public class ApplicationLoader extends Application {
         return null;
     }
 }
+
 
 

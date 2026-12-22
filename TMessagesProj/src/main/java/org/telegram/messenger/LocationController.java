@@ -1007,10 +1007,115 @@ public class LocationController extends BaseController implements NotificationCe
     };
 
     private static HashMap<LocationFetchCallback, Runnable> callbacks = new HashMap<>();
+
+    // Reverse-geocode cache + watchdog (2026-12-22 Location tab stuck
+    // on "Loading..."): the platform Geocoder has no timeout and on
+    // some devices its backend hangs or returns nothing, so the
+    // original callback simply never fired and the send cell spun
+    // forever. Cached answers paint instantly; a slow Geocoder falls
+    // back to OpenStreetMap Nominatim, then to plain coordinates --
+    // the callback ALWAYS fires, and sending is never blocked.
+    private static final java.util.concurrent.ConcurrentHashMap<String, String[]>
+            addressCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static String addressCacheKey(Location location, int type) {
+        return type + ":" + Math.round(location.getLatitude() * 1000)
+                + ":" + Math.round(location.getLongitude() * 1000);
+    }
+
     public static void fetchLocationAddress(Location location, LocationFetchCallback callback) {
         fetchLocationAddress(location, 0, callback);
     }
+
     public static void fetchLocationAddress(Location location, int type, LocationFetchCallback callback) {
+        if (callback == null) {
+            return;
+        }
+        if (location == null) {
+            callback.onLocationAddressAvailable(null, null, null, null, null);
+            return;
+        }
+        String key = addressCacheKey(location, type);
+        String[] cached = addressCache.get(key);
+        if (cached != null) {
+            callback.onLocationAddressAvailable(cached[0], cached[1],
+                    null, null, location);
+            return;
+        }
+        final java.util.concurrent.atomic.AtomicBoolean answered =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final LocationFetchCallback once = (address, displayAddress, city, street, loc) -> {
+            boolean unknown = address == null
+                    || address.startsWith("Unknown address");
+            if (!unknown && address != null) {
+                addressCache.put(key, new String[]{address, displayAddress});
+            }
+            if (answered.compareAndSet(false, true)) {
+                AndroidUtilities.runOnUIThread(() ->
+                        callback.onLocationAddressAvailable(address,
+                                displayAddress, city, street, location));
+            }
+        };
+        fetchLocationAddressInner(location, type, once);
+        // Watchdog: Geocoder silent for 3.5s -> Nominatim -> coordinates.
+        Utilities.globalQueue.postRunnable(() -> {
+            if (answered.get()) return;
+            String nominatim = nominatimReverse(location);
+            if (nominatim != null) {
+                addressCache.put(key, new String[]{nominatim, nominatim});
+                if (answered.compareAndSet(false, true)) {
+                    AndroidUtilities.runOnUIThread(() ->
+                            callback.onLocationAddressAvailable(nominatim,
+                                    nominatim, null, null, location));
+                }
+                return;
+            }
+            if (answered.compareAndSet(false, true)) {
+                String coords = String.format(Locale.US, "(%f, %f)",
+                        location.getLatitude(), location.getLongitude());
+                AndroidUtilities.runOnUIThread(() ->
+                        callback.onLocationAddressAvailable(coords, coords,
+                                null, null, location));
+            }
+        }, 3500);
+    }
+
+    /** OpenStreetMap reverse geocode; null on any failure. Blocking:
+     *  call only off the UI thread. */
+    public static String nominatimReverse(Location location) {
+        java.net.HttpURLConnection connection = null;
+        try {
+            String url = "https://nominatim.openstreetmap.org/reverse"
+                    + "?format=jsonv2&zoom=16&lat=" + location.getLatitude()
+                    + "&lon=" + location.getLongitude();
+            connection = (java.net.HttpURLConnection)
+                    new java.net.URL(url).openConnection();
+            connection.setRequestProperty("User-Agent",
+                    "FlashMessenger/1.0 (org.flash.messenger)");
+            connection.setConnectTimeout(4000);
+            connection.setReadTimeout(4000);
+            try (java.io.InputStream input = connection.getInputStream()) {
+                java.io.ByteArrayOutputStream output =
+                        new java.io.ByteArrayOutputStream();
+                byte[] buffer = new byte[4096];
+                int read;
+                while ((read = input.read(buffer)) > 0) {
+                    output.write(buffer, 0, read);
+                }
+                org.json.JSONObject json = new org.json.JSONObject(
+                        output.toString("UTF-8"));
+                String name = json.optString("display_name", "");
+                return name.isEmpty() ? null : name;
+            }
+        } catch (Exception e) {
+            FileLog.d("Nominatim reverse failed: " + e);
+            return null;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private static void fetchLocationAddressInner(Location location, int type, LocationFetchCallback callback) {
         if (callback == null) {
             return;
         }
@@ -1446,3 +1551,4 @@ public class LocationController extends BaseController implements NotificationCe
         return null;
     }
 }
+
