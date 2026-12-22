@@ -2105,7 +2105,19 @@ public final class FlashBridge {
             // "Connecting" and a stale list -- reported as slow
             // connection/messages on every reopen. loadDialogs and
             // ensureFreshSession already coalesce/single-flight.
-            if (now - lastStartupSyncAt < 3_000) return;
+            // Coalesce foreground bursts: a full bootstrap on
+            // every onResume made each Recents return a heavy
+            // cold start on low-end devices. Within 15 s only
+            // refresh connection evidence + realtime (idempotent)
+            // and keep cached dialogs/photos on screen untouched.
+            if (now - lastStartupSyncAt < 15_000) {
+                FlashConnection.refresh();
+                try { startRealtime(); } catch (Throwable e) {
+                    if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+                    FileLog.e(e);
+                }
+                return;
+            }
             lastStartupSyncAt = now;
             applyLinkPrefix();
             FlashConnection.refresh();

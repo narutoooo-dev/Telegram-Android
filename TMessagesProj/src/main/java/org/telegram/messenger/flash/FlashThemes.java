@@ -68,7 +68,7 @@ final class FlashThemes {
     // Bump when a catalog changes; clients holding this hash get
     // NotModified, everyone else (incl. the broken empty caches) gets
     // the full list.
-    private static final long CHAT_THEMES_HASH = 2026122103L;
+    private static final long CHAT_THEMES_HASH = 2026122201L;
     private static final long WALLPAPERS_HASH = 2026122104L;
     private static final int PEER_COLORS_HASH = 2026122103;
     private static final int PROFILE_COLORS_HASH = 2026122104;

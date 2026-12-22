@@ -2249,9 +2249,7 @@ public class MessagesStorage extends BaseController {
                 String[] tables = {
                         "messages_v2", "messages_topics", "dialogs",
                         "saved_dialogs", "messages_holes",
-                        "messages_holes_topics", "media_v4",
-                        "media_holes_v2", "media_holes_topics",
-                        "chat_pinned_v2", "chat_pinned_count",
+                        "messages_holes_topics", "chat_pinned_v2", "chat_pinned_count",
                         "channel_admins_v3", "channel_users_v2",
                         "chat_settings_v2", "polls_v2",
                         "reaction_mentions", "reaction_mentions_topics",
@@ -2265,9 +2263,7 @@ public class MessagesStorage extends BaseController {
                         "news_feed_messages", "news_feed_state",
                         "chat_hints", "dialog_filter_cache",
                         "search_recent", "hashtag_recent_v2",
-                        "unread_push_messages", "dialog_photos",
-                        "dialog_photos_count", "premium_promo",
-                        "app_config", "star_gifts2", "effects"
+                        "unread_push_messages"
                 };
                 for (String table : tables) {
                     try {

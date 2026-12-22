@@ -53,7 +53,7 @@ import org.telegram.messenger.UserConfig;
 public final class FlashStartupHeal {
 
     /** Bump when the quarantine scope changes; recorded for support. */
-    static final int HEAL_VERSION = 3;
+    static final int HEAL_VERSION = 4;
     private static final int LOOP_THRESHOLD = 2;
 
     private static volatile boolean begun;
@@ -150,6 +150,19 @@ public final class FlashStartupHeal {
      * this start was healthy, reset the loop evidence. Idempotent;
      * safe to call on every resume.
      */
+    /**
+     * Normal backgrounding (Home/Recents/force-stop path): the
+     * process may be killed by MIUI while backgrounded, and that
+     * must NEVER count as an incomplete/crashed start. A real
+     * crash never reaches onPause, so clearing here keeps the
+     * loop evidence honest. (v4: v3 counted quick normal exits
+     * before the 3 s stable marker as deaths and quarantined
+     * healthy cache, resetting avatars to initials.)
+     */
+    public static void markBackgrounded() {
+        markStable();
+    }
+
     public static void markStable() {
         try {
             SharedPreferences p = prefs();

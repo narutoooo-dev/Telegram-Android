@@ -6984,6 +6984,10 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     @Override
     protected void onPause() {
         super.onPause();
+        // Normal exit/backgrounding is not a crash: clear the
+        // startup marker so a later background process kill is
+        // never counted as an incomplete start (FlashStartupHeal v4).
+        FlashStartupHeal.markBackgrounded();
         isResumed = false;
         WidgetMedia.onAppPaused(true);
         PipCoordinator.getInstance().onActivityPause(this);
@@ -7332,7 +7336,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         // A poisoned cached row crashes during first render, before
         // this fires, so the next start sees the evidence.
         AndroidUtilities.runOnUIThread(
-                FlashStartupHeal::markStable, 3000);
+                FlashStartupHeal::markStable, 1000);
         showLanguageAlert(false);
         Utilities.stageQueue.postRunnable(() -> {
             ApplicationLoader.mainInterfacePausedStageQueue = false;
