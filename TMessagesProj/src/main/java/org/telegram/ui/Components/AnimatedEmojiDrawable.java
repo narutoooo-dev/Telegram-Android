@@ -198,7 +198,7 @@ public class AnimatedEmojiDrawable extends Drawable {
         }
 
         public void fetchDocument(long id, ReceivedDocument onDone) {
-            if (id == 0) return;
+            if (id <= 0) return;
             synchronized (this) {
                 if (emojiDocumentsCache != null) {
                     TLRPC.Document cacheDocument = emojiDocumentsCache.get(id);
@@ -329,7 +329,11 @@ public class AnimatedEmojiDrawable extends Drawable {
                         }
                     }
 
-                    if (!loadedFromServer.isEmpty()) {
+                    // Only recurse on partial progress: unknown/
+                    // legacy ids our server cannot return would
+                    // otherwise loop forever (Add reaction freeze).
+                    if (!loadedFromServer.isEmpty()
+                            && loadedFromServer.size() < loadFromServerIds.size()) {
                         loadFromServer(new ArrayList<>(loadedFromServer));
                     }
                 }

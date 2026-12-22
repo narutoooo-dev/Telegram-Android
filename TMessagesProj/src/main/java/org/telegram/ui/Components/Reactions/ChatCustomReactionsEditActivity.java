@@ -760,7 +760,7 @@ public class ChatCustomReactionsEditActivity extends BaseFragment implements Not
                 actionButtonContainer.animate().alpha(1f).setDuration(350).setInterpolator(CubicBezierInterpolator.DEFAULT).start();
                 scrollView.post(() -> editText.setFocusableInTouchMode(true));
                 if (selectedEmojisMap.isEmpty()) {
-                    selectAnimatedEmojiDialog.clearSelectedDocuments();
+                    if (selectAnimatedEmojiDialog != null) selectAnimatedEmojiDialog.clearSelectedDocuments();
                     editText.setText("");
                     int i = 0;
                     SpannableStringBuilder editable = new SpannableStringBuilder();
@@ -773,7 +773,7 @@ public class ChatCustomReactionsEditActivity extends BaseFragment implements Not
                     }
                     editText.append(editable);
                     editText.addReactionsSpan();
-                    selectAnimatedEmojiDialog.notifyDataSetChanged();
+                    if (selectAnimatedEmojiDialog != null) selectAnimatedEmojiDialog.notifyDataSetChanged();
                     checkMaxCustomReactions(false);
                 }
             }
