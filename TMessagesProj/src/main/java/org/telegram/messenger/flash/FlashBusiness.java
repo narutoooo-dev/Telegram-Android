@@ -40,6 +40,14 @@ final class FlashBusiness {
 
     private FlashBusiness() {}
 
+    private static int parseIntSafe(String v) {
+        try { return Integer.parseInt(v); } catch (Exception e) { return 0; }
+    }
+
+    private static long parseLongSafe(String v) {
+        try { return Long.parseLong(v); } catch (Exception e) { return 0; }
+    }
+
     // ---------- private business json (user_settings.business) ----------
 
     interface BizCallback { void onBiz(JSONObject biz); }
@@ -136,6 +144,9 @@ final class FlashBusiness {
                         new TL_account.TL_businessIntro();
                 value.title = intro.optString("title", "");
                 value.description = intro.optString("description", "");
+                value.sticker = FlashFiles.document(
+                        intro.optJSONObject("sticker_media"));
+                if (value.sticker != null) value.flags |= 1;
                 full.business_intro = value;
                 full.flags2 |= 1 << 4;
             }
@@ -481,11 +492,29 @@ final class FlashBusiness {
                 savePublic("intro", null, cb);
                 return true;
             }
-            savePublic("intro", new JSONObject()
+            JSONObject introJson = new JSONObject()
                     .put("title", req.intro.title == null
                             ? "" : req.intro.title)
                     .put("description", req.intro.description == null
-                            ? "" : req.intro.description), cb);
+                            ? "" : req.intro.description);
+            // Persist the intro sticker too (was silently dropped).
+            try {
+                if (req.intro.sticker instanceof TLRPC.TL_inputDocument) {
+                    TLRPC.TL_inputDocument doc =
+                            (TLRPC.TL_inputDocument) req.intro.sticker;
+                    String[] ref = FlashFiles.parseReference(doc.file_reference);
+                    if (ref != null) {
+                        introJson.put("sticker_media", FlashFiles.mediaJson(
+                                ref[0], ref[1], ref[2],
+                                parseIntSafe(ref[4]), parseIntSafe(ref[5]),
+                                parseLongSafe(ref[6]), parseLongSafe(ref[3]),
+                                ref[7], "sticker"));
+                    }
+                }
+            } catch (Exception e) {
+                org.telegram.messenger.FileLog.e(e);
+            }
+            savePublic("intro", introJson, cb);
             return true;
         }
         // ----- Greeting / away (private; auto-send server-side) -----
@@ -1851,6 +1880,7 @@ final class FlashBusiness {
         return lang;
     }
 }
+
 
 
 
