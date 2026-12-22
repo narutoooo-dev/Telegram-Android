@@ -58,37 +58,31 @@ final class FlashBusiness {
                                    RequestDelegate cb) {
         String me = FlashBridge.client().getUserId();
         if (me == null) { FlashBridge.err(cb, 401, "AUTH_KEY_UNREGISTERED"); return; }
-        FlashBridge.client().select("profiles",
-                "id=eq." + me + "&select=business",
-                new FlashSupabaseClient.Callback<JSONArray>() {
-                    @Override public void onSuccess(JSONArray rows) {
-                        JSONObject biz = rows.length() > 0
-                                && rows.optJSONObject(0) != null
-                                ? rows.optJSONObject(0).optJSONObject("business")
-                                : null;
-                        if (biz == null) biz = new JSONObject();
-                        try {
-                            if (value == null) biz.remove(key);
-                            else biz.put(key, value);
-                            FlashBridge.client().update("profiles",
-                                    "id=eq." + me,
-                                    new JSONObject().put("business", biz),
-                                    new FlashSupabaseClient.Callback<JSONArray>() {
-                                        @Override public void onSuccess(JSONArray r) {
-                                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
-                                        }
-                                        @Override public void onError(int c, String m) {
-                                            FlashBridge.err(cb, 500, "FLASH_ERROR");
-                                        }
-                                    });
-                        } catch (Exception e) {
-                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        // Server RPC (security definer, own-row only): direct
+        // PostgREST select+PATCH on profiles.business failed on
+        // device with a generic error and lost the real cause.
+        // The RPC merges one key atomically and preserves the rest.
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_key", key)
+                    .put("p_value", value == null ? JSONObject.NULL : value);
+            FlashBridge.client().rpc("flash_save_business_public", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray r) {
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
                         }
-                    }
-                    @Override public void onError(int c, String m) {
-                        FlashBridge.err(cb, 500, "FLASH_ERROR");
-                    }
-                });
+                        @Override public void onError(int c, String m) {
+                            org.telegram.messenger.FileLog.e(
+                                    "savePublic " + key + " " + c + " " + m);
+                            FlashBridge.err(cb, c == 401 ? 401 : 500,
+                                    c == 401 ? "AUTH_KEY_UNREGISTERED"
+                                            : "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) {
+            org.telegram.messenger.FileLog.e(e);
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
     }
 
     /** Fill original UserFull business fields from stored json.
@@ -1857,5 +1851,6 @@ final class FlashBusiness {
         return lang;
     }
 }
+
 
 
