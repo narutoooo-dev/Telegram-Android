@@ -364,6 +364,20 @@ public final class FlashBridge {
     static volatile boolean forceUpdate = false;
     static final Map<String, String> phoneByUser =
             new java.util.concurrent.ConcurrentHashMap<>();
+    // Speed round 2 caches: phone visibility, bot rows and avatar
+    // paths were re-queried on every profile/chat/search render
+    // (loadProfiles chained profiles -> phones -> bots = 3 RTTs;
+    // every avatar download re-resolved its path from the DB).
+    private static final Map<String, Long> phoneFetchedAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, JSONObject> botRowCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, Long> botRowCacheAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, String> avatarPathCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, Long> avatarPathCacheAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
     static final Map<String, Integer> storiesMaxByUser =
             new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -1085,9 +1099,11 @@ public final class FlashBridge {
             } else if ("user_settings".equals(table) && record != null
                     && record.optString("user_id")
                             .equals(client().getUserId())) {
-                // Settings changed on my other device: resync dialogs
-                // (mute/archive/notify) now; settings screens reload
-                // their section from server on open.
+                // Settings changed (own write or other device):
+                // drop the cached row and resync dialogs
+                // (mute/archive/notify), debounced with other
+                // internal resyncs.
+                FlashExtra.invalidateSettingsCache();
                 loadDialogs(null);
             } else if ("profiles".equals(table) && record != null
                     && !record.optString("id").equals(client().getUserId())) {
@@ -1387,6 +1403,38 @@ public final class FlashBridge {
                 // second account, without waiting for dialogs reload.
                 if (!"direct".equals(type)) {
                     healChatIdentity(record.optString("id"));
+                    // Reactions settings changed by another admin:
+                    // refresh the cached ChatFull + notify, so the
+                    // open picker/editor on the second account
+                    // follows live instead of on re-entry.
+                    try {
+                        org.telegram.messenger.MessagesController mc =
+                                org.telegram.messenger.MessagesController
+                                        .getInstance(
+                                                UserConfig.selectedAccount);
+                        TLRPC.ChatFull full = mc.getChatFull(chat.id);
+                        if (full != null) {
+                            FlashChats.applyAvailableReactions(full,
+                                    record,
+                                    "channel".equals(type)
+                                            || "megagroup".equals(type)
+                                            || "forum".equals(type)
+                                            || "community".equals(type)
+                                            || "monoforum".equals(type));
+                            final long chatIdFinal = chat.id;
+                            AndroidUtilitiesRun(() ->
+                                    org.telegram.messenger
+                                            .NotificationCenter
+                                            .getInstance(
+                                                    UserConfig
+                                                            .selectedAccount)
+                                            .postNotificationName(
+                                                    org.telegram.messenger
+                                                            .NotificationCenter
+                                                            .chatAvailableReactionsUpdated,
+                                                    chatIdFinal, 0L));
+                        }
+                    } catch (Exception ignored) {}
                 }
                 String emoticon = record.optString("chat_theme_emoticon", "");
                 String oldEmoticon = oldRecord == null ? null
@@ -2025,6 +2073,12 @@ public final class FlashBridge {
                                     return;
                                 }
                                 bootstrapCache = boot;
+                                // Seed the settings cache from the
+                                // bootstrap row: settings/profile
+                                // screens then paint without their
+                                // own user_settings round trip.
+                                FlashExtra.seedSettingsCache(
+                                        boot.optJSONObject("settings"));
                                 JSONObject me = boot.optJSONObject("me");
                                 if (me != null && hasSession()) {
                                     rememberViewerRole(me);
@@ -2215,83 +2269,67 @@ public final class FlashBridge {
             } else if (object instanceof TLRPC.TL_messages_sendReaction) {
                 TLRPC.TL_messages_sendReaction req =
                         (TLRPC.TL_messages_sendReaction) object;
-                ArrayList<String> emojis = new ArrayList<>();
-                final long[] paidStars = {0};
+                JSONArray emojis = new JSONArray();
                 if (req.reaction != null) {
                     for (TLRPC.Reaction r : req.reaction) {
-                        if (r != null && r.getClass().getSimpleName()
-                                .toLowerCase().contains("paid")) {
-                            // Paid Stars reaction entry: amount field
-                            // name varies by TL revision; read it
-                            // reflectively, charge on our server.
-                            for (String field : new String[]{
-                                    "stars_amount", "amount", "stars"}) {
-                                try {
-                                    Object value = r.getClass()
-                                            .getField(field).get(r);
-                                    if (value instanceof Number) {
-                                        paidStars[0] = ((Number) value)
-                                                .longValue();
-                                    }
-                                } catch (Exception ignored) {}
-                            }
-                            if (paidStars[0] <= 0) paidStars[0] = 1;
-                            continue;
-                        }
                         if (r instanceof TLRPC.TL_reactionEmoji) {
-                            emojis.add(FlashThemes.normalizeReaction(
+                            emojis.put(FlashThemes.normalizeReaction(
                                     ((TLRPC.TL_reactionEmoji) r)
                                             .emoticon));
                         } else if (r instanceof TLRPC.TL_reactionCustomEmoji) {
-                            // profile-emoji: custom/premium reactions
-                            // were dropped (empty = clear). Same
-                            // "custom:<id>" encoding as story reactions.
-                            emojis.add("custom:" + ((TLRPC.TL_reactionCustomEmoji) r).document_id);
+                            emojis.put("custom:" + ((TLRPC
+                                    .TL_reactionCustomEmoji) r)
+                                    .document_id);
                         }
+                        // TL_reactionPaid travels via
+                        // messages.sendPaidReaction, never here.
                     }
                 }
                 String messageUuid = uuidForInt(req.msg_id);
                 resolveChat(req.peer, new ChatResolver() {
-                    @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
-                        if (messageUuid == null) { ok(cb, new TLRPC.TL_updates()); return; }
-                        // req.reaction is the FULL desired set (original
-                        // semantics). The old loop only added, in
-                        // parallel: deselecting one of several never
-                        // removed it and the limit check raced.
-                        // Clear first, then add sequentially; the
-                        // server enforces free 1 / Premium 3 and chat
-                        // restrictions on every set_reaction call.
-                        ArrayList<String> steps = new ArrayList<>();
-                        steps.add("");
-                        steps.addAll(emojis);
-                        if (paidStars[0] > 0) {
-                            try {
-                                client().rpc("flash_paid_reaction",
-                                        new JSONObject()
-                                                .put("p_chat", chatUuid)
-                                                .put("p_message", messageUuid)
-                                                .put("p_stars", paidStars[0]),
-                                        new FlashSupabaseClient
-                                                .Callback<JSONArray>() {
-                                            @Override public void onSuccess(
-                                                    JSONArray rows) {
-                                                sendReactionStep(chatUuid,
-                                                        messageUuid, steps,
-                                                        0, cb);
-                                            }
-                                            @Override public void onError(
-                                                    int code, String msg) {
-                                                err(cb, 403,
-                                                        "STARS_BALANCE_TOO_LOW");
-                                            }
-                                        });
-                                return;
-                            } catch (Exception ignored) {}
+                    @Override public void onChat(String chatUuid,
+                                                 TLRPC.Peer peer) {
+                        if (messageUuid == null) {
+                            ok(cb, new TLRPC.TL_updates());
+                            return;
                         }
-                        sendReactionStep(chatUuid, messageUuid, steps, 0,
-                                cb);
+                        // Atomic full-set write (v61): free 1 /
+                        // Premium 3, distinct cap 1..11 (default
+                        // 11), chat restrictions and the super
+                        // (big) flag enforced server-side in one
+                        // transaction. The old clear+add steps
+                        // raced and dropped req.big.
+                        try {
+                            client().rpc("flash_set_reactions",
+                                    new JSONObject()
+                                            .put("p_chat", chatUuid)
+                                            .put("p_message", messageUuid)
+                                            .put("p_emojis", emojis)
+                                            .put("p_big", req.big),
+                                    new FlashSupabaseClient
+                                            .Callback<JSONArray>() {
+                                        @Override public void onSuccess(
+                                                JSONArray rows) {
+                                            ok(cb, new TLRPC
+                                                    .TL_updates());
+                                        }
+                                        @Override public void onError(
+                                                int code, String msg) {
+                                            // Rejection: realtime
+                                            // refresh shows the
+                                            // real state; no generic
+                                            // banner over the chat.
+                                            ok(cb, new TLRPC
+                                                    .TL_updates());
+                                        }
+                                    });
+                        } catch (Exception e) {
+                            ok(cb, new TLRPC.TL_updates());
+                        }
                     }
-                    @Override public void onError() { ok(cb, new TLRPC.TL_updates()); }
+                    @Override public void onError() {
+                        ok(cb, new TLRPC.TL_updates());
+                    }
                 });
             } else if (object instanceof TLRPC.TL_messages_editMessage) {
                 editMessage((TLRPC.TL_messages_editMessage) object, cb);
@@ -2479,6 +2517,11 @@ public final class FlashBridge {
                 // secret chats: DH/invite/accept/ciphertext relay
             } else if (FlashFiles.handle(object, cb)) {
                 // upload/download parts
+            } else if (FlashBoosts.handle(object, cb)) {
+                // channel/group Boost (v64 chat_boosts)
+            } else if (FlashUnwired.handle(object, cb)) {
+                // audit-wired reachable controls (drafts/folders/
+                // blocks/support/post-link/inactive/top-peers)
             } else if (FlashStories.handle(object, cb)) {
                 // original Stories UI
             } else if (FlashCommunities.handle(object, cb)) {
@@ -3743,6 +3786,24 @@ public final class FlashBridge {
     static void loadBots(ArrayList<String> ids, UsersCallback callback) {
         ArrayList<TLRPC.User> result = new ArrayList<>();
         if (ids == null || ids.isEmpty()) { callback.onUsers(result); return; }
+        // Bot rows cached 60 s (incl. negative answers): loadProfiles
+        // calls this for every sender batch, bot or not.
+        long nowMs = System.currentTimeMillis();
+        boolean allFresh = true;
+        for (String id : ids) {
+            Long at = id == null ? null : botRowCacheAt.get(id);
+            if (at == null || nowMs - at > 60_000L) { allFresh = false; break; }
+        }
+        if (allFresh) {
+            ensureSelfProfile(() -> {
+                for (String id : ids) {
+                    JSONObject bot = botRowCache.get(id);
+                    if (bot != null) result.add(botUser(bot));
+                }
+                callback.onUsers(result);
+            });
+            return;
+        }
         StringBuilder in = new StringBuilder("id=in.(");
         for (int i = 0; i < ids.size(); i++) {
             if (i > 0) in.append(",");
@@ -3753,9 +3814,19 @@ public final class FlashBridge {
         ensureSelfProfile(() -> selectBots(in.toString(),
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
+                        java.util.Set<String> found = new HashSet<>();
                         for (int i = 0; i < rows.length(); i++) {
                             JSONObject bot = rows.optJSONObject(i);
-                            if (bot != null) result.add(botUser(bot));
+                            if (bot != null) {
+                                result.add(botUser(bot));
+                                botRowCache.put(bot.optString("id"), bot);
+                                found.add(bot.optString("id"));
+                            }
+                        }
+                        long at = System.currentTimeMillis();
+                        for (String id : ids) {
+                            botRowCacheAt.put(id, at);
+                            if (!found.contains(id)) botRowCache.remove(id);
                         }
                         callback.onUsers(result);
                     }
@@ -4592,6 +4663,12 @@ public final class FlashBridge {
                                 giftMedia.optString("animation_type", ""))
                         .put("animation_size",
                                 giftMedia.optLong("animation_size", 0))
+                        .put("preview_url",
+                                giftMedia.optString("preview_url", ""))
+                        .put("media_url",
+                                giftMedia.optString("media_url", ""))
+                        .put("preview_size",
+                                giftMedia.optLong("preview_size", 0))
                         .put("rarity",
                                 giftMedia.optString("rarity", "common"));
                 if (!giftMedia.isNull("convert_stars")) {
@@ -4863,6 +4940,29 @@ public final class FlashBridge {
         String mediaKind = media == null ? kind
                 : cleanText(media.optString("kind", null));
         if (mediaKind == null) mediaKind = kind;
+        // Heal mistyped rows at read time (history, realtime,
+        // search, dialog top, pinned, shared media all funnel
+        // here): a tgsticker/webp/webm sticker stored as
+        // file/photo/custom_emoji and a gif stored as file/video
+        // must type, preview and label as sticker/GIF everywhere,
+        // on both accounts, without waiting for a data rewrite.
+        if (media != null && cleanText(media.optString("path", null)) != null) {
+            mediaKind = FlashFiles.effectiveKind(media, mediaKind);
+            try { media.put("kind", mediaKind); }
+            catch (Exception ignored) {}
+            if (FlashFiles.isStickerKind(mediaKind)
+                    || "gif".equals(mediaKind)) {
+                // Stickers/GIFs are never album members in original;
+                // a grouped_id made image/gif type as a plain file
+                // and collapsed sticker bubbles into an album.
+                message.grouped_id = 0;
+            }
+            if (FlashFiles.isStickerKind(mediaKind)) {
+                // No caption on a sticker in original; stray text
+                // turned the bubble into an ordinary captioned file.
+                message.message = "";
+            }
+        }
         // Rich message (table/checklist-style blocks, headings, math):
         // the TL payload rides in media.rich (see richJson). Without
         // restoring it the row is empty text with no media: the bubble
@@ -5822,9 +5922,32 @@ public final class FlashBridge {
     private static volatile boolean dialogsLoadInFlight;
     private static volatile boolean dialogsLoadPending;
     private static volatile int dialogsLoadRetries;
+    private static volatile long dialogsDebounceUntil;
+    private static volatile boolean dialogsDebounceArmed;
 
     static void loadDialogs(TLRPC.TL_messages_getDialogs req, RequestDelegate cb) {
+        if (cb == null && bootstrapLoaded
+                && System.currentTimeMillis() < dialogsDebounceUntil) {
+            // Debounce (speed round 2): nearly every realtime table
+            // change used to fire a full get_dialogs_full (800
+            // calls, 53.9 ms mean server-side, plus payload +
+            // merge). The realtime update itself already painted;
+            // the dialogs resync is secondary, so bursts collapse
+            // into one trailing reload within 700 ms. Cold start /
+            // bootstrap (bootstrapLoaded false) is never delayed,
+            // and user-driven getDialogs (cb != null) neither.
+            synchronized (FlashBridge.class) {
+                if (dialogsDebounceArmed) return;
+                dialogsDebounceArmed = true;
+            }
+            FlashGuard.delayed("dialogs-debounce", 700, () -> {
+                dialogsDebounceArmed = false;
+                loadDialogs(null);
+            });
+            return;
+        }
         if (cb == null) {
+            dialogsDebounceUntil = System.currentTimeMillis() + 700;
             // Internal resyncs (cold start, realtime, getState, create/
             // join/leave) used to fire concurrent get_dialogs_full RPCs
             // whose processLoadedDialogs merges raced each other on
@@ -5901,7 +6024,17 @@ public final class FlashBridge {
                             if (boot != null && boot.has("dialogs")) {
                                 bootstrapCache = boot;
                                 JSONObject gifts = boot.optJSONObject("gifts");
-                                if (gifts != null) giftsHomeCache = gifts;
+                                if (gifts != null) {
+                                    giftsHomeCache = gifts;
+                                    // Warm gift artwork files too, not
+                                    // just the JSON: profile grid /
+                                    // catalog paint real artwork on
+                                    // first open (2026-12-22 blank
+                                    // gift cards).
+                                    FlashEconomy.prefetchGiftArtwork(
+                                            gifts.optJSONArray("catalog"),
+                                            gifts.optJSONArray("owned"));
+                                }
                                 dialogs = boot.optJSONArray("dialogs");
                                 if (dialogs == null) dialogs = new JSONArray();
                             } else if (rows.length() == 1 && rows.opt(0) instanceof JSONArray) {
@@ -6929,7 +7062,12 @@ public final class FlashBridge {
                         new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject gifts = rpcObject(rows);
-                        if (gifts != null) giftsHomeCache = gifts;
+                        if (gifts != null) {
+                            giftsHomeCache = gifts;
+                            FlashEconomy.prefetchGiftArtwork(
+                                    gifts.optJSONArray("catalog"),
+                                    gifts.optJSONArray("owned"));
+                        }
                     }
                     @Override public void onError(int code, String msg) {}
                 });
@@ -7365,10 +7503,45 @@ public final class FlashBridge {
             return;
         }
         loadPresence(ids);
+        // Parallel wave (speed round 2): profiles, visible phones
+        // and bot rows are independent reads; they used to chain
+        // profiles -> phones -> bots (3 sequential RTTs on every
+        // profile/chat/search/stories render). One wave now, and
+        // phones/bots usually answer from their 60 s caches.
         // Settings/privacy (track J): scrubbed server read so a
         // second account never receives photo/bio/birthday/last-seen
         // the owner hid (v48 flash_profiles_for). Direct profiles
         // select bypassed every privacy setting.
+        java.util.concurrent.atomic.AtomicInteger pending =
+                new java.util.concurrent.atomic.AtomicInteger(3);
+        ArrayList<TLRPC.User> bots = new ArrayList<>();
+        ArrayList<JSONObject> profileRows = new ArrayList<>();
+        Runnable join = () -> {
+            if (pending.decrementAndGet() > 0) return;
+            // toUser reads phoneByUser, so build users only after
+            // the phones wave landed too.
+            String me = client().getUserId();
+            synchronized (result) {
+                for (JSONObject profile : profileRows) {
+                    result.add(toUser(profile, me != null
+                            && me.equals(profile.optString("id"))));
+                }
+                for (TLRPC.User bot : bots) {
+                    boolean present = false;
+                    for (TLRPC.User u : result) {
+                        if (u.id == bot.id) { present = true; break; }
+                    }
+                    if (!present) result.add(bot);
+                }
+                if (ensure) ensureUsers(result, ids);
+            }
+            callback.onUsers(result);
+        };
+        loadVisiblePhones(ids, join);
+        loadBots(ids, loaded -> {
+            synchronized (bots) { bots.addAll(loaded); }
+            join.run();
+        });
         JSONArray idArray = new JSONArray();
         for (String id : ids) idArray.put(id);
         try {
@@ -7376,44 +7549,21 @@ public final class FlashBridge {
                     new JSONObject().put("p_ids", idArray),
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
-                        loadVisiblePhones(ids, () -> {
-                            String me = client().getUserId();
+                        synchronized (profileRows) {
                             for (int i = 0; i < rows.length(); i++) {
                                 JSONObject profile = rows.optJSONObject(i);
-                                if (profile != null) {
-                                    result.add(toUser(profile,
-                                            me != null && me.equals(
-                                                    profile.optString("id"))));
-                                }
+                                if (profile != null) profileRows.add(profile);
                             }
-                            loadBots(ids, bots -> {
-                                for (TLRPC.User bot : bots) {
-                                    boolean present = false;
-                                    for (TLRPC.User u : result) {
-                                        if (u.id == bot.id) { present = true; break; }
-                                    }
-                                    if (!present) result.add(bot);
-                                }
-                                if (ensure) ensureUsers(result, ids);
-                                callback.onUsers(result);
-                            });
-                        });
+                        }
+                        join.run();
                     }
                     @Override public void onError(int code, String msg) {
-                        loadBots(ids, bots -> {
-                            result.addAll(bots);
-                            if (ensure) ensureUsers(result, ids);
-                            callback.onUsers(result);
-                        });
+                        join.run();
                     }
                 });
         } catch (Exception e) {
             FileLog.e(e);
-            loadBots(ids, bots -> {
-                result.addAll(bots);
-                if (ensure) ensureUsers(result, ids);
-                callback.onUsers(result);
-            });
+            join.run();
         }
     }
 
@@ -8902,45 +9052,12 @@ public final class FlashBridge {
         void onReactions(TLRPC.TL_messageReactions reactions);
     }
 
-    private static void sendReactionStep(String chatUuid,
-                                         String messageUuid,
-                                         ArrayList<String> steps,
-                                         int index,
-                                         RequestDelegate cb) {
-        if (index >= steps.size()) {
-            ok(cb, new TLRPC.TL_updates());
-            return;
-        }
-        try {
-            client().rpc("set_reaction", new JSONObject()
-                    .put("p_chat", chatUuid)
-                    .put("p_message", messageUuid)
-                    .put("p_emoji", steps.get(index)),
-                    new FlashSupabaseClient.Callback<JSONArray>() {
-                        @Override public void onSuccess(JSONArray rows) {
-                            sendReactionStep(chatUuid, messageUuid,
-                                    steps, index + 1, cb);
-                        }
-                        @Override public void onError(int code,
-                                                      String msg) {
-                            // Limit/restriction rejection: stop, the
-                            // realtime refresh shows the real state.
-                            ok(cb, new TLRPC.TL_updates());
-                        }
-                    });
-        } catch (Exception e) {
-            ok(cb, new TLRPC.TL_updates());
-        }
-    }
-
     /** Stored reaction value -> original TL reaction. Custom pack
      *  reactions are stored "custom:<document_id>" and were read back
      *  as a literal emoticon, so they rendered blank in bubbles. */
     static TLRPC.Reaction reactionFromStored(String stored) {
         if ("paid".equals(stored)) {
-            TLRPC.TL_reactionEmoji star = new TLRPC.TL_reactionEmoji();
-            star.emoticon = "⭐";
-            return star;
+            return new TLRPC.TL_reactionPaid();
         }
         if (stored != null && stored.startsWith("custom:")) {
             try {
@@ -8964,6 +9081,9 @@ public final class FlashBridge {
     }
 
     private static String storedKeyOf(TLRPC.Reaction reaction) {
+        if (reaction instanceof TLRPC.TL_reactionPaid) {
+            return "paid";
+        }
         if (reaction instanceof TLRPC.TL_reactionCustomEmoji) {
             return "custom:" + ((TLRPC.TL_reactionCustomEmoji) reaction)
                     .document_id;
@@ -9013,7 +9133,10 @@ public final class FlashBridge {
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         TLRPC.TL_messageReactions res = new TLRPC.TL_messageReactions();
+                        res.can_see_list = true;
+                        res.flags |= 1 << 2;
                         Map<String, TLRPC.TL_reactionCount> byEmoji = new HashMap<>();
+                        int[] chosenOrder = {0};
                         String me = client().getUserId();
                         for (int i = 0; i < rows.length(); i++) {
                             JSONObject row = rows.optJSONObject(i);
@@ -9036,6 +9159,8 @@ public final class FlashBridge {
                                     : 1;
                             if (me != null && me.equals(row.optString("user_id"))) {
                                 count.chosen = true;
+                                count.flags |= 1; // chosen_order
+                                count.chosen_order = chosenOrder[0]++;
                             }
                         }
                         callback.onReactions(res);
@@ -9220,6 +9345,8 @@ public final class FlashBridge {
             TLRPC.TL_messageReactions reactions = byMessage.get(msgId);
             if (reactions == null) {
                 reactions = new TLRPC.TL_messageReactions();
+                reactions.can_see_list = true;
+                reactions.flags |= 1 << 2;
                 byMessage.put(msgId, reactions);
             }
             TLRPC.TL_reactionCount found = null;
@@ -9242,6 +9369,7 @@ public final class FlashBridge {
             if (me != null && me.equals(row.optString("user_id"))) {
                 found.chosen = true;
                 found.flags |= 1; // chosen_order present
+                found.chosen_order = reactions.results.indexOf(found);
             }
         }
         for (TLRPC.Message message : res.messages) {
@@ -9284,6 +9412,19 @@ public final class FlashBridge {
 
     static void loadVisiblePhones(ArrayList<String> ids, Runnable done) {
         if (ids == null || ids.isEmpty()) { done.run(); return; }
+        // Fresh (60 s) visibility answers are reused; a privacy
+        // tightening still lands within a minute or on the next
+        // profile open after TTL, and realtime profile changes
+        // re-read profiles live.
+        ArrayList<String> stale = new ArrayList<>();
+        long nowMs = System.currentTimeMillis();
+        for (String id : ids) {
+            Long at = id == null ? null : phoneFetchedAt.get(id);
+            if (at == null || nowMs - at > 60_000L) stale.add(id);
+        }
+        if (stale.isEmpty()) { done.run(); return; }
+        ids = stale;
+        final ArrayList<String> requested = ids;
         try {
             JSONArray array = new JSONArray();
             for (String id : ids) array.put(id);
@@ -9303,7 +9444,9 @@ public final class FlashBridge {
                                             row.optString("phone", ""));
                                 }
                             }
-                            for (String id : ids) {
+                            for (String id : requested) {
+                                phoneFetchedAt.put(id,
+                                        System.currentTimeMillis());
                                 if (!visible.contains(id)
                                         && !id.equals(client().getUserId())) {
                                     phoneByUser.remove(id);
@@ -9466,18 +9609,39 @@ public final class FlashBridge {
 
     static void resolvePeerAvatar(TLRPC.InputPeer input, StringCallback callback) {
         peerIds(input, (authorId, chatId, peer) -> {
+            String cacheKey = chatId != null ? "chat:" + chatId
+                    : authorId != null ? "user:" + authorId : null;
+            if (cacheKey != null) {
+                String cachedPath = avatarPathCache.get(cacheKey);
+                Long at = avatarPathCacheAt.get(cacheKey);
+                if (cachedPath != null && at != null
+                        && System.currentTimeMillis() - at < 300_000L) {
+                    callback.onString(cachedPath.isEmpty()
+                            ? null : cachedPath);
+                    return;
+                }
+            }
+            java.util.function.Consumer<String> answer = path -> {
+                if (cacheKey != null) {
+                    avatarPathCache.put(cacheKey,
+                            path == null ? "" : path);
+                    avatarPathCacheAt.put(cacheKey,
+                            System.currentTimeMillis());
+                }
+                callback.onString(path);
+            };
             if (chatId != null) {
                 client().select("chats", "id=eq." + chatId + "&select=avatar_url",
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
                                 JSONObject row = rows.length() > 0
                                         ? rows.optJSONObject(0) : null;
-                                callback.onString(row == null ? null
+                                answer.accept(row == null ? null
                                         : FlashFiles.avatarPath(
                                                 row.optString("avatar_url", null)));
                             }
                             @Override public void onError(int code, String msg) {
-                                callback.onString(null);
+                                answer.accept(null);
                             }
                         });
             } else if (authorId != null) {
@@ -9486,16 +9650,16 @@ public final class FlashBridge {
                             @Override public void onSuccess(JSONArray rows) {
                                 JSONObject row = rows.length() > 0
                                         ? rows.optJSONObject(0) : null;
-                                callback.onString(row == null ? null
+                                answer.accept(row == null ? null
                                         : FlashFiles.avatarPath(
                                                 row.optString("avatar_url", null)));
                             }
                             @Override public void onError(int code, String msg) {
-                                callback.onString(null);
+                                answer.accept(null);
                             }
                         });
             } else {
-                callback.onString(null);
+                answer.accept(null);
             }
         });
     }
@@ -9549,10 +9713,84 @@ public final class FlashBridge {
      *  on-device (our server has no preview crawler yet). Only
      *  http/https, size-capped; failure yields a bare URL preview so
      *  the send itself never blocks on a dead link. */
+    /** Path for flash.deltadev.me (and legacy t.me/telegram.me
+     *  internal links) or null for external URLs. */
+    static String internalLinkPath(String url) {
+        if (url == null) return null;
+        String u = url.trim();
+        for (String host : new String[]{"https://flash.deltadev.me/",
+                "http://flash.deltadev.me/", "flash.deltadev.me/",
+                "https://t.me/", "http://t.me/", "t.me/",
+                "https://telegram.me/", "telegram.me/"}) {
+            if (u.toLowerCase(java.util.Locale.ROOT).startsWith(host)) {
+                String path = u.substring(host.length());
+                int q = path.indexOf('?');
+                if (q >= 0) path = path.substring(0, q);
+                return path.isEmpty() ? null : path;
+            }
+        }
+        return null;
+    }
+
+    private static JSONObject linkCardWebPage(String url, JSONObject card) {
+        try {
+            JSONObject webpage = new JSONObject()
+                    .put("url", url)
+                    .put("display_url", url.replace("https://", ""))
+                    .put("site_name", "Flash Messenger");
+            String kind = card.optString("kind", "");
+            webpage.put("type", "chat".equals(kind)
+                    ? ("channel".equals(card.optString("type"))
+                        ? "telegram_channel" : "telegram_group")
+                    : "user".equals(kind) ? "telegram_user"
+                    : "post".equals(kind) ? "telegram_post" : "website");
+            String title = cleanText(card.optString("title", null));
+            if (title != null) webpage.put("title", title);
+            String desc = cleanText(card.optString("description", null));
+            if (desc != null) webpage.put("description", desc);
+            String avatar = cleanText(card.optString("avatar_url", null));
+            if (avatar != null) {
+                webpage.put("photo_media", avatar.startsWith("http")
+                        ? new JSONObject().put("bucket", "external")
+                                .put("path", avatar).put("kind", "photo")
+                        : FlashFiles.mediaJson("avatars",
+                                FlashFiles.avatarPath(avatar), "image/jpeg",
+                                640, 640, 0, 0, "avatar.jpg", "photo"));
+            }
+            return webpage;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     static void fetchWebPage(String url, WebPageCallback callback) {
         if (url == null || !(url.startsWith("http://")
                 || url.startsWith("https://"))) {
             callback.onWebPage(null);
+            return;
+        }
+        // Our own links: rich card from the server (avatar/title/
+        // description/media) instead of crawling flash.deltadev.me
+        // and returning a bare URL with no preview.
+        String internalPath = internalLinkPath(url);
+        if (internalPath != null) {
+            try {
+                client().rpc("flash_link_preview",
+                        new JSONObject().put("p_path", internalPath),
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                JSONObject card = rows.length() > 0
+                                        ? rows.optJSONObject(0) : null;
+                                callback.onWebPage(card == null ? null
+                                        : linkCardWebPage(url, card));
+                            }
+                            @Override public void onError(int c, String m) {
+                                callback.onWebPage(null);
+                            }
+                        });
+            } catch (Exception e) {
+                callback.onWebPage(null);
+            }
             return;
         }
         WEB_POOL.execute(() -> {
@@ -9578,6 +9816,18 @@ public final class FlashBridge {
                 if (site != null) webpage.put("site_name", site);
                 String type = metaContent(html, "og:type");
                 if (type != null) webpage.put("type", type);
+                String image = metaContent(html, "og:image");
+                if (image != null) {
+                    if (image.startsWith("//")) image = "https:" + image;
+                    else if (image.startsWith("/")) {
+                        java.net.URL base = new java.net.URL(url);
+                        image = base.getProtocol() + "://" + base.getHost()
+                                + image;
+                    }
+                    webpage.put("photo_media", new JSONObject()
+                            .put("bucket", "external").put("path", image)
+                            .put("kind", "photo"));
+                }
             } catch (Exception e) {
                 webpage = null;
             }
@@ -10097,9 +10347,12 @@ public final class FlashBridge {
                     return;
                 }
                 try {
+                    boolean mp4 = url.toLowerCase().contains(".mp4");
                     JSONObject media = FlashFiles.mediaJson("external", url,
-                            "image/gif", 0, 0, 0, 0, "", "gif");
+                            mp4 ? "video/mp4" : "image/gif",
+                            320, 240, 0, 0, "", "gif");
                     media.put("external_url", url);
+                    media.put("animated", true);
                     callback.onMedia(media, "gif");
                 } catch (Exception e) {
                     callback.onMedia(null, "gif");
@@ -10142,7 +10395,30 @@ public final class FlashBridge {
                                 try {
                                     media.put("emoji",
                                             item.optString("emoji", ""));
+                                    // Pack identity + premium/mask
+                                    // travel with the message so the
+                                    // receiver can open/add the pack
+                                    // and animated typing holds in
+                                    // secret chats too.
+                                    media.put("stickerset_id",
+                                            longId(item.optString(
+                                                    "pack_id", "")));
+                                    media.put("stickerset_item_id",
+                                            item.optString("id", ""));
+                                    media.put("free", item.optBoolean(
+                                            "is_free", true));
+                                    media.put("text_color",
+                                            item.optBoolean(
+                                                    "text_color", false));
+                                    media.put("mask", item.optBoolean(
+                                            "is_mask", false));
                                 } catch (Exception ignored) {}
+                                // Short name needs the pack row; the
+                                // id above already opens the pack,
+                                // so this is best-effort enrichment
+                                // only when already cached by path
+                                // lookup below is skipped to keep
+                                // send latency original-like.
                                 callback.onMedia(media, itemKind);
                             }
                             @Override public void onError(int code, String msg) {
@@ -10169,6 +10445,9 @@ public final class FlashBridge {
         String title = null;
         String performer = null;
         String stickerEmoji = null;
+        boolean stickerMask = false;
+        String stickerSetShortName = null;
+        long stickerSetId = 0;
         if (input.attributes != null) {
             for (TLRPC.DocumentAttribute attribute : input.attributes) {
                 if (attribute.w > 0) width = attribute.w;
@@ -10179,10 +10458,39 @@ public final class FlashBridge {
                 if (attribute instanceof TLRPC.TL_documentAttributeSticker) {
                     kind = "sticker";
                     stickerEmoji = attribute.alt;
+                    stickerMask = attribute.mask;
+                    if (attribute.stickerset instanceof
+                            TLRPC.TL_inputStickerSetShortName) {
+                        stickerSetShortName = ((TLRPC
+                                .TL_inputStickerSetShortName)
+                                attribute.stickerset).short_name;
+                    } else if (attribute.stickerset instanceof
+                            TLRPC.TL_inputStickerSetID) {
+                        stickerSetId = ((TLRPC.TL_inputStickerSetID)
+                                attribute.stickerset).id;
+                    }
                 }
                 if (attribute instanceof TLRPC.TL_documentAttributeCustomEmoji) {
                     kind = "custom_emoji";
                     stickerEmoji = attribute.alt;
+                    if (attribute.stickerset instanceof
+                            TLRPC.TL_inputStickerSetShortName) {
+                        stickerSetShortName = ((TLRPC
+                                .TL_inputStickerSetShortName)
+                                attribute.stickerset).short_name;
+                    } else if (attribute.stickerset instanceof
+                            TLRPC.TL_inputStickerSetID) {
+                        stickerSetId = ((TLRPC.TL_inputStickerSetID)
+                                attribute.stickerset).id;
+                    }
+                }
+                if (attribute instanceof
+                        TLRPC.TL_documentAttributeAnimated
+                        && !"sticker".equals(kind)
+                        && !"custom_emoji".equals(kind)) {
+                    // Animated attribute is the GIF marker for
+                    // mp4/webm GIFs (kindFor alone typed them video).
+                    kind = "gif";
                 }
                 if (attribute.voice) kind = "voice";
                 if (attribute.round_message) kind = "video_note";
@@ -10217,6 +10525,9 @@ public final class FlashBridge {
         final String finalTitle = title;
         final String finalPerformer = performer;
         final String finalEmoji = stickerEmoji;
+        final boolean finalMask = stickerMask;
+        final String finalSetShortName = stickerSetShortName;
+        final long finalSetId = stickerSetId;
         String path = FlashFiles.newPath(prefix, file.name, mime);
         FlashFiles.upload(bucket, path, bytes, mime, () -> {
             FlashFiles.forget(file);
@@ -10233,6 +10544,18 @@ public final class FlashBridge {
                 }
                 if (finalEmoji != null && !finalEmoji.isEmpty()) {
                     media.put("emoji", finalEmoji);
+                }
+                if (finalMask) media.put("mask", true);
+                if (finalSetShortName != null
+                        && !finalSetShortName.isEmpty()) {
+                    media.put("stickerset_short_name",
+                            finalSetShortName);
+                }
+                if (finalSetId != 0) {
+                    media.put("stickerset_id", finalSetId);
+                }
+                if ("gif".equals(finalKind)) {
+                    media.put("animated", true);
                 }
             } catch (Exception ignored) {}
             uploadThumb(input, bucket, prefix, media,
@@ -10292,6 +10615,9 @@ public final class FlashBridge {
             // the cell and in the dialog preview instead of "file".
             if (mime.startsWith("image/gif")) resolved = "gif";
             else if (mime.contains("tgsticker")) resolved = "sticker";
+            else if (mime.equals("video/webm")
+                    && ref[7] != null && ref[7].toLowerCase()
+                            .contains("sticker")) resolved = "sticker";
             else if (mime.startsWith("video/")) resolved = "video";
             else if (mime.startsWith("audio/")) resolved = "audio";
             else if (mime.startsWith("image/")) resolved = "photo";
@@ -10315,12 +10641,12 @@ public final class FlashBridge {
                             if (stored != null
                                     && ref[1].equals(stored.optString(
                                             "path", ""))) {
-                                String storedKind = cleanText(
-                                        stored.optString("kind", null));
-                                if (storedKind == null) {
-                                    storedKind = cleanText(row.optString(
-                                            "kind", null));
-                                }
+                                String storedKind = FlashFiles
+                                        .effectiveKind(stored,
+                                                cleanText(row.optString(
+                                                        "kind", null)));
+                                try { stored.put("kind", storedKind); }
+                                catch (Exception ignored) {}
                                 callback.onMedia(stored,
                                         storedKind == null ? resolvedKind
                                                 : storedKind);
@@ -10360,6 +10686,9 @@ public final class FlashBridge {
         if (input instanceof TLRPC.TL_inputMediaUploadedPhoto
                 || input instanceof TLRPC.TL_inputMediaPhoto) return "photo";
         if (mime == null) return "file";
+        if (mime.contains("tgsticker") || mime.contains("tgsdice")) {
+            return "sticker";
+        }
         if (mime.startsWith("image/gif")) return "gif";
         if (mime.startsWith("image/")) return "photo";
         if (mime.startsWith("video/")) return "video";
@@ -10818,6 +11147,23 @@ public final class FlashBridge {
                 mediaJson.put("effect", effect);
             }
             if (!mediaJson.has("kind")) mediaJson.put("kind", kind);
+            // Canonical typing before the row exists: DB kind,
+            // media.kind, permission guard (send_stickers /
+            // send_gifs), dialog preview, search filter and media
+            // tab all read the same truth from the first insert,
+            // so realtime on the second account is already right.
+            if (cleanText(mediaJson.optString("path", null)) != null) {
+                kind = FlashFiles.effectiveKind(mediaJson, kind);
+                mediaJson.put("kind", kind);
+            }
+            if (FlashFiles.isStickerKind(kind)) {
+                text = "";
+                groupedId = null;
+            }
+            if ("gif".equals(kind)) {
+                groupedId = null;
+                mediaJson.put("animated", true);
+            }
             if (replyTo != null && (replyTo.quote_text != null
                     && !replyTo.quote_text.isEmpty()
                     || replyTo.quote_rich != null
@@ -11147,6 +11493,9 @@ public final class FlashBridge {
                                     "CHAT_SEND_STICKERS_FORBIDDEN")) {
                                 err(cb, 403,
                                         "CHAT_SEND_STICKERS_FORBIDDEN");
+                            } else if (m.contains(
+                                    "CHAT_SEND_GIFS_FORBIDDEN")) {
+                                err(cb, 403, "CHAT_SEND_GIFS_FORBIDDEN");
                             } else if (m.contains(
                                     "CHAT_SEND_POLLS_FORBIDDEN")) {
                                 err(cb, 403, "CHAT_SEND_POLLS_FORBIDDEN");
@@ -12008,6 +12357,22 @@ public final class FlashBridge {
                                            JSONObject newMedia, String newKind,
                                            RequestDelegate cb) {
         String messageUuid = row.optString("id");
+        // Original: stickers/custom-emoji are not editable (no
+        // caption, no media replace); GIF captions/media are.
+        // Mistyped-as-file stickers used to accept caption edits
+        // and come back as ordinary captioned documents.
+        JSONObject rowMedia = row.optJSONObject("media");
+        String rowKind = rowMedia == null
+                ? row.optString("kind", "")
+                : FlashFiles.effectiveKind(rowMedia,
+                        row.optString("kind", ""));
+        boolean wantsTextEdit = req.message != null
+                && !req.message.equals(row.optString("text", ""));
+        if (FlashFiles.isStickerKind(rowKind)
+                && (newMedia != null || wantsTextEdit)) {
+            err(cb, 400, "MESSAGE_EDIT_FORBIDDEN");
+            return;
+        }
         try {
             JSONObject patch = new JSONObject();
             boolean hasMessage = (req.flags & (1 << 11)) != 0
@@ -12423,6 +12788,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

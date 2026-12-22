@@ -86,7 +86,7 @@ public class PremiumPreviewGiftLinkBottomSheet extends PremiumPreviewBottomSheet
     }
 
     private void share() {
-        final String slugLink = "https://t.me/giftcode/" + slug;
+        final String slugLink = "https://flash.deltadev.me/giftcode/" + slug;
         Bundle args = new Bundle();
         args.putBoolean("onlySelect", true);
         args.putInt("dialogsType", DialogsActivity.DIALOGS_TYPE_FORWARD);
@@ -167,3 +167,4 @@ public class PremiumPreviewGiftLinkBottomSheet extends PremiumPreviewBottomSheet
         instance = null;
     }
 }
+

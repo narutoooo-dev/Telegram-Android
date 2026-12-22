@@ -383,11 +383,26 @@ public final class FlashStories {
     private static void loadAll(RequestDelegate cb) {
         String now = Instant.now().toString();
         String me = FlashBridge.client().getUserId();
-        // Hidden peers + read state first: getAllStories used to ignore
-        // story_hidden_peers (Hide stories did nothing) and set every
-        // peer's max_read_id to its newest story, so the original stories
-        // row showed everything already read and second-account stories
-        // never rang as new.
+        // Parallel wave (speed round 2): hidden peers, read state
+        // and the stories themselves are independent reads; they
+        // used to chain hidden -> readState -> stories -> views ->
+        // reactions -> profiles -> chats (6 sequential RTTs before
+        // the stories bar painted). Hidden peers + read state are
+        // still honoured exactly as before (Hide stories works,
+        // max_read_id is truthful) -- they just no longer wait on
+        // each other.
+        final Set<String>[] hiddenHolder = new Set[]{new HashSet<>()};
+        final Map<String, String>[] readHolder =
+                new Map[]{new HashMap<>()};
+        final JSONArray[] rowsHolder = new JSONArray[1];
+        java.util.concurrent.atomic.AtomicInteger pending =
+                new java.util.concurrent.atomic.AtomicInteger(3);
+        Runnable join = () -> {
+            if (pending.decrementAndGet() > 0) return;
+            buildAll(rowsHolder[0] == null ? new JSONArray()
+                            : rowsHolder[0],
+                    hiddenHolder[0], readHolder[0], cb);
+        };
         FlashBridge.client().select("story_hidden_peers",
                 "viewer_id=eq." + me + "&select=author_id",
                 new FlashSupabaseClient.Callback<JSONArray>() {
@@ -399,12 +414,27 @@ public final class FlashStories {
                                 hiddenAuthors.add(row.optString("author_id"));
                             }
                         }
-                        loadReadState(readState -> fetchAll(now, hiddenAuthors,
-                                readState, cb));
+                        hiddenHolder[0] = hiddenAuthors;
+                        join.run();
                     }
                     @Override public void onError(int code, String msg) {
-                        loadReadState(readState -> fetchAll(now,
-                                new HashSet<>(), readState, cb));
+                        join.run();
+                    }
+                });
+        loadReadState(state -> {
+            readHolder[0] = state;
+            join.run();
+        });
+        FlashBridge.client().select("stories",
+                "or=(expires_at.gt." + now + ",is_pinned.eq.true)&" + select(),
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        rowsHolder[0] = rows;
+                        join.run();
+                    }
+                    @Override public void onError(int code, String msg) {
+                        rowsHolder[0] = new JSONArray();
+                        join.run();
                     }
                 });
     }
@@ -431,24 +461,6 @@ public final class FlashStories {
                     }
                     @Override public void onError(int code, String msg) {
                         callback.onState(new HashMap<>());
-                    }
-                });
-    }
-
-    private static void fetchAll(String now, Set<String> hiddenAuthors,
-                                 Map<String, String> readState,
-                                 RequestDelegate cb) {
-        FlashBridge.client().select("stories",
-                "or=(expires_at.gt." + now + ",is_pinned.eq.true)&" + select(),
-                new FlashSupabaseClient.Callback<JSONArray>() {
-                    @Override public void onSuccess(JSONArray rows) {
-                        buildAll(rows, hiddenAuthors, readState, cb);
-                    }
-                    @Override public void onError(int code, String msg) {
-                        TL_stories.TL_stories_allStories res =
-                                new TL_stories.TL_stories_allStories();
-                        res.state = "";
-                        FlashBridge.ok(cb, res);
                     }
                 });
     }
@@ -480,8 +492,17 @@ public final class FlashStories {
             byAuthor.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
         }
         loadViewsAndReactions(rows, () -> {
-            FlashBridge.loadProfiles(new ArrayList<>(authors), users -> {
-                FlashBridge.loadChats(new ArrayList<>(chats), chatList -> {
+            // Profiles and chats in parallel (was sequential).
+            final ArrayList<TLRPC.User>[] usersHolder =
+                    new ArrayList[1];
+            final ArrayList<TLRPC.Chat>[] chatsHolder =
+                    new ArrayList[1];
+            java.util.concurrent.atomic.AtomicInteger buildPending =
+                    new java.util.concurrent.atomic.AtomicInteger(2);
+            Runnable buildJoin = () -> {
+                if (buildPending.decrementAndGet() > 0) return;
+                ArrayList<TLRPC.User> users = usersHolder[0];
+                ArrayList<TLRPC.Chat> chatList = chatsHolder[0];
                     TL_stories.TL_stories_allStories res =
                             new TL_stories.TL_stories_allStories();
                     res.users.addAll(users);
@@ -522,7 +543,14 @@ public final class FlashStories {
                     res.count = count;
                     res.state = String.valueOf(System.currentTimeMillis());
                     FlashBridge.ok(cb, res);
-                });
+            };
+            FlashBridge.loadProfiles(new ArrayList<>(authors), users -> {
+                usersHolder[0] = users;
+                buildJoin.run();
+            });
+            FlashBridge.loadChats(new ArrayList<>(chats), chatList -> {
+                chatsHolder[0] = chatList;
+                buildJoin.run();
             });
         });
     }
@@ -540,36 +568,45 @@ public final class FlashStories {
         reactionCache.clear();
         if (ids.isEmpty()) { done.run(); return; }
         String in = "story_id=in.(" + String.join(",", ids) + ")";
+        // Views and reactions in parallel (was sequential).
+        java.util.concurrent.atomic.AtomicInteger pending =
+                new java.util.concurrent.atomic.AtomicInteger(2);
+        Runnable join = () -> {
+            if (pending.decrementAndGet() <= 0) done.run();
+        };
         FlashBridge.client().select("story_views", in + "&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray views) {
-                        for (int i = 0; i < views.length(); i++) {
-                            JSONObject row = views.optJSONObject(i);
-                            if (row != null) viewCache
-                                    .computeIfAbsent(row.optString("story_id"),
-                                            k -> new ArrayList<>()).add(row);
+                        synchronized (viewCache) {
+                            for (int i = 0; i < views.length(); i++) {
+                                JSONObject row = views.optJSONObject(i);
+                                if (row != null) viewCache
+                                        .computeIfAbsent(row.optString("story_id"),
+                                                k -> new ArrayList<>()).add(row);
+                            }
                         }
-                        loadReactions(in, done);
+                        join.run();
                     }
                     @Override public void onError(int code, String msg) {
-                        loadReactions(in, done);
+                        join.run();
                     }
                 });
-    }
-
-    private static void loadReactions(String in, Runnable done) {
         FlashBridge.client().select("story_reactions", in + "&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray reactions) {
-                        for (int i = 0; i < reactions.length(); i++) {
-                            JSONObject row = reactions.optJSONObject(i);
-                            if (row != null) reactionCache
-                                    .computeIfAbsent(row.optString("story_id"),
-                                            k -> new ArrayList<>()).add(row);
+                        synchronized (reactionCache) {
+                            for (int i = 0; i < reactions.length(); i++) {
+                                JSONObject row = reactions.optJSONObject(i);
+                                if (row != null) reactionCache
+                                        .computeIfAbsent(row.optString("story_id"),
+                                                k -> new ArrayList<>()).add(row);
+                            }
                         }
-                        done.run();
+                        join.run();
                     }
-                    @Override public void onError(int code, String msg) { done.run(); }
+                    @Override public void onError(int code, String msg) {
+                        join.run();
+                    }
                 });
     }
 
@@ -1583,4 +1620,5 @@ public final class FlashStories {
         }
     }
 }
+
 

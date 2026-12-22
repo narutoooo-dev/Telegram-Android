@@ -48,20 +48,36 @@ public final class FlashSupabaseClient {
     // rendered the generic "An error occurred." pill over visible
     // messages (2026-12-21). Same rule as FlashBridge.ok().
     // VirtualMachineError is rethrown: continuing after OOM is unsafe.
-    private static <T> void safeSuccess(Callback<T> cb, T result) {
+    private <T> void safeSuccess(Callback<T> cb, T result) {
         if (cb == null) return;
-        try { cb.onSuccess(result); } catch (VirtualMachineError e) { throw e; }
-        catch (Throwable e) {
-            FileLog.e("FlashSupabaseClient success callback");
+        try {
+            callbackPool.execute(() -> {
+                try { cb.onSuccess(result); }
+                catch (VirtualMachineError e) { throw e; }
+                catch (Throwable e) {
+                    FileLog.e("FlashSupabaseClient success callback");
+                    FileLog.e(e);
+                }
+            });
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
         }
     }
 
-    private static void safeError(Callback<?> cb, int code, String msg) {
+    private void safeError(Callback<?> cb, int code, String msg) {
         if (cb == null) return;
-        try { cb.onError(code, msg); } catch (VirtualMachineError e) { throw e; }
-        catch (Throwable e) {
-            FileLog.e("FlashSupabaseClient error callback http=" + code);
+        try {
+            callbackPool.execute(() -> {
+                try { cb.onError(code, msg); }
+                catch (VirtualMachineError e) { throw e; }
+                catch (Throwable e) {
+                    FileLog.e("FlashSupabaseClient error callback http=" + code);
+                    FileLog.e(e);
+                }
+            });
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
         }
     }
@@ -105,10 +121,25 @@ public final class FlashSupabaseClient {
     }
 
     private static FlashSupabaseClient instance;
-    // 8: startup fires dialogs+profile+stories+gifts+presence in
-    // parallel; 4 threads serialised them behind each other (and
-    // behind any slow upload) on every reopen.
-    private final ExecutorService pool = Executors.newFixedThreadPool(8);
+    // 12 network threads: startup + screen-open waves (dialogs,
+    // profile, stories, gifts, presence, emoji) fire in parallel;
+    // fewer threads serialised them behind each other (and behind
+    // any slow request) on every reopen/screen entry, which read
+    // as "internet off" while the server answered in ~1-50 ms.
+    private final ExecutorService pool = Executors.newFixedThreadPool(12);
+    // Callbacks (JSON->TL mapping, DB merges) used to run ON the
+    // network pool, so heavy mapping starved new requests of
+    // threads. They now run on their own pool; callbacks were
+    // already concurrent/unordered on the shared pool, so no
+    // ordering contract changes.
+    private final ExecutorService callbackPool =
+            Executors.newFixedThreadPool(8);
+    // In-flight identical GETs (same URL+auth) coalesce: several
+    // original surfaces ask for the same rows at once on screen
+    // entry; one round trip now answers all of them.
+    private final java.util.concurrent.ConcurrentHashMap<String,
+            java.util.List<Callback<JSONArray>>> inFlightGets =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private final FlashSessionStore store;
     private volatile String accessToken;
     private volatile String refreshToken;
@@ -249,6 +280,48 @@ public final class FlashSupabaseClient {
 
     private void requestArray(String method, String url, JSONObject body, boolean auth,
                               Callback<JSONArray> callback, boolean retried) {
+        // Coalesce identical in-flight GETs (select() only; RPCs are
+        // POST and never deduped). Waiters get the same parsed rows;
+        // callers treat select results as read-only.
+        final String dedupKey = "GET".equals(method) && body == null
+                && callback != null && !retried
+                ? url + "|" + auth + "|" + accessToken : null;
+        if (dedupKey != null) {
+            synchronized (inFlightGets) {
+                java.util.List<Callback<JSONArray>> waiters =
+                        inFlightGets.get(dedupKey);
+                if (waiters != null) {
+                    waiters.add(callback);
+                    return;
+                }
+                java.util.List<Callback<JSONArray>> first =
+                        new java.util.ArrayList<>();
+                first.add(callback);
+                inFlightGets.put(dedupKey, first);
+            }
+            final Callback<JSONArray> original = callback;
+            callback = new Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    for (Callback<JSONArray> waiter
+                            : drainDedup(dedupKey, original)) {
+                        // Deep copy per waiter: some callers mutate
+                        // row JSON (media kind heals etc.).
+                        JSONArray copy = rows;
+                        try {
+                            copy = new JSONArray(rows.toString());
+                        } catch (Exception ignored) {}
+                        safeSuccess(waiter, copy);
+                    }
+                }
+                @Override public void onError(int code, String msg) {
+                    for (Callback<JSONArray> waiter
+                            : drainDedup(dedupKey, original)) {
+                        safeError(waiter, code, msg);
+                    }
+                }
+            };
+        }
+        final Callback<JSONArray> effectiveCallback = callback;
         pool.execute(() -> {
             String sentToken = accessToken;
             try {
@@ -257,27 +330,40 @@ public final class FlashSupabaseClient {
                         "application/json", auth);
                 FlashConnection.onHttpReached();
                 if (text == null || text.isEmpty()) {
-                    safeSuccess(callback, new JSONArray());
+                    safeSuccess(effectiveCallback, new JSONArray());
                 } else {
                     String t = text.trim();
                     // PostgREST: table/RPC-table = array, composite RPC = object,
                     // scalar RPC (uuid/void) = JSON string/number. Wrap non-arrays.
-                    safeSuccess(callback, stripNulls(t.startsWith("[") ? new JSONArray(t)
+                    safeSuccess(effectiveCallback, stripNulls(t.startsWith("[") ? new JSONArray(t)
                             : new JSONArray().put(t.startsWith("{") ? new JSONObject(t) : t)));
                 }
             } catch (HttpError e) {
                 reportHttp(e.code);
                 if (auth && e.code == 401 && !retried
                         && refreshToken != null && refreshOnce(sentToken)) {
-                    requestArray(method, url, body, true, callback, true);
+                    requestArray(method, url, body, true, effectiveCallback, true);
                 } else {
-                    safeError(callback, e.code, e.getMessage());
+                    safeError(effectiveCallback, e.code, e.getMessage());
                 }
             } catch (Exception e) {
                 FlashConnection.onTransportFailure();
-                safeError(callback, -1, String.valueOf(e.getMessage()));
+                safeError(effectiveCallback, -1, String.valueOf(e.getMessage()));
             }
         });
+    }
+
+    private java.util.List<Callback<JSONArray>> drainDedup(
+            String key, Callback<JSONArray> fallback) {
+        java.util.List<Callback<JSONArray>> waiters;
+        synchronized (inFlightGets) {
+            waiters = inFlightGets.remove(key);
+        }
+        if (waiters == null || waiters.isEmpty()) {
+            waiters = new java.util.ArrayList<>();
+            waiters.add(fallback);
+        }
+        return waiters;
     }
 
     static final class HttpError extends Exception {
@@ -294,8 +380,8 @@ public final class FlashSupabaseClient {
         // and retries, instead of a 15 s + 30 s silent stall per
         // request on mobile data. Keep-alive reuses the TLS session
         // across the parallel startup requests.
-        conn.setConnectTimeout(8000);
-        conn.setReadTimeout(20000);
+        conn.setConnectTimeout(6000);
+        conn.setReadTimeout(15000);
         conn.setRequestProperty("Connection", "keep-alive");
         conn.setRequestProperty("Accept-Encoding", "gzip");
         // External media (searched GIFs) must not receive our Supabase
@@ -452,8 +538,9 @@ public final class FlashSupabaseClient {
             throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setRequestMethod(method);
-        conn.setConnectTimeout(20000);
+        conn.setConnectTimeout(10000);
         conn.setReadTimeout(120000);
+        conn.setRequestProperty("Connection", "keep-alive");
         if (auth || url.startsWith(FlashServerConfig.STORAGE_URL)
                 || url.startsWith(FlashServerConfig.SUPABASE_URL)) {
             conn.setRequestProperty("apikey",
@@ -501,8 +588,10 @@ public final class FlashSupabaseClient {
                         + (onConflict == null ? "" : "?on_conflict=" + onConflict);
                 HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
                 conn.setRequestMethod("POST");
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(30000);
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(15000);
+                conn.setRequestProperty("Connection", "keep-alive");
+                conn.setRequestProperty("Accept-Encoding", "gzip");
                 conn.setRequestProperty("apikey", FlashServerConfig.SUPABASE_PUBLISHABLE_KEY);
                 conn.setRequestProperty("Authorization", "Bearer "
                         + (accessToken != null ? accessToken
@@ -517,6 +606,10 @@ public final class FlashSupabaseClient {
                 int code = conn.getResponseCode();
                 InputStream in = code >= 200 && code < 300
                         ? conn.getInputStream() : conn.getErrorStream();
+                if (in != null && "gzip".equalsIgnoreCase(
+                        conn.getContentEncoding())) {
+                    in = new java.util.zip.GZIPInputStream(in);
+                }
                 StringBuilder sb = new StringBuilder();
                 if (in != null) {
                     try (BufferedReader r = new BufferedReader(
@@ -562,6 +655,7 @@ public final class FlashSupabaseClient {
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, false, callback);
     }
 }
+
 
 
 

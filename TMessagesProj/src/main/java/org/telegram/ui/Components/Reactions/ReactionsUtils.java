@@ -159,11 +159,19 @@ public class ReactionsUtils {
     }
 
     public static void addReactionToEditText(TLRPC.TL_availableReaction availableReaction, HashMap<Long, AnimatedEmojiSpan> selectedEmojis, List<Long> selectedEmojisIds, Editable editText, SelectAnimatedEmojiDialog selectAnimatedEmojiDialog, Paint.FontMetricsInt fontMetricsInt) {
+        if (availableReaction == null || availableReaction.activate_animation == null) {
+            return;
+        }
         long id = availableReaction.activate_animation.id;
         AnimatedEmojiSpan span = createAnimatedEmojiSpan(availableReaction.activate_animation, id, fontMetricsInt);
         if (!hasAnimation(availableReaction)) {
+            // Standard reaction, no animation document on our
+            // server: draw the bundled standard emoji. Do NOT set
+            // span.standard: upstream that flag means "lottie
+            // document span" and forces STANDARD_LOTTIE_FRAME,
+            // which loads the TL_documentEmpty as a file (blank
+            // spans in the editor, image-loader crash on entry).
             span.emoji = availableReaction.reaction;
-            span.standard = true;
             span.cacheType = AnimatedEmojiDrawable.CACHE_TYPE_STANDARD_EMOJI;
         }
         selectedEmojis.put(id, span);
@@ -236,3 +244,4 @@ public class ReactionsUtils {
         }
     }
 }
+

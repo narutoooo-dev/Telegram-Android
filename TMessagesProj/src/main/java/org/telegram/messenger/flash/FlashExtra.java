@@ -915,7 +915,11 @@ final class FlashExtra {
             res.call_packet_timeout_ms = 10000;
             res.me_url_prefix = FlashBridge.profileLinkBase();
             res.autoupdate_url_prefix = FlashBridge.profileLinkBase();
-            res.gif_search_username = null;
+            // Original GIF tab searches via the @gif inline bot;
+            // null here disabled search/trending entirely. Our
+            // server seeds that system bot and answers from the
+            // gif_catalog table (FlashEconomy.gifCatalogResults).
+            res.gif_search_username = "gif";
             res.venue_search_username = null;
             res.img_search_username = null;
             res.static_maps_provider = "telegram";
@@ -1065,18 +1069,99 @@ final class FlashExtra {
 
     interface JsonCallback { void onJson(JSONObject json); }
 
+    // Whole-row settings cache (speed round 2): every getSettings
+    // used to be a full user_settings select=* round trip, and a
+    // settings/profile screen fires a dozen of them (themes,
+    // notify, privacy, business, feed...) sequentially. One fetch
+    // now serves every section for 30 s, coalesced in flight, and
+    // flash_bootstrap seeds it at startup. Callers get a deep copy:
+    // mutateSettings edits the object it receives, and that must
+    // never pollute the cache before the save lands. Writes update
+    // the cached section on success; realtime user_settings and
+    // logout invalidate. getSettingsStrict (merge-before-save)
+    // deliberately stays a fresh network read.
+    private static final long SETTINGS_TTL_MS = 30_000L;
+    private static volatile JSONObject settingsRowCache;
+    private static volatile long settingsRowCacheAt;
+    private static volatile String settingsRowOwner;
+    private static boolean settingsInFlight;
+    private static final java.util.List<java.util.AbstractMap.SimpleEntry<
+            String, JsonCallback>> settingsWaiters =
+            new java.util.ArrayList<>();
+
+    static void seedSettingsCache(JSONObject row) {
+        if (row == null) return;
+        settingsRowCache = row;
+        settingsRowCacheAt = System.currentTimeMillis();
+        settingsRowOwner = FlashBridge.client().getUserId();
+    }
+
+    static void invalidateSettingsCache() {
+        settingsRowCache = null;
+        settingsRowCacheAt = 0;
+        settingsRowOwner = null;
+    }
+
+    private static JSONObject settingsSectionCopy(JSONObject row,
+                                                  String section) {
+        JSONObject json = row == null ? null : row.optJSONObject(section);
+        if (json == null) return new JSONObject();
+        try { return new JSONObject(json.toString()); }
+        catch (Exception e) { return new JSONObject(); }
+    }
+
+    private static void finishSettings(JSONObject row, boolean error) {
+        java.util.List<java.util.AbstractMap.SimpleEntry<String, JsonCallback>>
+                waiters;
+        synchronized (FlashExtra.class) {
+            if (!error) {
+                settingsRowCache = row;
+                settingsRowCacheAt = System.currentTimeMillis();
+                settingsRowOwner = FlashBridge.client().getUserId();
+            }
+            settingsInFlight = false;
+            waiters = new java.util.ArrayList<>(settingsWaiters);
+            settingsWaiters.clear();
+        }
+        for (java.util.AbstractMap.SimpleEntry<String, JsonCallback> waiter
+                : waiters) {
+            try {
+                waiter.getValue().onJson(error ? new JSONObject()
+                        : settingsSectionCopy(row, waiter.getKey()));
+            } catch (Throwable ignored) {}
+        }
+    }
+
     static void getSettings(String section, JsonCallback callback) {
         String me = FlashBridge.client().getUserId();
         if (me == null) { callback.onJson(new JSONObject()); return; }
+        JSONObject cached = settingsRowCache;
+        if (cached != null && me.equals(settingsRowOwner)
+                && System.currentTimeMillis() - settingsRowCacheAt
+                        < SETTINGS_TTL_MS) {
+            callback.onJson(settingsSectionCopy(cached, section));
+            return;
+        }
+        synchronized (FlashExtra.class) {
+            if (settingsInFlight) {
+                settingsWaiters.add(new java.util.AbstractMap
+                        .SimpleEntry<>(section, callback));
+                return;
+            }
+            settingsInFlight = true;
+            settingsWaiters.add(new java.util.AbstractMap
+                    .SimpleEntry<>(section, callback));
+        }
         FlashBridge.client().select("user_settings", "user_id=eq." + me + "&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
-                        JSONObject row = rows.length() > 0 ? rows.optJSONObject(0) : null;
-                        JSONObject json = row == null ? null : row.optJSONObject(section);
-                        callback.onJson(json == null ? new JSONObject() : json);
+                        JSONObject row = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        finishSettings(row == null
+                                ? new JSONObject() : row, false);
                     }
                     @Override public void onError(int code, String msg) {
-                        callback.onJson(new JSONObject());
+                        finishSettings(null, true);
                     }
                 });
     }
@@ -1137,7 +1222,18 @@ final class FlashExtra {
             JSONObject row = new JSONObject().put("user_id", me).put(section, json);
             FlashBridge.client().upsert("user_settings", "user_id", row,
                     new FlashSupabaseClient.Callback<JSONArray>() {
-                        @Override public void onSuccess(JSONArray rows) { done.run(); }
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject cached = settingsRowCache;
+                            if (cached != null && me.equals(settingsRowOwner)) {
+                                try {
+                                    cached.put(section, new JSONObject(
+                                            json.toString()));
+                                    settingsRowCacheAt =
+                                            System.currentTimeMillis();
+                                } catch (Exception ignored) {}
+                            }
+                            done.run();
+                        }
                         @Override public void onError(int code, String msg) {
                             FlashBridge.err(cb, 500, "FLASH_ERROR");
                         }
@@ -1199,6 +1295,34 @@ final class FlashExtra {
             FlashBridge.err(cb, 400, "USER_ID_INVALID");
             return;
         }
+        // Parallel prefetch (speed round 2): profile open used to
+        // chain profiles -> phones -> theme -> share-theme ->
+        // business -> notify -> gift-count, up to 7 sequential
+        // round trips before first paint. Phones and gift-count do
+        // not depend on the profile row, so they fire NOW alongside
+        // it; theme/notify/business read the settings cache; only
+        // share-theme remains a chained read. The gate answers
+        // exactly once when prefetch + main chain both land.
+        final boolean selfPrefetch = userId.equals(
+                FlashBridge.client().getUserId());
+        final TLRPC.TL_userFull giftHolder = new TLRPC.TL_userFull();
+        final Object[] fullHolder = new Object[2];
+        final java.util.concurrent.atomic.AtomicInteger gatePending =
+                new java.util.concurrent.atomic.AtomicInteger(3);
+        final Runnable gate = () -> {
+            if (gatePending.decrementAndGet() > 0) return;
+            TLRPC.TL_users_userFull res =
+                    (TLRPC.TL_users_userFull) fullHolder[0];
+            TLRPC.TL_userFull full = (TLRPC.TL_userFull) fullHolder[1];
+            if (res == null || full == null) return;
+            full.stargifts_count = giftHolder.stargifts_count;
+            if (full.stargifts_count > 0) full.flags2 |= 1 << 8;
+            FlashBridge.ok(cb, res);
+        };
+        ArrayList<String> prefetchIds = new ArrayList<>();
+        prefetchIds.add(userId);
+        FlashBridge.loadVisiblePhones(prefetchIds, gate);
+        applyGiftCount(giftHolder, userId, selfPrefetch, gate);
         // Scrubbed server read (v48): direct profiles select showed
         // photo/bio/birthday to every second account regardless of
         // the owner's privacy settings.
@@ -1340,7 +1464,9 @@ final class FlashExtra {
                                                             full.notify_settings.stories_hide_sender =
                                                                 value.optBoolean("stories_hide_sender", false);
                                                         }
-                                                        applyGiftCount(full, userId, self, () -> FlashBridge.ok(cb, res));
+                                                        fullHolder[0] = res;
+                                                        fullHolder[1] = full;
+                                                        gate.run();
                                                     });
                                                 });
                                             }));
@@ -2463,11 +2589,35 @@ final class FlashExtra {
         return message.peer_id.user_id;
     }
 
+    // First-page news cache (speed round 2): reopening News
+    // refetched get_news_feed every time (15 ms server, full RTT
+    // + payload). First page per mode/filter serves from cache
+    // for 60 s; explicit refresh, paging and search always hit
+    // the server, and realtime feed posts still merge live.
+    private static final java.util.concurrent.ConcurrentHashMap<String,
+            Object[]> newsCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     private static void newsFeed(String mode, String query, int limit,
                                  Integer before, String beforeId,
                                  boolean refresh, Boolean excludeArchive,
                                  JSONArray filterIds, int addOffset,
                                  NewsCallback callback, RequestDelegate cb) {
+        final String newsKey = !refresh && addOffset == 0
+                && (query == null || query.isEmpty())
+                && (before == null || before <= 0)
+                && (beforeId == null || beforeId.isEmpty())
+                ? mode + "|" + limit + "|" + excludeArchive + "|"
+                        + (filterIds == null ? "" : filterIds.toString())
+                : null;
+        if (newsKey != null) {
+            Object[] hit = newsCache.get(newsKey);
+            if (hit != null && System.currentTimeMillis()
+                    - (Long) hit[1] < 60_000L) {
+                callback.onItems((JSONArray) hit[0]);
+                return;
+            }
+        }
         try {
             JSONObject args = new JSONObject()
                     .put("p_mode", mode)
@@ -2508,8 +2658,13 @@ final class FlashExtra {
                                     items = new JSONArray();
                                 }
                             }
-                            callback.onItems(items == null
-                                    ? new JSONArray() : items);
+                            JSONArray result = items == null
+                                    ? new JSONArray() : items;
+                            if (newsKey != null) {
+                                newsCache.put(newsKey, new Object[]{
+                                        result, System.currentTimeMillis()});
+                            }
+                            callback.onItems(result);
                         }
                         @Override public void onError(int code, String msg) {
                             // A failed load is an error in the original
@@ -2836,6 +2991,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 

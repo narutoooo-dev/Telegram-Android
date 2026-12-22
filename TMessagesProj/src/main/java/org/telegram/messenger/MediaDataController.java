@@ -823,6 +823,10 @@ public class MediaDataController extends BaseController {
             AndroidUtilities.runOnUIThread(() -> {
                 preloadDefaultReactions();
                 NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.reactionsDidLoad);
+                // Edit screens observe the account center; posting
+                // only globally left an editor entered before the
+                // set loaded with a blank/custom-only list forever.
+                getNotificationCenter().postNotificationName(NotificationCenter.reactionsDidLoad);
             });
         }
 
@@ -10474,3 +10478,4 @@ public class MediaDataController extends BaseController {
         });
     }
 }
+

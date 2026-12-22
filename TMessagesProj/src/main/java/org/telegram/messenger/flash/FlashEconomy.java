@@ -2,6 +2,9 @@ package org.telegram.messenger.flash;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.telegram.messenger.FileLoader;
+import org.telegram.messenger.ImageLocation;
+import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -356,28 +359,138 @@ final class FlashEconomy {
      * animation_url is a public content-bucket URL (gifts/<slug>.tgs);
      * FlashFiles turns bucket/path into the file_reference the original
      * downloader + RLottie renderer already understand.
+     *
+     * Gift-artwork fix (2026-12-22): the catalog PNG (preview_url /
+     * media_url, gifts/<slug>.png) is attached as the document thumb.
+     * Without thumbs every original gift cell (profile grid, catalog,
+     * send sheet, resale, chat tile) painted only the backdrop until
+     * the .tgs finished downloading through the file pool -- blank
+     * coloured cards, artwork appearing only after opening detail.
+     * With the thumb the real artwork paints instantly from the same
+     * original cell while the animation loads / from cache after.
+     * A gift with only a PNG (no animation) uses it as the sticker
+     * document itself instead of an empty document.
      */
-    private static TLRPC.Document giftDocument(JSONObject row) {
-        String url = row.optString("animation_url", "");
-        if (url.isEmpty() || "null".equals(url)) {
-            url = row.optString("media_url", "");
+    // Package-private: FlashThemes resolves worn/apply-style gift
+    // document ids (getCustomEmojiDocuments) through the same mapping.
+    static TLRPC.Document giftDocument(JSONObject row) {
+        if (row == null) return emptyDocument();
+        String[] anim = storageParts(row.optString("animation_url", ""));
+        String[] thumb = storageParts(row.optString("preview_url", ""));
+        if (thumb == null) {
+            thumb = storageParts(row.optString("media_url", ""));
         }
-        String marker = "/storage/v1/object/public/";
-        int at = url.indexOf(marker);
-        if (at < 0) return emptyDocument();
-        String rest = url.substring(at + marker.length());
-        int slash = rest.indexOf('/');
-        if (slash <= 0) return emptyDocument();
-        String bucket = rest.substring(0, slash);
-        String path = rest.substring(slash + 1);
+        if (thumb == null && anim != null
+                && (anim[1].endsWith(".tgs")
+                    || anim[1].endsWith(".json"))) {
+            // Old chat gift snapshots carry only animation_url; the
+            // catalog PNG sits beside it (gifts/<slug>.png).
+            thumb = new String[]{anim[0], anim[1].substring(0,
+                    anim[1].lastIndexOf('.')) + ".png"};
+        }
+        if (anim == null) anim = thumb;
+        if (anim == null) return emptyDocument();
+        String bucket = anim[0];
+        String path = anim[1];
         String name = path.substring(path.lastIndexOf('/') + 1);
         String mime = FlashFiles.mime(name,
                 "tgs".equals(row.optString("animation_type", ""))
                         ? "application/x-tgsticker" : "");
+        long size = row.optLong("animation_size", 0);
+        if (!name.endsWith(".tgs") && !name.endsWith(".json")) size = 0;
         JSONObject media = FlashFiles.mediaJson(bucket, path, mime,
-                512, 512, 0, row.optLong("animation_size", 0), name, "sticker");
+                512, 512, 0, size, name, "sticker");
+        if (thumb != null && !thumb[1].equals(path)) {
+            try {
+                media.put("thumb_bucket", thumb[0])
+                        .put("thumb_path", thumb[1])
+                        .put("thumb_mime", "image/png")
+                        .put("thumb_width", 512)
+                        .put("thumb_height", 512)
+                        .put("thumb_size_bytes",
+                                Math.max(1, row.optLong(
+                                        "preview_size", 10240)));
+            } catch (Exception ignored) {}
+        }
         TLRPC.TL_document document = FlashFiles.document(media);
         return document != null ? document : emptyDocument();
+    }
+
+    /** Public storage URL -> {bucket, path}, or null. */
+    static String[] storageParts(String url) {
+        if (url == null || url.isEmpty() || "null".equals(url)) return null;
+        String marker = "/storage/v1/object/public/";
+        int at = url.indexOf(marker);
+        if (at < 0) return null;
+        String rest = url.substring(at + marker.length());
+        int query = rest.indexOf('?');
+        if (query >= 0) rest = rest.substring(0, query);
+        int slash = rest.indexOf('/');
+        if (slash <= 0 || slash == rest.length() - 1) return null;
+        return new String[]{rest.substring(0, slash),
+                rest.substring(slash + 1)};
+    }
+
+    // Gift artwork already asked of FileLoader this process, by
+    // document id + thumb location id, so grid/catalog/detail/chat
+    // re-opens paint from the on-disk cache instead of re-queueing.
+    private static final java.util.Set<Long> giftArtworkPrefetched =
+            java.util.Collections.newSetFromMap(
+                    new java.util.concurrent.ConcurrentHashMap<>());
+
+    /**
+     * Warm the original file cache for gift artwork (animation +
+     * PNG thumb) as soon as catalog/owned rows land -- bootstrap
+     * gifts home, catalog, profile grid, resale -- so the first
+     * paint is the real artwork, never a blank backdrop card.
+     * Low priority: visible cells still jump the queue, and
+     * FileLoader dedupes by file name against cell downloads.
+     */
+    static void prefetchGiftArtwork(JSONArray catalogRows,
+                                    JSONArray ownedRows) {
+        try {
+            FileLoader loader = FileLoader.getInstance(
+                    UserConfig.selectedAccount);
+            if (catalogRows != null) {
+                for (int i = 0; i < catalogRows.length(); i++) {
+                    JSONObject row = catalogRows.optJSONObject(i);
+                    if (row != null) prefetchGiftDocument(loader,
+                            giftDocument(row));
+                }
+            }
+            if (ownedRows != null) {
+                for (int i = 0; i < ownedRows.length(); i++) {
+                    JSONObject row = ownedRows.optJSONObject(i);
+                    JSONObject catalog = row == null ? null
+                            : row.optJSONObject("gifts_catalog");
+                    if (catalog != null) prefetchGiftDocument(loader,
+                            giftDocument(catalog));
+                }
+            }
+        } catch (Throwable ignored) {
+            // Prefetch is best-effort; cells load on demand as before.
+        }
+    }
+
+    private static void prefetchGiftDocument(FileLoader loader,
+                                             TLRPC.Document document) {
+        if (document == null || document.id == 0) return;
+        if (giftArtworkPrefetched.add(document.id)) {
+            loader.loadFile(document, "flash-gift-prefetch",
+                    FileLoader.PRIORITY_LOW, 1);
+        }
+        if (document.thumbs != null) {
+            for (TLRPC.PhotoSize thumb : document.thumbs) {
+                ImageLocation location = ImageLocation.getForDocument(
+                        thumb, document);
+                if (location != null && location.location != null
+                        && giftArtworkPrefetched.add(
+                                -location.location.volume_id)) {
+                    loader.loadFile(location, "flash-gift-prefetch",
+                            "png", FileLoader.PRIORITY_LOW, 1);
+                }
+            }
+        }
     }
 
     private static TLRPC.TL_documentEmpty emptyDocument() {
@@ -386,38 +499,91 @@ final class FlashEconomy {
         return document;
     }
 
+    // Gift store cache (speed round 2): catalog + resale lots are
+    // independent reads that used to chain sequentially on every
+    // gift-sheet open, and the hash check happened only after
+    // both fetches. Parallel wave + 20 s cache/coalesce now;
+    // Admin publish/price edits appear within 20 s (or instantly
+    // on a fresh process), resale changes likewise.
+    private static volatile JSONArray[] starGiftsCache;
+    private static volatile long starGiftsCacheAt;
+    private static boolean starGiftsInFlight;
+    private static final java.util.List<Object[]> starGiftsWaiters =
+            new java.util.ArrayList<>();
+
     private static void starGifts(int clientHash, RequestDelegate cb) {
-        // Catalog is read from our server every time the original gift
-        // sheet opens, so Admin publish/stop-sale/price edits and new
-        // seeded gifts appear without an app update.
+        JSONArray[] cached = starGiftsCache;
+        if (cached != null && System.currentTimeMillis()
+                - starGiftsCacheAt < 20_000L) {
+            buildStarGifts(cached[0], cached[1], clientHash, cb);
+            return;
+        }
+        synchronized (FlashEconomy.class) {
+            if (starGiftsInFlight) {
+                starGiftsWaiters.add(new Object[]{clientHash, cb});
+                return;
+            }
+            starGiftsInFlight = true;
+            starGiftsWaiters.add(new Object[]{clientHash, cb});
+        }
+        final JSONArray[] rowsHolder = new JSONArray[1];
+        final JSONArray[] lotsHolder = new JSONArray[1];
+        java.util.concurrent.atomic.AtomicInteger pending =
+                new java.util.concurrent.atomic.AtomicInteger(2);
+        Runnable join = () -> {
+            if (pending.decrementAndGet() > 0) return;
+            java.util.List<Object[]> waiters;
+            synchronized (FlashEconomy.class) {
+                if (rowsHolder[0] != null) {
+                    starGiftsCache = new JSONArray[]{
+                            rowsHolder[0],
+                            lotsHolder[0] == null
+                                    ? new JSONArray() : lotsHolder[0]};
+                    starGiftsCacheAt = System.currentTimeMillis();
+                }
+                starGiftsInFlight = false;
+                waiters = new java.util.ArrayList<>(starGiftsWaiters);
+                starGiftsWaiters.clear();
+            }
+            for (Object[] waiter : waiters) {
+                int hash = (Integer) waiter[0];
+                RequestDelegate waiterCb = (RequestDelegate) waiter[1];
+                if (rowsHolder[0] == null) {
+                    TL_stars.TL_starGifts res = new TL_stars.TL_starGifts();
+                    res.hash = 1;
+                    FlashBridge.ok(waiterCb, res);
+                } else {
+                    buildStarGifts(rowsHolder[0],
+                            lotsHolder[0] == null
+                                    ? new JSONArray() : lotsHolder[0],
+                            hash, waiterCb);
+                }
+            }
+        };
         FlashBridge.client().select("gifts_catalog",
                 "is_active=eq.true&select=*&order=stars_price.asc",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
-                        // Resale lots per catalog gift (market entry +
-                        // minimum price on the store tile).
-                        FlashBridge.client().select("gift_ownership",
-                                "status=eq.owned&resale_stars=not.is.null"
-                                        + "&serial_number=not.is.null"
-                                        + "&select=gift_id,resale_stars"
-                                        + "&limit=1000",
-                                new FlashSupabaseClient.Callback<JSONArray>() {
-                                    @Override public void onSuccess(
-                                            JSONArray lots) {
-                                        buildStarGifts(rows, lots,
-                                                clientHash, cb);
-                                    }
-                                    @Override public void onError(
-                                            int code, String msg) {
-                                        buildStarGifts(rows, new JSONArray(),
-                                                clientHash, cb);
-                                    }
-                                });
+                        rowsHolder[0] = rows;
+                        join.run();
                     }
                     @Override public void onError(int code, String msg) {
-                        TL_stars.TL_starGifts res = new TL_stars.TL_starGifts();
-                        res.hash = 1;
-                        FlashBridge.ok(cb, res);
+                        join.run();
+                    }
+                });
+        FlashBridge.client().select("gift_ownership",
+                "status=eq.owned&resale_stars=not.is.null"
+                        + "&serial_number=not.is.null"
+                        + "&select=gift_id,resale_stars"
+                        + "&limit=1000",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray lots) {
+                        lotsHolder[0] = lots;
+                        join.run();
+                    }
+                    @Override public void onError(int code, String msg) {
+                        lotsHolder[0] = new JSONArray();
+                        join.run();
                     }
                 });
     }
@@ -458,6 +624,7 @@ final class FlashEconomy {
                     + row.optLong("supply_minted", 0)
                     + (agg == null ? 0 : agg[0] * 31 + agg[1]);
         }
+        prefetchGiftArtwork(rows, null);
         res.hash = (int) (hash & 0x7fffffffL);
         if (clientHash != 0 && clientHash == res.hash) {
             FlashBridge.ok(cb, new TL_stars.TL_starGiftsNotModified());
@@ -490,6 +657,18 @@ final class FlashEconomy {
         }
         saved.saved_id = FlashBridge.longId(row.optString("id"));
         saved.flags |= 1 << 11; // saved_id present
+        // Gift-action identity fix (2026-12-22): the original detail
+        // sheet addresses a user-profile gift as
+        // TL_inputSavedStarGiftUser(msg_id = savedStarGift.msg_id).
+        // msg_id was never set, so Hide/Transfer/Convert/Delete/
+        // Upgrade from the profile grid resolved ownership null ->
+        // GIFT_NOT_FOUND ("This gift is not available right now.")
+        // for a gift the user plainly owns. Carry the ownership
+        // identity in msg_id (intId registers the reverse mapping);
+        // resolveOwnership checks gift_ownership before the chat
+        // service-message path, so both origins resolve.
+        saved.msg_id = FlashBridge.intId(row.optString("id"));
+        saved.flags |= 8; // msg_id present
         boolean hidden = row.optBoolean("name_hidden", false);
         saved.name_hidden = hidden;
         if (hidden) saved.flags |= 1;
@@ -707,6 +886,40 @@ final class FlashEconomy {
                 + "&select=*,gifts_catalog(*)"
                 + "&order=pinned_to_top.desc,pinned_order.asc.nullslast,"
                 + "created_at.desc&limit=200";
+        // Channel gift-notification opt-in fetched in parallel
+        // with the gifts themselves (was a chained third RTT).
+        final boolean[] chatNotify = new boolean[2];
+        final java.util.concurrent.atomic.AtomicInteger notifyPending =
+                new java.util.concurrent.atomic.AtomicInteger(
+                        chatPeer ? 1 : 0);
+        final Runnable[] finishHolder = new Runnable[1];
+        if (chatPeer) {
+            FlashBridge.client().select("chat_members",
+                    "chat_id=eq." + peer[1]
+                            + "&user_id=eq." + me
+                            + "&select=notify_settings",
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray members) {
+                            JSONObject member = members.length() > 0
+                                    ? members.optJSONObject(0) : null;
+                            JSONObject notify = member == null ? null
+                                    : member.optJSONObject("notify_settings");
+                            chatNotify[0] = true;
+                            chatNotify[1] = notify != null && notify
+                                    .optBoolean("star_gifts", false);
+                            if (notifyPending.decrementAndGet() <= 0
+                                    && finishHolder[0] != null) {
+                                finishHolder[0].run();
+                            }
+                        }
+                        @Override public void onError(int code, String msg) {
+                            if (notifyPending.decrementAndGet() <= 0
+                                    && finishHolder[0] != null) {
+                                finishHolder[0].run();
+                            }
+                        }
+                    });
+        }
         FlashBridge.client().select("gift_ownership", filter,
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
@@ -732,48 +945,38 @@ final class FlashEconomy {
                                             giftValue(b), giftValue(a)));
                         }
                         res.count = res.gifts.size();
+                        prefetchGiftArtwork(null, rows);
                         Runnable finish = () -> {
-                            if (!chatPeer) {
-                                FlashBridge.ok(cb, res);
+                            if (chatPeer && chatNotify[0]) {
+                                res.flags |= 2;
+                                res.chat_notifications_enabled =
+                                        chatNotify[1];
+                            }
+                            FlashBridge.ok(cb, res);
+                        };
+                        finishHolder[0] = () -> {
+                            // Re-enter through the same finish once
+                            // the parallel notify read lands.
+                            if (chatPeer && chatNotify[0]) {
+                                res.flags |= 2;
+                                res.chat_notifications_enabled =
+                                        chatNotify[1];
+                            }
+                            FlashBridge.ok(cb, res);
+                        };
+                        Runnable gatedFinish = () -> {
+                            if (notifyPending.get() > 0) {
+                                // finishHolder runs when notify lands.
                                 return;
                             }
-                            // Channel gift-notification opt-in state
-                            // for the original profile checkbox.
-                            FlashBridge.client().select("chat_members",
-                                    "chat_id=eq." + peer[1]
-                                            + "&user_id=eq." + me
-                                            + "&select=notify_settings",
-                                    new FlashSupabaseClient
-                                            .Callback<JSONArray>() {
-                                        @Override public void onSuccess(
-                                                JSONArray members) {
-                                            JSONObject member =
-                                                    members.length() > 0
-                                                    ? members.optJSONObject(0)
-                                                    : null;
-                                            JSONObject notify = member == null
-                                                    ? null : member
-                                                    .optJSONObject(
-                                                            "notify_settings");
-                                            res.flags |= 2;
-                                            res.chat_notifications_enabled =
-                                                    notify != null && notify
-                                                    .optBoolean("star_gifts",
-                                                            false);
-                                            FlashBridge.ok(cb, res);
-                                        }
-                                        @Override public void onError(
-                                                int code, String msg) {
-                                            FlashBridge.ok(cb, res);
-                                        }
-                                    });
+                            finish.run();
                         };
                         if (userIds.isEmpty()) {
-                            finish.run();
+                            gatedFinish.run();
                         } else {
                             FlashBridge.loadProfiles(userIds, users -> {
                                 res.users.addAll(users);
-                                finish.run();
+                                gatedFinish.run();
                             });
                         }
                     }
@@ -1010,6 +1213,7 @@ final class FlashEconomy {
                                 userIds.add(owner);
                             }
                         }
+                        prefetchGiftArtwork(null, rows);
                         res.count = res.gifts.size()
                                 + (rows.length() > pageFinal ? 1 : 0);
                         if (rows.length() > pageFinal) {
@@ -1283,21 +1487,25 @@ final class FlashEconomy {
             String messageUuid = FlashBridge.uuidForInt(
                     ((TL_stars.TL_inputSavedStarGiftUser) input).msg_id);
             if (messageUuid != null) {
-                FlashBridge.client().select("messages",
-                        "id=eq." + messageUuid + "&select=media",
+                // Profile-grid origin: msg_id carries the ownership
+                // uuid itself (see toSavedGift). Chat origin: msg_id
+                // is the gift service message, whose media carries
+                // ownership_id. Check ownership first, then message.
+                FlashBridge.client().select("gift_ownership",
+                        "id=eq." + messageUuid + "&select=id",
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
-                                JSONObject row = rows.length() > 0
-                                        ? rows.optJSONObject(0) : null;
-                                JSONObject media = row == null ? null
-                                        : row.optJSONObject("media");
-                                callback.run(media == null ? null
-                                        : media.optString(
-                                                "ownership_id", null));
+                                if (rows.length() > 0) {
+                                    callback.run(messageUuid);
+                                    return;
+                                }
+                                resolveOwnershipFromMessage(
+                                        messageUuid, callback);
                             }
                             @Override public void onError(int code,
                                                           String msg) {
-                                callback.run(null);
+                                resolveOwnershipFromMessage(
+                                        messageUuid, callback);
                             }
                         });
                 return;
@@ -1327,6 +1535,28 @@ final class FlashEconomy {
             }
         }
         callback.run(null);
+    }
+
+    /** Chat-origin gift: ownership uuid from the service message media. */
+    private static void resolveOwnershipFromMessage(String messageUuid,
+                                                    UuidCallback callback) {
+        FlashBridge.client().select("messages",
+                "id=eq." + messageUuid + "&select=media",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject row = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        JSONObject media = row == null ? null
+                                : row.optJSONObject("media");
+                        String own = media == null ? null
+                                : media.optString("ownership_id", null);
+                        callback.run(own == null || own.isEmpty()
+                                || "null".equals(own) ? null : own);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        callback.run(null);
+                    }
+                });
     }
 
     private static void resolveOwnerships(
@@ -2262,6 +2492,10 @@ final class FlashEconomy {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject bot = rows.length() > 0 ? rows.optJSONObject(0) : null;
                         String username = bot == null ? "" : bot.optString("username", "");
+                        if ("gif".equals(username)) {
+                            gifCatalogResults(req, botUuid, cb);
+                            return;
+                        }
                         if (username.isEmpty()) {
                             TLRPC.TL_messages_botResults empty =
                                     new TLRPC.TL_messages_botResults();
@@ -2338,11 +2572,39 @@ final class FlashEconomy {
                     String photoUrl = item.optString("photo_url", "");
                     String gifUrl = item.optString("gif_url", "");
                     String kind = "text";
+                    JSONObject snapshot = item.optJSONObject("media");
+                    if (snapshot != null
+                            && !snapshot.optString("path", "").isEmpty()) {
+                        // Catalog GIF: stored media snapshot keeps
+                        // bucket/path/mime/dims, so the sent row
+                        // types as GIF on every account (an
+                        // external-url-only row lost dims/type).
+                        kind = FlashFiles.effectiveKind(snapshot, "gif");
+                        media = new JSONObject(snapshot.toString());
+                        media.put("kind", kind);
+                        if (botId != null && !req.hide_via) {
+                            media.put("via_bot_id", botId);
+                        }
+                        if (markup != null) {
+                            media.put("reply_markup", markup);
+                        }
+                        FlashBridge.sendToChat(chatId, peer, text, kind,
+                                media, req.reply_to, null, req.silent,
+                                req.schedule_date, null, req.random_id,
+                                0, cb);
+                        return;
+                    }
                     if (!gifUrl.isEmpty()) {
                         kind = "gif";
+                        boolean mp4 = gifUrl.toLowerCase()
+                                .contains(".mp4");
                         media = FlashFiles.mediaJson("external", gifUrl,
-                                "image/gif", 0, 0, 0, 0, "", "gif");
+                                mp4 ? "video/mp4" : "image/gif",
+                                item.optInt("width", 320),
+                                item.optInt("height", 240), 0,
+                                item.optLong("size_bytes", 0), "", "gif");
                         media.put("external_url", gifUrl);
+                        media.put("animated", true);
                         if (botId != null && !req.hide_via) {
                             media.put("via_bot_id", botId);
                         }
@@ -2374,6 +2636,145 @@ final class FlashEconomy {
                 FlashBridge.err(cb, 400, "PEER_ID_INVALID");
             }
         });
+    }
+
+    /** @gif search/trending from our own gif_catalog (Admin-managed,
+     *  like sticker packs). Empty query = trending (uses_count).
+     *  Results are original TL_botInlineResult type=gif with a
+     *  WebDocument content/thumb, so EmojiView autoplay/mute/loop
+     *  and tap-to-send behave exactly as original. */
+    private static void gifCatalogResults(
+            TLRPC.TL_messages_getInlineBotResults req, String botUuid,
+            RequestDelegate cb) {
+        String q = req.query == null ? "" : req.query.trim();
+        int offset = 0;
+        try {
+            offset = Math.max(0, Integer.parseInt(
+                    req.offset == null ? "0" : req.offset));
+        } catch (Exception ignored) {}
+        StringBuilder query = new StringBuilder(
+                "is_active=eq.true&select=*&order=uses_count.desc,"
+                        + "created_at.desc&limit=50&offset=" + offset);
+        if (!q.isEmpty()) {
+            String needle = FlashExtra.encode(q);
+            query.append("&or=(title.ilike.*").append(needle)
+                    .append("*,tags.ilike.*").append(needle)
+                    .append("*,emoji.eq.").append(needle).append(")");
+        }
+        final int pageOffset = offset;
+        FlashBridge.client().select("gif_catalog", query.toString(),
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        TLRPC.TL_messages_botResults res =
+                                new TLRPC.TL_messages_botResults();
+                        res.query_id = ("gif:" + q + ":" + pageOffset)
+                                .hashCode() & 0x7fffffffL;
+                        res.cache_time = 300;
+                        res.gallery = true;
+                        res.flags |= 1;
+                        for (int i = 0; i < rows.length(); i++) {
+                            JSONObject row = rows.optJSONObject(i);
+                            if (row == null) continue;
+                            String external = row.optString(
+                                    "external_url", "");
+                            String bucket = row.optString("bucket",
+                                    "content");
+                            String path = row.optString("path", "");
+                            String url = !external.isEmpty() ? external
+                                    : !path.isEmpty()
+                                            ? FlashServerConfig.STORAGE_URL
+                                                    + "/object/public/"
+                                                    + bucket + "/" + path
+                                            : "";
+                            if (url.isEmpty()) continue;
+                            String mime = row.optString("mime_type",
+                                    url.toLowerCase().contains(".mp4")
+                                            ? "video/mp4" : "image/gif");
+                            int w = Math.max(1, row.optInt("width", 320));
+                            int h = Math.max(1, row.optInt("height", 240));
+                            long size = row.optLong("size_bytes", 0);
+                            JSONObject media = !external.isEmpty()
+                                    && path.isEmpty()
+                                    ? FlashFiles.mediaJson("external",
+                                            external, mime, w, h, 0, size,
+                                            "", "gif")
+                                    : FlashFiles.mediaJson(bucket, path,
+                                            mime, w, h, 0, size, "", "gif");
+                            try {
+                                media.put("animated", true);
+                                if (!external.isEmpty()) {
+                                    media.put("external_url", external);
+                                }
+                                JSONObject cached = new JSONObject()
+                                        .put("id", row.optString("id"))
+                                        .put("type", "gif")
+                                        .put("bot_id", botUuid)
+                                        .put("media", media)
+                                        .put("gif_url", external);
+                                INLINE_RESULTS.put(res.query_id + ":"
+                                        + row.optString("id"), cached);
+                            } catch (Exception ignored) {}
+                            TLRPC.TL_botInlineResult result =
+                                    new TLRPC.TL_botInlineResult();
+                            result.id = row.optString("id");
+                            result.type = "gif";
+                            result.query_id = res.query_id;
+                            String title = row.optString("title", "");
+                            if (!title.isEmpty()) {
+                                result.title = title;
+                                result.flags |= 1 << 1;
+                            }
+                            TLRPC.TL_webDocument content =
+                                    new TLRPC.TL_webDocument();
+                            content.url = url;
+                            content.access_hash =
+                                    FlashFiles.stableId(url);
+                            content.size = (int) Math.min(
+                                    Integer.MAX_VALUE, Math.max(1, size));
+                            content.mime_type = mime;
+                            TLRPC.TL_documentAttributeAnimated animated =
+                                    new TLRPC.TL_documentAttributeAnimated();
+                            content.attributes.add(animated);
+                            TLRPC.TL_documentAttributeImageSize imageSize =
+                                    new TLRPC.TL_documentAttributeImageSize();
+                            imageSize.w = w;
+                            imageSize.h = h;
+                            content.attributes.add(imageSize);
+                            if (mime.startsWith("video/")) {
+                                TLRPC.TL_documentAttributeVideo video =
+                                        new TLRPC.TL_documentAttributeVideo();
+                                video.w = w;
+                                video.h = h;
+                                video.supports_streaming = true;
+                                content.attributes.add(video);
+                            }
+                            result.content = content;
+                            result.thumb = content;
+                            result.flags |= (1 << 4) | (1 << 5);
+                            TLRPC.TL_botInlineMessageMediaAuto send =
+                                    new TLRPC.TL_botInlineMessageMediaAuto();
+                            send.message = "";
+                            result.send_message = send;
+                            res.results.add(result);
+                        }
+                        if (rows.length() == 50) {
+                            res.next_offset =
+                                    String.valueOf(pageOffset + 50);
+                            res.flags |= 1 << 1;
+                        }
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        // Pre-v60 server / empty catalog: completed
+                        // empty page in original shape, never an
+                        // error banner in the GIF tab.
+                        TLRPC.TL_messages_botResults res =
+                                new TLRPC.TL_messages_botResults();
+                        res.query_id = 0;
+                        res.gallery = true;
+                        FlashBridge.ok(cb, res);
+                    }
+                });
     }
 
     /** Poll bot_inline_results briefly, map article results to original TL. */
@@ -2482,5 +2883,6 @@ final class FlashEconomy {
         FlashCalls.realtimeCall(record);
     }
 }
+
 
 

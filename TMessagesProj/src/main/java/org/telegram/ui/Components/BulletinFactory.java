@@ -229,6 +229,28 @@ public final class BulletinFactory {
                     ar = "هذه الهدية غير متاحة الآن.";
                     en = "This gift is not available right now.";
                     break;
+                case "COLLECTIBLE_INVALID":
+                case "STARGIFT_NOT_COLLECTIBLE":
+                    ar = "هذه الهدية ليست قابلة للجمع بعد. رقّها أولًا.";
+                    en = "This gift is not a collectible yet. Upgrade it first.";
+                    break;
+                case "STARGIFT_OWN_GIFT":
+                    ar = "لا يمكنك إرسال هذه الهدية إلى نفسك.";
+                    en = "You can't send this gift to yourself.";
+                    break;
+                case "STARGIFT_PIN_LIMIT":
+                    ar = "وصلت إلى حد الهدايا المثبتة.";
+                    en = "You've reached the pinned gifts limit.";
+                    break;
+                case "BALANCE_TOO_LOW":
+                    ar = "رصيد النجوم غير كافٍ.";
+                    en = "Not enough Stars balance.";
+                    break;
+                case "GIFT_ACTION_FAILED":
+                case "GIFT_ACTION_UNAVAILABLE":
+                    ar = "تعذر تنفيذ إجراء الهدية. حاول مرة أخرى.";
+                    en = "The gift action failed. Please try again.";
+                    break;
                 case "PAYMENT_NOT_CONFIGURED":
                 case "BOT_NOT_CONFIGURED":
                     ar = "هذه الميزة غير مفعّلة على الخادم بعد. حاول لاحقًا.";
@@ -1843,5 +1865,6 @@ public final class BulletinFactory {
         public Runnable onAction;
     }
 }
+
 
 

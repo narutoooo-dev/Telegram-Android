@@ -87,8 +87,9 @@ public class MainActivity extends Activity {
     private final Object refreshLock = new Object();
     private boolean sessionEnded;
     private LinearLayout root;
+    private boolean homeShownFromCache;
     private final java.util.concurrent.ExecutorService pool =
-            Executors.newFixedThreadPool(3);
+            Executors.newFixedThreadPool(8);
 
     interface Cb { void run(JSONArray rows, String error); }
 
@@ -143,7 +144,10 @@ public class MainActivity extends Activity {
                 // profile; verifyAdmin below still re-checks role
                 // and ban state on the server before any action can
                 // succeed (RLS/RPC are the real gate).
-                try { showHome(cachedMe); }
+                try {
+                    homeShownFromCache = true;
+                    showHome(cachedMe);
+                }
                 catch (Throwable e) {
                     if (e instanceof VirtualMachineError) {
                         throw (VirtualMachineError) e;
@@ -939,8 +943,10 @@ public class MainActivity extends Activity {
             try {
                 HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
                 conn.setRequestMethod(method);
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(30000);
+                conn.setConnectTimeout(6000);
+                conn.setRequestProperty("Connection", "keep-alive");
+                conn.setRequestProperty("Accept-Encoding", "gzip");
+                conn.setReadTimeout(15000);
                 conn.setRequestProperty("apikey", KEY);
                 conn.setRequestProperty("Authorization", "Bearer "
                         + (auth && token != null ? token : KEY));
@@ -955,6 +961,10 @@ public class MainActivity extends Activity {
                 int code = conn.getResponseCode();
                 InputStream in = code >= 200 && code < 300
                         ? conn.getInputStream() : conn.getErrorStream();
+                if (in != null && "gzip".equalsIgnoreCase(
+                        conn.getContentEncoding())) {
+                    in = new java.util.zip.GZIPInputStream(in);
+                }
                 StringBuilder sb = new StringBuilder();
                 if (in != null) {
                     try (BufferedReader r = new BufferedReader(
@@ -1008,8 +1018,10 @@ public class MainActivity extends Activity {
                         BASE + "/auth/v1/token?grant_type=refresh_token")
                         .openConnection();
                 conn.setRequestMethod("POST");
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(30000);
+                conn.setConnectTimeout(6000);
+                conn.setRequestProperty("Connection", "keep-alive");
+                conn.setRequestProperty("Accept-Encoding", "gzip");
+                conn.setReadTimeout(15000);
                 conn.setDoOutput(true);
                 conn.setRequestProperty("apikey", KEY);
                 conn.setRequestProperty("Authorization", "Bearer " + KEY);
@@ -1021,6 +1033,10 @@ public class MainActivity extends Activity {
                 int code = conn.getResponseCode();
                 InputStream in = code >= 200 && code < 300
                         ? conn.getInputStream() : conn.getErrorStream();
+                if (in != null && "gzip".equalsIgnoreCase(
+                        conn.getContentEncoding())) {
+                    in = new java.util.zip.GZIPInputStream(in);
+                }
                 StringBuilder sb = new StringBuilder();
                 if (in != null) {
                     try (BufferedReader r = new BufferedReader(
@@ -1223,7 +1239,13 @@ public class MainActivity extends Activity {
                         && !me.optBoolean("is_banned")) {
                     sessionEnded = false;
                     cacheAdminMe(me);
-                    showHome(me);
+                    // Cached-first home already painted (and its
+                    // admin_stats already fired): re-rendering the
+                    // whole home + refetching stats on verify made
+                    // Admin opening visibly restart. Only re-render
+                    // when there was no cached frame.
+                    if (!homeShownFromCache) showHome(me);
+                    homeShownFromCache = false;
                 } else if (error == null) {
                     endSession(me != null && me.optBoolean("is_banned")
                             ? "هذا الحساب محظور."
@@ -2617,38 +2639,95 @@ public class MainActivity extends Activity {
         mediaWrap.setGravity(Gravity.CENTER_HORIZONTAL);
         if (url.endsWith(".tgs") || url.endsWith(".json")) {
             // Animated gift artwork, same RLottie component as the app.
+            // Gift-artwork fix (2026-12-22): paint the catalog PNG
+            // immediately (never a blank preview while the .tgs
+            // downloads), validate the download, retry once, and
+            // keep the PNG if the animation cannot load.
+            android.widget.FrameLayout frame =
+                    new android.widget.FrameLayout(this);
+            BackupImageView still = new BackupImageView(this);
+            String stillUrl = giftThumb(g);
+            if (stillUrl.startsWith("http")
+                    && !stillUrl.endsWith(".tgs")) {
+                AvatarDrawable fallback = new AvatarDrawable();
+                fallback.setInfo(peerId(g.optString("id",
+                        g.optString("slug"))),
+                        g.optString("name", "هدية"), null);
+                still.setImage(stillUrl, "140_140", fallback);
+            }
+            frame.addView(still, LayoutHelper.createFrame(140, 140));
             RLottieImageView anim = new RLottieImageView(this);
             anim.setAutoRepeat(true);
-            // Download the .tgs/.json artwork to cache, then play it with the
-            // original RLottieDrawable exactly like animated gifts in the app.
+            frame.addView(anim, LayoutHelper.createFrame(140, 140));
+            mediaWrap.addView(frame,
+                    LayoutHelper.createLinear(140, 140));
             pool.execute(() -> {
-                try {
-                    java.io.File file = new java.io.File(getCacheDir(),
-                            "gift-" + Math.abs(url.hashCode()) + ".tgs");
-                    if (!file.exists() || file.length() == 0) {
-                        HttpURLConnection conn = (HttpURLConnection)
-                                new URL(url).openConnection();
-                        conn.setConnectTimeout(15000);
-                        conn.setReadTimeout(30000);
-                        try (InputStream in = conn.getInputStream();
-                             java.io.FileOutputStream out =
-                                     new java.io.FileOutputStream(file)) {
-                            byte[] buf = new byte[8192];
-                            int n;
-                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                java.io.File file = new java.io.File(getCacheDir(),
+                        "gift-" + Math.abs(url.hashCode()) + ".tgs");
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    try {
+                        if (!file.exists() || file.length() == 0) {
+                            HttpURLConnection conn = (HttpURLConnection)
+                                    new URL(url).openConnection();
+                            conn.setConnectTimeout(6000);
+                            conn.setRequestProperty("Connection", "keep-alive");
+                            // No Accept-Encoding: artwork bytes are
+                            // written to file verbatim.
+                            conn.setReadTimeout(30000);
+                            java.io.File tmp = new java.io.File(
+                                    getCacheDir(), file.getName() + ".tmp");
+                            try (InputStream in = conn.getInputStream();
+                                 java.io.FileOutputStream out =
+                                         new java.io.FileOutputStream(tmp)) {
+                                byte[] buf = new byte[8192];
+                                int n;
+                                while ((n = in.read(buf)) > 0) {
+                                    out.write(buf, 0, n);
+                                }
+                            }
+                            // A truncated download must not poison
+                            // the cache forever: only publish a
+                            // complete gzip (.tgs) / JSON payload.
+                            byte[] head = new byte[2];
+                            try (java.io.FileInputStream in =
+                                         new java.io.FileInputStream(tmp)) {
+                                if (in.read(head) != 2) {
+                                    throw new java.io.IOException("short");
+                                }
+                            }
+                            boolean gzip = (head[0] & 0xFF) == 0x1F
+                                    && (head[1] & 0xFF) == 0x8B;
+                            if (!gzip && head[0] != '{') {
+                                tmp.delete();
+                                throw new java.io.IOException("bad gift art");
+                            }
+                            if (!tmp.renameTo(file)) {
+                                tmp.delete();
+                                throw new java.io.IOException("cache");
+                            }
+                        }
+                        ui(() -> {
+                            try {
+                                anim.setAnimation(
+                                        new org.telegram.ui.Components.RLottieDrawable(
+                                                file, null,
+                                                AndroidUtilities.dp(140),
+                                                AndroidUtilities.dp(140),
+                                                null, true, null, 0, false));
+                                anim.playAnimation();
+                                still.setVisibility(View.GONE);
+                            } catch (Exception ignored) {
+                                // PNG preview stays visible.
+                            }
+                        });
+                        return;
+                    } catch (Exception e) {
+                        if (file.exists() && file.length() == 0) {
+                            file.delete();
                         }
                     }
-                    ui(() -> {
-                        try {
-                            anim.setAnimation(new org.telegram.ui.Components.RLottieDrawable(
-                                    file, null, AndroidUtilities.dp(140),
-                                    AndroidUtilities.dp(140), null, true, null, 0, false));
-                            anim.playAnimation();
-                        } catch (Exception ignored) {}
-                    });
-                } catch (Exception ignored) {}
+                }
             });
-            mediaWrap.addView(anim, LayoutHelper.createLinear(140, 140));
         } else {
             BackupImageView image = new BackupImageView(this);
             image.setRoundRadius(AndroidUtilities.dp(16));
@@ -4634,6 +4713,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 

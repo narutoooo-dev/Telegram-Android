@@ -47,6 +47,7 @@ public class ChatReactionsEditActivity extends BaseFragment implements Notificat
     private final long chatId;
 
     private List<String> chatReactions = new ArrayList<>();
+    private List<String> initialChatReactions = new ArrayList<>();
 
     private FrameLayout contentView;
     private RecyclerListView listView;
@@ -289,7 +290,16 @@ public class ChatReactionsEditActivity extends BaseFragment implements Notificat
     @Override
     public void onFragmentDestroy() {
         super.onFragmentDestroy();
-        getMessagesController().setChatReactions(chatId, selectedType, chatReactions);
+        // Save only a real change: destroying with no info
+        // (selectedType=-1) or untouched state used to overwrite
+        // the server setting (custom/special list, cap, paid)
+        // with an empty standard-only set on mere entry/exit.
+        if (selectedType != -1 && selectedType != startFromType) {
+            getMessagesController().setChatReactions(chatId, selectedType, chatReactions);
+        } else if (selectedType == SELECT_TYPE_SOME
+                && !chatReactions.equals(initialChatReactions)) {
+            getMessagesController().setChatReactions(chatId, selectedType, chatReactions);
+        }
         getNotificationCenter().removeObserver(this, NotificationCenter.reactionsDidLoad);
         getNotificationCenter().removeObserver(this, NotificationCenter.dialogDeleted);
     }
@@ -320,7 +330,7 @@ public class ChatReactionsEditActivity extends BaseFragment implements Notificat
                 }
                 startFromType = SELECT_TYPE_SOME;
             }
-
+            initialChatReactions = new ArrayList<>(chatReactions);
         }
     }
 

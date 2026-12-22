@@ -1375,19 +1375,19 @@ public class ChatEditActivity extends BaseFragment implements ImageUpdater.Image
             ThemeBind.selectorBackground(editIntroCell, Theme.getSelectorDrawable(false), null, ThemeBind.of(Theme.key_listSelector));
             editIntroCell.setTextAndIcon(getString(R.string.BotEditIntro), R.drawable.msg_log, true);
             infoContainer.addView(editIntroCell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-            editIntroCell.setOnClickListener(v -> Browser.openUrl(v.getContext(), "https://t.me/BotFather?start=" + getActiveUsername(currentUser) + "-intro"));
+            editIntroCell.setOnClickListener(v -> Browser.openUrl(v.getContext(), "https://flash.deltadev.me/BotFather?start=" + getActiveUsername(currentUser) + "-intro"));
 
             editCommandsCell = new TextCell(context);
             ThemeBind.selectorBackground(editCommandsCell, Theme.getSelectorDrawable(false), null, ThemeBind.of(Theme.key_listSelector));
             editCommandsCell.setTextAndIcon(getString(R.string.BotEditCommands), R.drawable.msg_media, true);
             infoContainer.addView(editCommandsCell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-            editCommandsCell.setOnClickListener(v -> Browser.openUrl(v.getContext(), "https://t.me/BotFather?start=" + getActiveUsername(currentUser) + "-commands"));
+            editCommandsCell.setOnClickListener(v -> Browser.openUrl(v.getContext(), "https://flash.deltadev.me/BotFather?start=" + getActiveUsername(currentUser) + "-commands"));
 
             changeBotSettingsCell = new TextCell(context);
             ThemeBind.selectorBackground(changeBotSettingsCell, Theme.getSelectorDrawable(false), null, ThemeBind.of(Theme.key_listSelector));
             changeBotSettingsCell.setTextAndIcon(getString(R.string.BotChangeSettings), R.drawable.msg_bot, true);
             infoContainer.addView(changeBotSettingsCell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-            changeBotSettingsCell.setOnClickListener(v -> Browser.openUrl(v.getContext(), "https://t.me/BotFather?start=" + getActiveUsername(currentUser)));
+            changeBotSettingsCell.setOnClickListener(v -> Browser.openUrl(v.getContext(), "https://flash.deltadev.me/BotFather?start=" + getActiveUsername(currentUser)));
         }
 
         if (currentChat != null) {
@@ -1409,7 +1409,7 @@ public class ChatEditActivity extends BaseFragment implements ImageUpdater.Image
                 span.setSpan(new ClickableSpan() {
                     @Override
                     public void onClick(@NonNull View widget) {
-                        Browser.openUrl(widget.getContext(), "https://t.me/BotFather");
+                        Browser.openUrl(widget.getContext(), "https://flash.deltadev.me/BotFather");
                     }
 
                     @Override
@@ -1657,7 +1657,7 @@ public class ChatEditActivity extends BaseFragment implements ImageUpdater.Image
 
             publicLinkCell.setTextAndValueAndIcon(getString(R.string.BotPublicLinks), LocaleController.formatString(R.string.BotPublicLinksCount, usernamesActive, currentUser.usernames.size()), R.drawable.msg_link2, true);
         } else {
-            publicLinkCell.setTextAndValueAndIcon(getString(R.string.BotPublicLink), "t.me/" + currentUser.username, R.drawable.msg_link2, true);
+            publicLinkCell.setTextAndValueAndIcon(getString(R.string.BotPublicLink), "flash.deltadev.me/" + currentUser.username, R.drawable.msg_link2, true);
         }
     }
 
@@ -2781,3 +2781,4 @@ public class ChatEditActivity extends BaseFragment implements ImageUpdater.Image
         keys.add(Theme.key_actionBarDefaultIcon);
     }
 }
+

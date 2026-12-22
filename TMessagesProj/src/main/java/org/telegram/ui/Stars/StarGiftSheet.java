@@ -6406,8 +6406,18 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
         }
         final boolean finalUpdatedInList = updatedInList;
         ConnectionsManager.getInstance(currentAccount).sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+            // Every terminal path clears loading (2026-12-22: an error
+            // here left the OK button spinning forever under the
+            // "not available" banner, and toggleShow's isLoading guard
+            // then blocked every retry).
+            button.setLoading(false);
             final BaseFragment lastFragment = LaunchActivity.getSafeLastFragment();
-            if (lastFragment == null) return;
+            if (lastFragment == null) {
+                if (err != null) {
+                    getBulletinFactory().showForError(err);
+                }
+                return;
+            }
             if (res instanceof TLRPC.TL_boolTrue) {
                 dismiss();
                 final long did = getDialogId();
@@ -7064,6 +7074,7 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
                 }
                 AndroidUtilities.runOnUIThread(() -> {
                     if (err != null || !(res instanceof TLRPC.Updates)) {
+                        button.setLoading(false);
                         getBulletinFactory()
                             .showForError(err);
                         return;
@@ -7087,6 +7098,7 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
             if (!s.balanceAvailable()) {
                 s.getBalance(() -> {
                     if (!s.balanceAvailable()) {
+                        button.setLoading(false);
                         getBulletinFactory()
                             .createSimpleBulletin(R.raw.error, formatString(R.string.UnknownErrorCode, "NO_BALANCE"))
                             .ignoreDetach()
@@ -7206,6 +7218,7 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
                         sheet.show();
                     });
                 } else {
+                    button.setLoading(false);
                     getBulletinFactory()
                         .showForError(err2);
                 }
@@ -12611,3 +12624,4 @@ public class StarGiftSheet extends BottomSheetWithRecyclerListView implements No
         }
     }
 }
+

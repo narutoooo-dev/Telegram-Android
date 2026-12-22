@@ -199,8 +199,13 @@ public final class FlashRealtimeTransport {
         if (!running || !reconnectScheduled.compareAndSet(false, true)) {
             return;
         }
-        int delay = backoffSeconds;
-        backoffSeconds = Math.min(backoffSeconds * 2, 30);
+        // Cap 15 s + jitter: a 30 s silent gap read as "internet
+        // off" after a network blip; foreground start() already
+        // reconnects immediately, this bounds the background case.
+        int delay = backoffSeconds
+                + java.util.concurrent.ThreadLocalRandom.current()
+                        .nextInt(2);
+        backoffSeconds = Math.min(backoffSeconds * 2, 15);
         try {
             reconnectFuture = scheduler.schedule(() -> {
                 reconnectScheduled.set(false);
@@ -355,6 +360,7 @@ public final class FlashRealtimeTransport {
         }
     }
 }
+
 
 
 

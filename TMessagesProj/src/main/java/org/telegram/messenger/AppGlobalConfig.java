@@ -327,7 +327,7 @@ public class AppGlobalConfig {
     public final ConfigInt introDescriptionLengthLimit = ConfigInt.builder().name("intro_description_length_limit").storageKey("introDescriptionLengthLimit").defaultValue(72).build(registry);
     public final ConfigInt businessChatLinksLimit = ConfigInt.builder().name("business_chat_links_limit").storageKey("businessChatLinksLimit").defaultValue(100).build(registry);
     public final ConfigBoolean newNoncontactPeersRequirePremiumWithoutOwnpremium = ConfigBoolean.builder().name("new_noncontact_peers_require_premium_without_ownpremium").storageKey("newNoncontactPeersRequirePremiumWithoutOwnpremium").build(registry);
-    public final ConfigString premiumManageSubscriptionUrl = ConfigString.builder().name("premium_manage_subscription_url").storageKey("premiumManageSubscriptionUrl").defaultValue(ApplicationLoader.isStandaloneBuild() ? "https://t.me/premiumbot?start=status" : "https://play.google.com/store/account/subscriptions?sku=telegram_premium&package=org.telegram.messenger").build(registry);
+    public final ConfigString premiumManageSubscriptionUrl = ConfigString.builder().name("premium_manage_subscription_url").storageKey("premiumManageSubscriptionUrl").defaultValue(ApplicationLoader.isStandaloneBuild() ? "https://flash.deltadev.me/premiumbot?start=status" : "https://play.google.com/store/account/subscriptions?sku=telegram_premium&package=org.telegram.messenger").build(registry);
     public final ConfigInt storiesPinnedToTopCountMax = ConfigInt.builder().name("stories_pinned_to_top_count_max").storageKey("storiesPinnedToTopCountMax").defaultValue(3).build(registry);
     public final ConfigLong starsRevenueWithdrawalMin = ConfigLong.builder().name("stars_revenue_withdrawal_min").storageKey("starsRevenueWithdrawalMin").defaultValue(1000).build(registry);
     public final ConfigLong starsPaidPostAmountMax = ConfigLong.builder().name("stars_paid_post_amount_max").storageKey("starsPaidPostAmountMax").defaultValue(10_000).build(registry);
@@ -367,7 +367,7 @@ public class AppGlobalConfig {
     public final ConfigInt factcheckLengthLimit = ConfigInt.builder().name("factcheck_length_limit").storageKey("factcheckLengthLimit").defaultValue(1024).ifAbsent(AbsentPolicy.RESET_TO_DEFAULT).build(registry);
     public final ConfigLong freezeSinceDate = ConfigLong.builder().name("freeze_since_date").storageKey("freezeSinceDate").ifAbsent(AbsentPolicy.RESET_TO_DEFAULT).build(registry);
     public final ConfigLong freezeUntilDate = ConfigLong.builder().name("freeze_until_date").storageKey("freezeUntilDate").ifAbsent(AbsentPolicy.RESET_TO_DEFAULT).build(registry);
-    public final ConfigString freezeAppealUrl = ConfigString.builder().name("freeze_appeal_url").storageKey("freezeAppealUrl").defaultValue("t.me/spambot").ifAbsent(AbsentPolicy.RESET_TO_DEFAULT).build(registry);
+    public final ConfigString freezeAppealUrl = ConfigString.builder().name("freeze_appeal_url").storageKey("freezeAppealUrl").defaultValue("flash.deltadev.me/spambot").ifAbsent(AbsentPolicy.RESET_TO_DEFAULT).build(registry);
     public final ConfigBoolean premiumLocked = ConfigBoolean.builder().name("premium_purchase_blocked").storageKey("premiumLocked").build(registry);
     public final ConfigFloat animatedEmojisZoom = ConfigFloat.builder().name("emojies_animated_zoom").storageKey("animatedEmojisZoom").defaultValue(0.625f).build(registry);
 
@@ -467,3 +467,4 @@ public class AppGlobalConfig {
         return MessagesController.getInstance(num).config;
     }
 }
+

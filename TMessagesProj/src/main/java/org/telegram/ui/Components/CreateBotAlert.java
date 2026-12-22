@@ -424,7 +424,7 @@ public class CreateBotAlert {
                                     ),
                                     () -> {
                                         sheet.dismiss();
-                                        Browser.openUrl(context, "https://t.me/BotFather?start=deletebot");
+                                        Browser.openUrl(context, "https://flash.deltadev.me/BotFather?start=deletebot");
                                     },
                                     resourcesProvider
                                 )
@@ -606,3 +606,4 @@ public class CreateBotAlert {
         return s;
     }
 }
+

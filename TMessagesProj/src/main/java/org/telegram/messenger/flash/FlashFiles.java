@@ -19,7 +19,11 @@ import java.util.concurrent.Executors;
 
 /** Original upload/download TL backed by Supabase Storage. */
 public final class FlashFiles {
-    private static final ExecutorService POOL = Executors.newFixedThreadPool(4);
+    // 8: avatars/thumbs/media ranges download in parallel on chat
+    // and profile entry; 4 serialised them behind uploads.
+    private static final ExecutorService POOL = Executors.newFixedThreadPool(8);
+    private static final Map<String, java.util.List<RequestDelegate>>
+            downloadWaiters = new ConcurrentHashMap<>();
     private static final Map<Long, TreeMap<Integer, byte[]>> PARTS = new ConcurrentHashMap<>();
     private static final Map<Long, Integer> TOTALS = new ConcurrentHashMap<>();
 
@@ -263,6 +267,93 @@ public final class FlashFiles {
         return photo;
     }
 
+    /** Canonical sticker/GIF typing, one place for send, receive,
+     *  history, realtime, search, dialog preview, forward, edit and
+     *  secret resend. The stored kind alone was not truthful: pack
+     *  stickers arrived as kind=custom_emoji/file/photo (mime
+     *  x-tgsticker / webp / webm), searched GIFs as file/video, and
+     *  the original MessageObject typing keys off mime + attributes,
+     *  so those rows rendered and previewed as ordinary messages.
+     *  Mime/path evidence wins over a mistyped stored kind; an
+     *  explicit sticker/custom_emoji/gif kind wins over a generic
+     *  mime. A plain webp photo stays a photo unless sticker
+     *  evidence (kind, emoji, stickerset) is present. */
+    public static String effectiveKind(JSONObject media, String fallback) {
+        String kind = media == null ? null
+                : media.optString("kind", "");
+        if (kind == null || kind.isEmpty() || "null".equals(kind)) {
+            kind = fallback;
+        }
+        if (kind == null) kind = "";
+        String mime = media == null ? ""
+                : media.optString("mime",
+                        media.optString("mime_type", ""))
+                        .split(";")[0].trim().toLowerCase();
+        String path = media == null ? ""
+                : media.optString("path", "").toLowerCase();
+        if (mime.isEmpty()) {
+            if (path.endsWith(".tgs")) mime = "application/x-tgsticker";
+            else if (path.endsWith(".gif")) mime = "image/gif";
+            else if (path.endsWith(".webp")) mime = "image/webp";
+            else if (path.endsWith(".webm")) mime = "video/webm";
+        }
+        boolean stickerEvidence = "sticker".equals(kind)
+                || "custom_emoji".equals(kind)
+                || (media != null
+                    && !media.optString("emoji", "").isEmpty()
+                    && (media.optLong("stickerset_id", 0) != 0
+                        || !media.optString(
+                                "stickerset_short_name", "").isEmpty()));
+        if ("application/x-tgsticker".equals(mime)
+                || "application/x-tgsdice".equals(mime)) {
+            return "custom_emoji".equals(kind)
+                    ? "custom_emoji" : "sticker";
+        }
+        if ("image/gif".equals(mime)) {
+            return stickerEvidence && !"gif".equals(kind)
+                    ? kind : "gif";
+        }
+        if ("video/webm".equals(mime) && stickerEvidence) {
+            return "custom_emoji".equals(kind)
+                    ? "custom_emoji" : "sticker";
+        }
+        if ("image/webp".equals(mime) && stickerEvidence) {
+            return "custom_emoji".equals(kind)
+                    ? "custom_emoji" : "sticker";
+        }
+        if ("gif".equals(kind) || "sticker".equals(kind)
+                || "custom_emoji".equals(kind)) {
+            return kind;
+        }
+        return kind.isEmpty() ? "file" : kind;
+    }
+
+    public static boolean isStickerKind(String kind) {
+        return "sticker".equals(kind) || "custom_emoji".equals(kind);
+    }
+
+    private static TLRPC.InputStickerSet inputStickerSet(JSONObject media) {
+        String shortName = media.optString("stickerset_short_name", "");
+        if (!shortName.isEmpty()) {
+            // Animated-sticker typing in original requires a
+            // ShortName set when allowWithoutSet is false (secret
+            // chats, some cells); an Empty set read as ordinary file.
+            TLRPC.TL_inputStickerSetShortName set =
+                    new TLRPC.TL_inputStickerSetShortName();
+            set.short_name = shortName;
+            return set;
+        }
+        long setId = media.optLong("stickerset_id", 0);
+        if (setId != 0) {
+            TLRPC.TL_inputStickerSetID set =
+                    new TLRPC.TL_inputStickerSetID();
+            set.id = setId;
+            set.access_hash = setId;
+            return set;
+        }
+        return new TLRPC.TL_inputStickerSetEmpty();
+    }
+
     public static TLRPC.TL_document document(JSONObject media) {
         if (media == null || media.optString("path", "").isEmpty()) return null;
         String bucket = media.optString("bucket", "media");
@@ -273,7 +364,15 @@ public final class FlashFiles {
         int width = media.optInt("width", 0);
         int height = media.optInt("height", 0);
         long durationMs = media.optLong("duration_ms", 0);
-        String kind = media.optString("kind", "");
+        String kind = effectiveKind(media, media.optString("kind", ""));
+        if (isStickerKind(kind)) {
+            if (width <= 0) width = 512;
+            if (height <= 0) height = 512;
+        }
+        if ("gif".equals(kind)) {
+            if (width <= 0) width = 320;
+            if (height <= 0) height = 240;
+        }
         TLRPC.TL_document document = new TLRPC.TL_document();
         document.id = stableId(bucket + "/" + path);
         document.access_hash = document.id;
@@ -348,6 +447,28 @@ public final class FlashFiles {
             document.thumbs.add(thumb);
             document.flags |= 1; // thumbs present
         }
+        if (document.thumbs.isEmpty()
+                && ("application/x-tgsticker".equals(mime)
+                    || "application/x-tgsdice".equals(mime))) {
+            // Original isAnimatedStickerDocument requires a non-empty
+            // thumbs list; pack items carry no thumb_path, so every
+            // animated sticker typed as an ordinary document. The
+            // thumb location is a distinct cache object pointing at
+            // the same stored file; the RLottie cell loads the
+            // document itself, the thumb is only its placeholder.
+            TLRPC.TL_photoSize thumb = new TLRPC.TL_photoSize();
+            thumb.type = "m";
+            thumb.w = Math.max(1, width);
+            thumb.h = Math.max(1, height);
+            thumb.size = (int) Math.min(Integer.MAX_VALUE,
+                    Math.max(1, size));
+            thumb.location = location(reference(bucket, path,
+                    "image/webp", size, thumb.w, thumb.h, 0,
+                    "sticker-thumb.webp"),
+                    stableId("thumb/" + bucket + "/" + path));
+            document.thumbs.add(thumb);
+            document.flags |= 1;
+        }
         if ("gif".equals(kind) || "image/gif".equals(mime)) {
             // Original GIF cells key off the animated attribute; without
             // it a GIF rendered/previewed as a plain document file.
@@ -358,9 +479,11 @@ public final class FlashFiles {
             TLRPC.TL_documentAttributeSticker sticker =
                     new TLRPC.TL_documentAttributeSticker();
             sticker.alt = media.optString("emoji", "");
-            // stickerset serializes unconditionally; null NPE'd on
-            // sticker messages in storage/UI.
-            sticker.stickerset = new TLRPC.TL_inputStickerSetEmpty();
+            sticker.mask = media.optBoolean("mask", false);
+            // Real set (short name preferred): tap-to-open-pack,
+            // add-pack and animated typing all key off it; the old
+            // unconditional Empty set broke all three.
+            sticker.stickerset = inputStickerSet(media);
             document.attributes.add(sticker);
         }
         if ("custom_emoji".equals(kind)) {
@@ -373,19 +496,13 @@ public final class FlashFiles {
             // pack out (MessageObject.isTextColorSet), and without a
             // stickerset the attribute serializes a null set.
             emoji.text_color = media.optBoolean("text_color", false);
-            long setId = media.optLong("stickerset_id", 0);
-            if (setId != 0) {
-                TLRPC.TL_inputStickerSetID set =
-                        new TLRPC.TL_inputStickerSetID();
-                set.id = setId;
-                set.access_hash = setId;
-                emoji.stickerset = set;
-            } else {
-                emoji.stickerset = new TLRPC.TL_inputStickerSetEmpty();
-            }
+            emoji.stickerset = inputStickerSet(media);
             document.attributes.add(emoji);
         }
-        if (!name.isEmpty()) {
+        if (!name.isEmpty() && !isStickerKind(kind)) {
+            // A filename attribute on a sticker made several
+            // original surfaces (downloads, shared media, save)
+            // treat it as a named file instead of a sticker.
             TLRPC.TL_documentAttributeFilename filename =
                     new TLRPC.TL_documentAttributeFilename();
             filename.file_name = name;
@@ -396,9 +513,17 @@ public final class FlashFiles {
 
     public static TLRPC.MessageMedia messageMedia(JSONObject media, String kind) {
         if (media == null || media.optString("path", "").isEmpty()) return null;
-        String mime = media.optString("mime", "");
-        if ("photo".equals(kind) || mime.startsWith("image/")
-                && !"image/gif".equals(mime) && !"sticker".equals(kind)) {
+        String mime = media.optString("mime", "")
+                .split(";")[0].trim().toLowerCase();
+        String effective = effectiveKind(media, kind);
+        try { media.put("kind", effective); } catch (Exception ignored) {}
+        // Parenthesised + effective-kind aware: the old precedence
+        // sent every webp custom-emoji/sticker and gif-mime row
+        // down the photo path or the plain-document path.
+        if (!isStickerKind(effective) && !"gif".equals(effective)
+                && ("photo".equals(effective)
+                    || (mime.startsWith("image/")
+                        && !"image/gif".equals(mime)))) {
             TLRPC.TL_messageMediaPhoto result = new TLRPC.TL_messageMediaPhoto();
             result.photo = photo(media);
             if (result.photo != null) result.flags |= 1; // photo present
@@ -407,9 +532,10 @@ public final class FlashFiles {
         TLRPC.TL_messageMediaDocument result = new TLRPC.TL_messageMediaDocument();
         result.document = document(media);
         if (result.document != null) result.flags |= 1; // document present
-        result.video = mime.startsWith("video/");
-        result.round = "video_note".equals(kind);
-        result.voice = "voice".equals(kind);
+        result.video = mime.startsWith("video/")
+                && !isStickerKind(effective) && !"gif".equals(effective);
+        result.round = "video_note".equals(effective);
+        result.voice = "voice".equals(effective);
         return result.document == null ? null : result;
     }
 
@@ -552,18 +678,101 @@ public final class FlashFiles {
         FlashBridge.err(cb, 404, "FILE_REFERENCE_EXPIRED");
     }
 
+    // Small public objects (gift .tgs/PNG thumbs, sticker/emoji
+    // artwork) are asked for several times at once -- grid model,
+    // backdrop pattern, detail sheet, worn status -- and each ask
+    // used to be its own authenticated range download on the
+    // 4-thread pool, so a 21-gift grid painted blank backdrops for
+    // many seconds (2026-12-22). Coalesce identical in-flight
+    // ranges and keep a small in-memory copy; FileLoader's on-disk
+    // cache remains the durable layer across restarts.
+    private static final Map<String, byte[]> SMALL_PUBLIC_CACHE =
+            new ConcurrentHashMap<>();
+    private static final Map<String, java.util.List<RequestDelegate>>
+            SMALL_PUBLIC_INFLIGHT = new ConcurrentHashMap<>();
+
+    private static boolean isPublicBucket(String bucket) {
+        return "avatars".equals(bucket) || "content".equals(bucket);
+    }
+
+    private static void answerDownload(RequestDelegate cb, byte[] bytes) {
+        TLRPC.TL_upload_file result = new TLRPC.TL_upload_file();
+        result.type = new TLRPC.TL_storage_filePartial();
+        result.mtime = (int) (System.currentTimeMillis() / 1000);
+        result.dc_id = 1;
+        NativeByteBuffer buffer = new NativeByteBuffer(bytes.length);
+        buffer.writeBytes(bytes);
+        buffer.buffer.position(0);
+        result.bytes = buffer;
+        FlashBridge.ok(cb, result);
+    }
+
     private static void downloadRange(String bucket, String path, long offset, int limit,
                                       RequestDelegate cb) {
+        boolean publicBucket = isPublicBucket(bucket);
+        String cacheKey = publicBucket && offset == 0
+                ? bucket + "/" + path + "|" + limit : null;
+        if (cacheKey != null) {
+            byte[] cached = SMALL_PUBLIC_CACHE.get(cacheKey);
+            if (cached != null) {
+                answerDownload(cb, cached);
+                return;
+            }
+            java.util.List<RequestDelegate> waiters =
+                    SMALL_PUBLIC_INFLIGHT.get(cacheKey);
+            if (waiters != null) {
+                synchronized (waiters) {
+                    // Re-check under lock: the leader may have just
+                    // finished and cleared the in-flight entry.
+                    if (SMALL_PUBLIC_INFLIGHT.get(cacheKey) == waiters) {
+                        waiters.add(cb);
+                        return;
+                    }
+                }
+                byte[] done = SMALL_PUBLIC_CACHE.get(cacheKey);
+                if (done != null) {
+                    answerDownload(cb, done);
+                    return;
+                }
+            }
+        }
+        final java.util.List<RequestDelegate> waiters = cacheKey == null
+                ? null : java.util.Collections.synchronizedList(
+                        new java.util.ArrayList<>());
+        if (cacheKey != null) {
+            java.util.List<RequestDelegate> raced =
+                    SMALL_PUBLIC_INFLIGHT.putIfAbsent(cacheKey, waiters);
+            if (raced != null) {
+                synchronized (raced) {
+                    if (SMALL_PUBLIC_INFLIGHT.get(cacheKey) == raced) {
+                        raced.add(cb);
+                        return;
+                    }
+                }
+                byte[] done = SMALL_PUBLIC_CACHE.get(cacheKey);
+                if (done != null) {
+                    answerDownload(cb, done);
+                    return;
+                }
+                // Leader finished with an error; fall through and
+                // retry as a fresh download below.
+                SMALL_PUBLIC_INFLIGHT.put(cacheKey, waiters);
+            }
+        }
         POOL.execute(() -> {
             try {
                 long end = offset + Math.max(1, limit) - 1;
                 boolean external = "external".equals(bucket);
+                // Public buckets go through the public endpoint (CDN
+                // cache, no auth-token refresh contention); private
+                // buckets keep the authenticated endpoint + RLS.
                 String url = external ? path
                         : FlashServerConfig.STORAGE_URL
-                        + ("avatars".equals(bucket) ? "/object/public/" : "/object/authenticated/")
+                        + (publicBucket ? "/object/public/"
+                                        : "/object/authenticated/")
                         + bucket + "/" + path;
                 byte[] bytes = FlashBridge.client().rawBytes("GET", url, null, null,
-                        !external && !"avatars".equals(bucket),
+                        !external && !publicBucket,
                         external ? null : "bytes=" + offset + "-" + end);
                 if (external && offset > 0) {
                     // External GIF host may ignore Range; slice locally so
@@ -573,21 +782,41 @@ public final class FlashFiles {
                     bytes = java.util.Arrays.copyOfRange(bytes, from,
                             Math.max(from, to));
                 }
-                TLRPC.TL_upload_file result = new TLRPC.TL_upload_file();
-                result.type = new TLRPC.TL_storage_filePartial();
-                result.mtime = (int) (System.currentTimeMillis() / 1000);
-                result.dc_id = 1;
-                NativeByteBuffer buffer = new NativeByteBuffer(bytes.length);
-                buffer.writeBytes(bytes);
-                buffer.buffer.position(0);
-                result.bytes = buffer;
-                FlashBridge.ok(cb, result);
+                if (cacheKey != null && bytes.length <= 262144) {
+                    if (SMALL_PUBLIC_CACHE.size() > 512) {
+                        SMALL_PUBLIC_CACHE.clear();
+                    }
+                    SMALL_PUBLIC_CACHE.put(cacheKey, bytes);
+                }
+                answerDownload(cb, bytes);
+                if (waiters != null) {
+                    java.util.List<RequestDelegate> copy;
+                    synchronized (waiters) {
+                        copy = new java.util.ArrayList<>(waiters);
+                        waiters.clear();
+                    }
+                    SMALL_PUBLIC_INFLIGHT.remove(cacheKey, waiters);
+                    for (RequestDelegate waiter : copy) {
+                        answerDownload(waiter, bytes);
+                    }
+                }
             } catch (Exception e) {
                 FileLog.e(e);
                 FlashBridge.err(cb, 404, "FILE_REFERENCE_EXPIRED");
+                if (waiters != null) {
+                    java.util.List<RequestDelegate> copy;
+                    synchronized (waiters) {
+                        copy = new java.util.ArrayList<>(waiters);
+                        waiters.clear();
+                    }
+                    SMALL_PUBLIC_INFLIGHT.remove(cacheKey, waiters);
+                    for (RequestDelegate waiter : copy) {
+                        FlashBridge.err(waiter, 404,
+                                "FILE_REFERENCE_EXPIRED");
+                    }
+                }
             }
         });
     }
 }
-
 

@@ -501,55 +501,6 @@ final class FlashChats {
             } catch (Exception e) { FlashBridge.err(cb, 500, "FLASH_ERROR"); }
             return true;
         }
-        if (request instanceof TLRPC.TL_messages_setChatAvailableReactions) {
-            TLRPC.TL_messages_setChatAvailableReactions req =
-                    (TLRPC.TL_messages_setChatAvailableReactions) request;
-            FlashBridge.peerIds(req.peer, (authorId, chatId, peer) -> {
-                try {
-                    JSONObject avail = new JSONObject();
-                    if (req.available_reactions
-                            instanceof TLRPC.TL_chatReactionsNone) {
-                        avail.put("mode", "none").put("reactions", new JSONArray());
-                    } else if (req.available_reactions
-                            instanceof TLRPC.TL_chatReactionsSome) {
-                        JSONArray list = new JSONArray();
-                        for (TLRPC.Reaction reaction : ((TLRPC.TL_chatReactionsSome)
-                                req.available_reactions).reactions) {
-                            if (reaction instanceof TLRPC.TL_reactionEmoji) {
-                                list.put(((TLRPC.TL_reactionEmoji) reaction).emoticon);
-                            } else if (reaction
-                                    instanceof TLRPC.TL_reactionCustomEmoji) {
-                                list.put("custom:" + ((TLRPC.TL_reactionCustomEmoji)
-                                        reaction).document_id);
-                            }
-                        }
-                        avail.put("mode", "some").put("reactions", list);
-                    } else {
-                        avail.put("mode", "all").put("reactions", new JSONArray())
-                                .put("allow_custom", req.available_reactions
-                                        instanceof TLRPC.TL_chatReactionsAll
-                                        && ((TLRPC.TL_chatReactionsAll)
-                                                req.available_reactions).allow_custom);
-                    }
-                    int limit = (req.flags & 1) != 0
-                            ? Math.max(1, Math.min(11,
-                                    req.reactions_limit)) : 0;
-                    avail.put("paid", req.paid_enabled);
-                    if (limit > 0) avail.put("limit", limit);
-                    JSONObject patch = new JSONObject()
-                            .put("available_reactions", avail)
-                            .put("reactions_enabled",
-                                    !"none".equals(avail.optString("mode"))
-                                            || req.paid_enabled)
-                            .put("paid_reactions_enabled", req.paid_enabled);
-                    if (limit > 0) {
-                        patch.put("reactions_limit", limit);
-                    }
-                    editChat(chatId, patch, cb, false);
-                } catch (Exception e) { FlashBridge.err(cb, 500, "FLASH_ERROR"); }
-            });
-            return true;
-        }
         if (request instanceof TLRPC.TL_channels_setEmojiStickers) {
             TLRPC.TL_channels_setEmojiStickers req =
                     (TLRPC.TL_channels_setEmojiStickers) request;
@@ -1096,10 +1047,6 @@ final class FlashChats {
                     (TLRPC.TL_channels_getChannelRecommendations) request;
             channelRecommendations(req.channel == null ? null
                     : channelId(req.channel), cb);
-            return true;
-        }
-        if (request instanceof TLRPC.TL_messages_getAvailableReactions) {
-            availableReactions(cb);
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getRecentReactions) {
@@ -1913,11 +1860,57 @@ final class FlashChats {
                                 if (pinnedMsg != null) {
                                     full.pinned_msg_id = pinnedMsg;
                                 }
-                                res.full_chat = full;
-                                res.chats.add(FlashBridge.toChat(chat,
-                                        members.length()));
-                                res.users.addAll(users);
-                                FlashBridge.ok(cb, res);
+                                // Boost state (v64): boosts_applied
+                                // drives the original profile Boost
+                                // row/level; never set before, so a
+                                // boosted channel looked unboosted.
+                                try {
+                                    FlashBridge.client().rpc(
+                                            "flash_boost_status",
+                                            new JSONObject().put(
+                                                    "p_chat", chatUuid),
+                                            new FlashSupabaseClient
+                                                    .Callback<JSONArray>() {
+                                                @Override public void
+                                                        onSuccess(
+                                                        JSONArray rows) {
+                                                    JSONObject row =
+                                                            rows.length() > 0
+                                                            ? rows.optJSONObject(0)
+                                                            : null;
+                                                    if (row != null) {
+                                                        full.boosts_applied =
+                                                                row.optInt(
+                                                                "boosts", 0);
+                                                        if (full.boosts_applied > 0
+                                                                && channelShape) {
+                                                            full.flags2 |= 1 << 8; // boosts_applied
+                                                        }
+                                                    }
+                                                    finish();
+                                                }
+                                                @Override public void
+                                                        onError(int c,
+                                                                String m) {
+                                                    finish();
+                                                }
+                                                private void finish() {
+                                                    res.full_chat = full;
+                                                    res.chats.add(
+                                                            FlashBridge.toChat(
+                                                            chat,
+                                                            members.length()));
+                                                    res.users.addAll(users);
+                                                    FlashBridge.ok(cb, res);
+                                                }
+                                            });
+                                } catch (Exception e) {
+                                    res.full_chat = full;
+                                    res.chats.add(FlashBridge.toChat(chat,
+                                            members.length()));
+                                    res.users.addAll(users);
+                                    FlashBridge.ok(cb, res);
+                                }
                             });
                 });
             });
@@ -1931,7 +1924,7 @@ final class FlashChats {
     // could not be respected. Source: chats.available_reactions
     // jsonb (v38) when present, else reactions_enabled bool
     // (default enabled = all, the original default).
-    private static void applyAvailableReactions(TLRPC.ChatFull full,
+    static void applyAvailableReactions(TLRPC.ChatFull full,
                                                 JSONObject chat,
                                                 boolean channel) {
         String mode = "all";
@@ -1942,7 +1935,8 @@ final class FlashChats {
         // from available_reactions json keys "limit"/"paid" that no
         // writer ever set, so every reopen reset slider to default
         // and paid toggle to off.
-        int limit = chat.optInt("reactions_limit", 0);
+        int limit = Math.max(0, Math.min(11,
+                chat.optInt("reactions_limit", 0)));
         boolean paid = chat.optBoolean("paid_reactions_enabled", false);
         JSONObject stored = chat.optJSONObject("available_reactions");
         if (stored != null) {
@@ -4780,7 +4774,8 @@ final class FlashChats {
         }
         if (filter instanceof TLRPC.TL_inputMessagesFilterPhotos
                 || filter instanceof TLRPC.TL_inputMessagesFilterChatPhotos) {
-            return "&kind=eq.photo";
+            return "&kind=eq.photo"
+                    + "&media->>kind=not.in.(sticker,custom_emoji,gif)";
         }
         if (filter instanceof TLRPC.TL_inputMessagesFilterVideo) {
             return "&kind=eq.video";
@@ -4792,10 +4787,16 @@ final class FlashChats {
             return "&kind=in.(photo,video,file)";
         }
         if (filter instanceof TLRPC.TL_inputMessagesFilterDocument) {
-            return "&kind=eq.file";
+            // Files tab: documents only, never stickers/GIFs that
+            // were mistyped as file/photo/video.
+            return "&kind=eq.file"
+                    + "&media->>kind=not.in.(sticker,custom_emoji,gif)";
         }
         if (filter instanceof TLRPC.TL_inputMessagesFilterGif) {
-            return "&kind=eq.gif";
+            // GIF tab/search: canonical kind, media kind, or gif
+            // mime (heals rows stored as file/video/photo).
+            return "&or=(kind.eq.gif,media->>kind.eq.gif,"
+                    + "media->>mime.eq.image/gif)";
         }
         if (filter instanceof TLRPC.TL_inputMessagesFilterVoice
                 || filter instanceof TLRPC.TL_inputMessagesFilterRoundVoice) {
@@ -5016,22 +5017,38 @@ final class FlashChats {
                 + searchKindFilter(filter)
                 + "&select=*&limit="
                 + (limit > 0 ? Math.min(limit, 100) : 50);
+        // Media total in parallel with the page (was chained).
+        String countKey = mediaCountKey(filter);
+        final boolean wantTotal = chatId != null && q.isEmpty()
+                && countKey != null;
+        final int[] totalHolder = new int[]{-1};
+        final JSONArray[] rowsHolder = new JSONArray[1];
+        java.util.concurrent.atomic.AtomicInteger pending =
+                new java.util.concurrent.atomic.AtomicInteger(
+                        wantTotal ? 2 : 1);
+        Runnable join = () -> {
+            if (pending.decrementAndGet() > 0) return;
+            if (wantTotal) {
+                buildMessagesResult(rowsHolder[0], cb, false,
+                        totalHolder[0]);
+            } else {
+                buildMessagesResult(rowsHolder[0], cb);
+            }
+        };
+        if (wantTotal) {
+            // Shared-media tabs key off the TOTAL count, not this
+            // page: page-size counts poisoned hasMedia and left a
+            // zero-tab strip over the empty media page.
+            mediaTotal(chatId, countKey, total -> {
+                totalHolder[0] = total;
+                join.run();
+            });
+        }
         FlashBridge.client().select("messages", base + "&order=seq.desc",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
-                        // Shared-media tabs key off the TOTAL count,
-                        // not this page: page-size counts poisoned
-                        // hasMedia and left a zero-tab strip (empty
-                        // dark oval) over the empty media page.
-                        String countKey = mediaCountKey(filter);
-                        if (chatId != null && q.isEmpty()
-                                && countKey != null) {
-                            mediaTotal(chatId, countKey, total ->
-                                    buildMessagesResult(rows, cb, false,
-                                            total));
-                        } else {
-                            buildMessagesResult(rows, cb);
-                        }
+                        rowsHolder[0] = rows;
+                        join.run();
                     }
                     @Override public void onError(int code, String msg) {
                         FlashBridge.client().select("messages",
@@ -5184,56 +5201,75 @@ final class FlashChats {
             }
             if (sender != null) userIds.add(sender);
         }
-        FlashBridge.loadChats(new ArrayList<>(chatIds), chats -> {
-            // Member rows for every chat in the result: labels,
-            // anonymous flags and the direct-chat other user.
-            java.util.Map<String, String> otherByChat =
-                    new java.util.HashMap<>();
-            Runnable build = () -> FlashBridge.loadProfiles(
-                    new ArrayList<>(userIds), users -> {
-                TLRPC.TL_messages_messages res =
-                        new TLRPC.TL_messages_messages();
-                res.chats.addAll(chats);
-                res.users.addAll(users);
-                String me = FlashBridge.client().getUserId();
-                for (JSONObject row : sorted) {
-                    String chatId = FlashBridge.cleanText(
-                            row.optString("chat_id", null));
-                    String type = FlashBridge.chatTypeOf(chatId);
-                    TLRPC.Peer peer;
-                    if ("direct".equals(type)) {
-                        String other = otherByChat.get(chatId);
-                        if (other == null) {
-                            String sender = FlashBridge.cleanText(
-                                    row.optString("sender_id", null));
-                            other = sender != null && !sender.equals(me)
-                                    ? sender : me;
-                        }
-                        peer = FlashBridge.peerFor("direct", chatId, other);
-                    } else {
-                        peer = FlashBridge.peerFor(
-                                type == null ? "group" : type, chatId, null);
+        // Parallel wave (speed round 2): chats, member rows and
+        // sender profiles are independent; they used to chain
+        // loadChats -> chat_members -> loadProfiles (itself 3 RTTs)
+        // -> reactions -> polls on every search/media/comments
+        // open. One wave + parallel reactions/polls now.
+        java.util.Map<String, String> otherByChat =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        final ArrayList<TLRPC.Chat>[] chatsHolder = new ArrayList[1];
+        final ArrayList<TLRPC.User>[] usersHolder = new ArrayList[1];
+        java.util.concurrent.atomic.AtomicInteger pending =
+                new java.util.concurrent.atomic.AtomicInteger(3);
+        Runnable build = () -> {
+            if (pending.decrementAndGet() > 0) return;
+            TLRPC.TL_messages_messages res =
+                    new TLRPC.TL_messages_messages();
+            if (chatsHolder[0] != null) res.chats.addAll(chatsHolder[0]);
+            if (usersHolder[0] != null) res.users.addAll(usersHolder[0]);
+            String me = FlashBridge.client().getUserId();
+            for (JSONObject row : sorted) {
+                String chatId = FlashBridge.cleanText(
+                        row.optString("chat_id", null));
+                String type = FlashBridge.chatTypeOf(chatId);
+                TLRPC.Peer peer;
+                if ("direct".equals(type)) {
+                    String other = otherByChat.get(chatId);
+                    if (other == null) {
+                        String sender = FlashBridge.cleanText(
+                                row.optString("sender_id", null));
+                        other = sender != null && !sender.equals(me)
+                                ? sender : me;
                     }
-                    res.messages.add(FlashBridge.toMessage(row, peer));
-                }
-                res.count = total > 0 ? total : res.messages.size();
-                // Reactions + poll votes/chosen in topic history,
-                // search, getMessages and channel comments too, not
-                // only in main chat history (topic bubbles lost their
-                // reaction chips on every re-entry).
-                Runnable finish = () -> FlashBridge.attachPolls(sorted, res,
-                        null, () -> FlashBridge.ok(cb, res));
-                if (chatIds.size() == 1) {
-                    FlashBridge.attachReactions(
-                            chatIds.iterator().next(), res, finish);
+                    peer = FlashBridge.peerFor("direct", chatId, other);
                 } else {
-                    finish.run();
+                    peer = FlashBridge.peerFor(
+                            type == null ? "group" : type, chatId, null);
                 }
-            });
-            if (chatIds.isEmpty()) {
-                build.run();
-                return;
+                res.messages.add(FlashBridge.toMessage(row, peer));
             }
+            res.count = total > 0 ? total : res.messages.size();
+            // Reactions + poll votes/chosen in topic history,
+            // search, getMessages and channel comments too, not
+            // only in main chat history (topic bubbles lost their
+            // reaction chips on every re-entry). Parallel attach.
+            java.util.concurrent.atomic.AtomicInteger attachPending =
+                    new java.util.concurrent.atomic.AtomicInteger(2);
+            Runnable finish = () -> {
+                if (attachPending.decrementAndGet() <= 0) {
+                    FlashBridge.ok(cb, res);
+                }
+            };
+            FlashBridge.attachPolls(sorted, res, null, finish);
+            if (chatIds.size() == 1) {
+                FlashBridge.attachReactions(
+                        chatIds.iterator().next(), res, finish);
+            } else {
+                finish.run();
+            }
+        };
+        FlashBridge.loadChats(new ArrayList<>(chatIds), chats -> {
+            chatsHolder[0] = chats;
+            build.run();
+        });
+        FlashBridge.loadProfiles(new ArrayList<>(userIds), users -> {
+            usersHolder[0] = users;
+            build.run();
+        });
+        if (chatIds.isEmpty()) {
+            build.run();
+        } else {
             FlashBridge.client().select("chat_members",
                     "chat_id=in.(" + String.join(",", chatIds) + ")"
                             + "&select=chat_id,user_id,role,custom_title,"
@@ -5265,7 +5301,7 @@ final class FlashChats {
                             build.run();
                         }
                     });
-        });
+        }
     }
 
     // ---------- contacts / block ----------
@@ -6442,57 +6478,6 @@ final class FlashChats {
                 });
     }
 
-    private static void availableReactions(RequestDelegate cb) {
-        TLRPC.TL_messages_availableReactions res =
-                new TLRPC.TL_messages_availableReactions();
-        // Hash bumped: caches written with id=0 icons (below) must be
-        // replaced, not kept as not-modified.
-        res.hash = 47;
-        String[] emojis = {"❤", "👍", "👎", "🔥", "🥰", "👏", "😁", "🤔", "🤯",
-                "😱", "🤬", "😢", "🎉", "🤩", "🤮", "💩", "🙏", "👌", "🕊", "🤡",
-                "🥱", "🥴", "😍", "🐳", "❤‍🔥", "🌚", "🌭", "💯", "🤣", "⚡",
-                "🍌", "🏆", "💔", "🤨", "😐", "🍓", "🍾", "💋", "🖕", "😈",
-                "😴", "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈", "😇", "😨",
-                "🤝", "✍", "🤗", "🫡", "🎅", "🎄", "☃", "💅", "🤪", "🗿",
-                "🆒", "💘", "🙉", "🦄", "😘", "💊", "🙊", "😎", "👾", "🤷‍♂",
-                "🤷", "🤷‍♀", "😡"};
-        for (int i = 0; i < emojis.length; i++) {
-            String emoji = emojis[i];
-            TLRPC.TL_availableReaction reaction = new TLRPC.TL_availableReaction();
-            reaction.reaction = emoji;
-            reaction.title = emoji;
-            // ROOT CAUSE: every icon was TL_documentEmpty id=0. The
-            // original edit screen keys selected reactions by
-            // activate_animation.id (ReactionsUtils.addReactionToEditText
-            // / grabReactions), so all 73 collapsed onto key 0: the
-            // available set rendered as one/blank span and saving kept
-            // a single reaction. Stable unique id per standard emoji;
-            // still TL_documentEmpty, so hasAnimation()=false and the
-            // bundled standard-emoji drawable renders (light/dark).
-            long docId = 0x464C0000L + i + 1;
-            reaction.static_icon = emptyDocument(docId);
-            reaction.select_animation = emptyDocument(docId);
-            reaction.appear_animation = emptyDocument(docId);
-            reaction.activate_animation = emptyDocument(docId);
-            reaction.effect_animation = emptyDocument(docId);
-            reaction.around_animation = emptyDocument(docId);
-            reaction.center_icon = emptyDocument(docId);
-            reaction.flags |= 1 << 1; // around_animation + center_icon
-            res.reactions.add(reaction);
-        }
-        FlashBridge.ok(cb, res);
-    }
-
-    private static TLRPC.TL_documentEmpty emptyDocument() {
-        return emptyDocument(0);
-    }
-
-    private static TLRPC.TL_documentEmpty emptyDocument(long id) {
-        TLRPC.TL_documentEmpty document = new TLRPC.TL_documentEmpty();
-        document.id = id;
-        return document;
-    }
-
     // ---- sticker session cache (kills the polling storm) ----
     private static final long STICKER_CACHE_TTL_MS = 3_600_000L;
     private static volatile JSONArray stickerPacksCache;
@@ -6836,12 +6821,21 @@ final class FlashChats {
         String path = item.optString("path", "");
         if (path.isEmpty()) return null;
         boolean customEmoji = item.optBoolean("is_custom_emoji", false);
-        return FlashFiles.mediaJson(
+        JSONObject media = FlashFiles.mediaJson(
                 item.optString("bucket", "media"), path,
                 item.optString("mime_type", "application/x-tgsticker"),
                 item.optInt("width", 512), item.optInt("height", 512), 0,
                 item.optLong("size_bytes", 0), "",
                 customEmoji ? "custom_emoji" : "sticker");
+        try {
+            media.put("emoji", item.optString("emoji", ""));
+            media.put("stickerset_id", FlashBridge.longId(
+                    item.optString("pack_id", "")));
+            media.put("free", item.optBoolean("is_free", true));
+            media.put("text_color",
+                    item.optBoolean("text_color", false));
+        } catch (Exception ignored) {}
+        return media;
     }
 
     private interface PackCallback { void onPack(String packId); }
@@ -6890,7 +6884,8 @@ final class FlashChats {
                     .put("short_name", shortName)
                     .put("title", req.title == null ? "" : req.title)
                     .put("owner_id", me)
-                    .put("kind", req.emojis ? "emoji" : "stickers")
+                    .put("kind", req.emojis ? "custom_emoji"
+                            : req.masks ? "masks" : "stickers")
                     .put("is_active", true);
             FlashBridge.client().insert("sticker_packs", pack,
                     new FlashSupabaseClient.Callback<JSONArray>() {
@@ -7016,8 +7011,10 @@ final class FlashChats {
             FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
             return;
         }
+        String itemUuid = FlashBridge.uuidForLong(document.id);
         FlashBridge.client().delete("sticker_items",
-                "document_id=eq." + document.id,
+                itemUuid != null ? "id=eq." + itemUuid
+                        : "document_id=eq." + document.id,
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         invalidateStickerCache();
@@ -7037,8 +7034,10 @@ final class FlashChats {
         }
         try {
             JSONObject patch = new JSONObject().put("sort_order", position);
+            String itemUuid = FlashBridge.uuidForLong(document.id);
             FlashBridge.client().update("sticker_items",
-                    "document_id=eq." + document.id, patch,
+                    itemUuid != null ? "id=eq." + itemUuid
+                            : "document_id=eq." + document.id, patch,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             invalidateStickerCache();
@@ -7099,6 +7098,7 @@ final class FlashChats {
     }
 
 }
+
 
 
 

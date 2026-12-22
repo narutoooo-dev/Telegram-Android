@@ -187,6 +187,9 @@ public class Bulletin {
     public boolean isPillStyle() { return pillStyle; }
     private boolean showing;
     private boolean canHide;
+    // Explicit hold (touch / loading / caller setCanHide(false)):
+    // the auto-dismiss fallback below must never override it.
+    private boolean bulletinHold;
     private boolean loaded = true;
     public int currentBottomOffset;
     public int lastBottomOffset;
@@ -405,11 +408,26 @@ public class Bulletin {
             }
 
             containerLayout.addView(parentLayout);
+            // Auto-dismiss fallback (2026-12-22 gift banner stuck):
+            // the normal hide timer is only posted from the enter
+            // transition's end callback; if that transition is
+            // interrupted (sheet busy/animating) it never fires and
+            // the banner stays forever. Guarantee dismissal after
+            // duration + enter allowance unless explicitly held.
+            if (setCanHideOnShow && duration >= 0 && layout != null) {
+                layout.postDelayed(() -> {
+                    if (showing && !bulletinHold && loaded
+                            && setCanHideOnShow) {
+                        hide();
+                    }
+                }, duration + 1000);
+            }
         }
         return this;
     }
 
     public void setCanHide(boolean canHide) {
+        bulletinHold = !canHide;
         canHide = canHide && loaded;
         if (this.canHide != canHide && layout != null) {
             this.canHide = canHide;
@@ -2685,3 +2703,4 @@ public class Bulletin {
         }
     }
 }
+
