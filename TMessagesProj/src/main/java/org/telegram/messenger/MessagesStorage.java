@@ -2309,8 +2309,18 @@ public class MessagesStorage extends BaseController {
 
     /** A cached message is renderable only with peer/text/entities. */
     private static boolean flashMessagePoisoned(TLRPC.Message message) {
-        return message == null || message.peer_id == null
-                || message.message == null || message.entities == null;
+        if (message == null || message.peer_id == null
+                || message.message == null || message.entities == null) {
+            return true;
+        }
+        // Gift-send rows cached with a null gift/action rendered as
+        // stuck skeleton bubbles and blocked history loading.
+        if (message.action instanceof TLRPC.TL_messageActionStarGift
+                && ((TLRPC.TL_messageActionStarGift) message.action).gift == null) {
+            return true;
+        }
+        return message.media instanceof TLRPC.TL_messageMediaWebPage
+                && ((TLRPC.TL_messageMediaWebPage) message.media).webpage == null;
     }
 
     public void flashResetMessageIdentityCache(Runnable onDone) {
