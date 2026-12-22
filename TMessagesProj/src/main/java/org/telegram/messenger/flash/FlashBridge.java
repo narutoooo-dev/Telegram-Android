@@ -11263,6 +11263,11 @@ public final class FlashBridge {
                 groupedId = null;
                 mediaJson.put("animated", true);
             }
+            // Effectively-final copies for the send callback below
+            // (kind/text/groupedId are canonicalized above).
+            final String sendText = text;
+            final String sendKind = kind;
+            final String sendGroupedId = groupedId;
             if (replyTo != null && (replyTo.quote_text != null
                     && !replyTo.quote_text.isEmpty()
                     || replyTo.quote_rich != null
@@ -11430,7 +11435,7 @@ public final class FlashBridge {
                             // Dedup is by message id, shared with realtime.
                             fetchNewerMessages(chatUuid, peer,
                                     (int) msg.optLong("seq", 0));
-                            attachEntitiesAndPoll(msg, entities, kind, sentMedia, () ->
+                            attachEntitiesAndPoll(msg, entities, sendKind, sentMedia, () ->
                                     ensureMembers(chatUuid, () -> {
                                 TLRPC.TL_updates updates = new TLRPC.TL_updates();
                                 TLRPC.Message message = toMessage(msg, peer);
@@ -11559,9 +11564,9 @@ public final class FlashBridge {
                                 // restricted) in legacy shape dropped
                                 // entities/scheduled/forward params
                                 // and still failed generic.
-                                sendToChatAttempt(chatUuid, peer, text, kind,
+                                sendToChatAttempt(chatUuid, peer, sendText, sendKind,
                                         media, replyTo, entities, silent,
-                                        scheduleDate, groupedId, randomId,
+                                        scheduleDate, sendGroupedId, randomId,
                                         effect, false, cb);
                                 return;
                             }
@@ -12887,6 +12892,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 
