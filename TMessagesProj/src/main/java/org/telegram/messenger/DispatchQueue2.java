@@ -7,7 +7,10 @@ import android.os.Process;
 import android.os.SystemClock;
 
 import java.util.ArrayList;
+import java.util.WeakHashMap;
 import java.util.concurrent.CountDownLatch;
+
+import org.telegram.messenger.flash.FlashCrashDiag;
 
 /**
  * DispatchQueue that never blocks the posting thread while its own thread is starting:
@@ -66,6 +69,49 @@ public class DispatchQueue2 extends Thread {
         }
     }
 
+    private final WeakHashMap<Runnable, Runnable> guardedMap = new WeakHashMap<>();
+
+    // No background queue task may touch native/SQLite before
+    // native load + symbol verification (storageQueue_0
+    // SQLiteDatabase.opendb UnsatisfiedLinkError, 2026-12-23
+    // 00:09). Unverified: try load once, then drop the task
+    // with a staged log instead of killing the process.
+    // Identity preserved for cancelRunnable via guardedMap.
+    private Runnable guarded(Runnable runnable) {
+        if (runnable == null) return null;
+        synchronized (guardedMap) {
+            Runnable existing = guardedMap.get(runnable);
+            if (existing != null) return existing;
+            Runnable wrapped = () -> {
+                if (!NativeLoader.isVerified()) {
+                    try {
+                        if (ApplicationLoader.applicationContext != null) {
+                            NativeLoader.initNativeLibs(
+                                    ApplicationLoader.applicationContext);
+                        }
+                    } catch (Throwable ignore) {
+                    }
+                    if (!NativeLoader.isVerified()) {
+                        FlashCrashDiag.stage("queue_task_dropped_native_unverified: "
+                                + getName());
+                        return;
+                    }
+                }
+                try {
+                    runnable.run();
+                } catch (Throwable e) {
+                    if (e instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) e;
+                    }
+                    FileLog.e(e);
+                    FlashCrashDiag.stage("queue_runnable_failed: " + e);
+                }
+            };
+            guardedMap.put(runnable, wrapped);
+            return wrapped;
+        }
+    }
+
     public boolean postRunnable(Runnable runnable) {
         lastTaskTime = SystemClock.elapsedRealtime();
         return postRunnable(runnable, 0);
@@ -74,30 +120,30 @@ public class DispatchQueue2 extends Thread {
     public boolean postRunnable(Runnable runnable, long delay) {
         final Handler h = handler;
         if (h != null) {
-            return delay <= 0 ? h.post(runnable) : h.postDelayed(runnable, delay);
+            return delay <= 0 ? h.post(guarded(runnable)) : h.postDelayed(guarded(runnable), delay);
         }
         final long uptime = SystemClock.uptimeMillis() + Math.max(0, delay);
         synchronized (lock) {
             if (pending != null) {
-                pending.add(new Pending(PENDING_RUNNABLE, runnable, null, uptime));
+                pending.add(new Pending(PENDING_RUNNABLE, guarded(runnable), null, uptime));
                 return true;
             }
         }
-        return handler.postAtTime(runnable, uptime);
+        return handler.postAtTime(guarded(runnable), uptime);
     }
 
     public boolean postToFrontRunnable(Runnable runnable) {
         final Handler h = handler;
         if (h != null) {
-            return h.postAtFrontOfQueue(runnable);
+            return h.postAtFrontOfQueue(guarded(runnable));
         }
         synchronized (lock) {
             if (pending != null) {
-                pending.add(new Pending(PENDING_FRONT_RUNNABLE, runnable, null, 0));
+                pending.add(new Pending(PENDING_FRONT_RUNNABLE, guarded(runnable), null, 0));
                 return true;
             }
         }
-        return handler.postAtFrontOfQueue(runnable);
+        return handler.postAtFrontOfQueue(guarded(runnable));
     }
 
     public void sendMessage(Message msg, int delay) {
@@ -117,6 +163,10 @@ public class DispatchQueue2 extends Thread {
     }
 
     public void cancelRunnable(Runnable runnable) {
+        synchronized (guardedMap) {
+            Runnable wrapped = guardedMap.get(runnable);
+            if (wrapped != null) runnable = wrapped;
+        }
         final Handler h = handler;
         if (h != null) {
             h.removeCallbacks(runnable);
@@ -226,3 +276,4 @@ public class DispatchQueue2 extends Thread {
         Looper.loop();
     }
 }
+

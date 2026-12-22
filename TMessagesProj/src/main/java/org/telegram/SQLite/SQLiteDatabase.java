@@ -11,6 +11,7 @@ package org.telegram.SQLite;
 import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.NativeLoader;
 
 public class SQLiteDatabase {
 
@@ -24,6 +25,17 @@ public class SQLiteDatabase {
 	}
 
 	public SQLiteDatabase(String fileName) throws SQLiteException {
+		if (!NativeLoader.isVerified()) {
+			try {
+				if (ApplicationLoader.applicationContext != null) {
+					NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
+				}
+			} catch (Throwable ignore) {
+			}
+			if (!NativeLoader.isVerified()) {
+				throw new SQLiteException("Native library not verified, database open deferred");
+			}
+		}
 		sqliteHandle = opendb(fileName, ApplicationLoader.getFilesDirFixed().getPath());
 		isOpen = true;
 	}
@@ -151,3 +163,4 @@ public class SQLiteDatabase {
     native int tryTransactionState(long sqliteHandle);
     native void setInterruptOnBusy(long sqliteHandle, long otherHandle);
 }
+

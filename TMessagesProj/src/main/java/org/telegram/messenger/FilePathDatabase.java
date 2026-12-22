@@ -328,6 +328,9 @@ public class FilePathDatabase {
                     }
                 }
             }
+            if (!NativeLoader.isVerified()) {
+                return;
+            }
             createDatabase(0, false);
             databaseCreated = true;
         }
@@ -662,3 +665,4 @@ public class FilePathDatabase {
         public long messageSize;
     }
 }
+
