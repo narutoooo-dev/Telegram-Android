@@ -799,7 +799,13 @@ public class MediaDataController extends BaseController {
             reactionsList.clear();
             reactionsMap.clear();
             enabledReactionsList.clear();
-            reactionsList.addAll(reactions);
+            for (TLRPC.TL_availableReaction r : reactions) {
+                // Cached rows from older builds can deserialize to
+                // null / null emoticon and crashed Add reaction.
+                if (r != null && r.reaction != null && !r.reaction.isEmpty()) {
+                    reactionsList.add(r);
+                }
+            }
             for (int i = 0; i < reactionsList.size(); i++) {
                 reactionsList.get(i).positionInList = i;
                 reactionsMap.put(reactionsList.get(i).reaction, reactionsList.get(i));
