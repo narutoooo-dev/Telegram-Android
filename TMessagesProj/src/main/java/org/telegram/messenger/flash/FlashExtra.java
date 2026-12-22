@@ -1242,6 +1242,21 @@ final class FlashExtra {
                                         .officialVerification("account");
                                 full.flags2 |= 1 << 12;
                             }
+                            // Disable Sharing (v55): original UserFull
+                            // my/peer flags from the scrubbed profile
+                            // read; every original surface (profile
+                            // menu, FLAG_SECURE, copy/forward/save/
+                            // quote) keys off these two booleans.
+                            full.noforwards_my_enabled = profile
+                                    .optBoolean("_noforwards_my_enabled", false);
+                            full.noforwards_peer_enabled = profile
+                                    .optBoolean("_noforwards_peer_enabled", false);
+                            if (full.noforwards_my_enabled) {
+                                full.flags2 |= 1 << 23;
+                            }
+                            if (full.noforwards_peer_enabled) {
+                                full.flags2 |= 1 << 24;
+                            }
                             full.notify_settings = new TLRPC.TL_peerNotifySettings();
                             // settings serializes unconditionally in
                             // TL_userFull; leaving it null NPE'd when
@@ -2801,4 +2816,5 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 

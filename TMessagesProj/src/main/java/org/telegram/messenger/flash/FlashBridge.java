@@ -348,6 +348,27 @@ public final class FlashBridge {
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final Map<String, Boolean> signaturesByChat =
             new java.util.concurrent.ConcurrentHashMap<>();
+    // Disable Sharing (v55): effective restriction per chat uuid, fed by
+    // every chats row the client sees (dialogs chat_json, toChat,
+    // realtime, toggle RPC). toMessage stamps the original
+    // message.noforwards flag from it so search/downloads/shared-media
+    // surfaces block copy/forward/save even when no UserFull/Chat object
+    // for that peer is loaded yet.
+    static final Map<String, Boolean> noforwardsByChat =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    static void noteNoForwards(JSONObject chat) {
+        if (chat == null || !chat.has("noforwards")) return;
+        String id = cleanText(chat.optString("id", null));
+        if (id != null) {
+            noforwardsByChat.put(id, chat.optBoolean("noforwards", false));
+        }
+    }
+
+    static boolean isNoForwardsChat(String chatUuid) {
+        return chatUuid != null
+                && Boolean.TRUE.equals(noforwardsByChat.get(chatUuid));
+    }
 
     /** Null for missing/empty/literal-null text; trimmed value otherwise. */
     static String cleanText(String value) {
@@ -775,6 +796,12 @@ public final class FlashBridge {
     private static void handleRealtimeChange(String table, String event,
             JSONObject record, JSONObject oldRecord) {
         try {
+            if (table != null && table.startsWith("secret_")) {
+                // Secret chats: ordered qts sync delivers, realtime
+                // only triggers it (typing/read push directly).
+                FlashSecret.onRealtime(table, event, record);
+                return;
+            }
             if ("messages".equals(table)) {
                 JSONObject msg = record != null ? record : oldRecord;
                 if (msg == null) return;
@@ -1150,6 +1177,7 @@ public final class FlashBridge {
                             }
                         });
             } else if ("chats".equals(table) && record != null) {
+                noteNoForwards(record);
                 // Settings/theme/background changed on another device or
                 // by another admin: push the chat object + the original
                 // wallpaper/theme updates so an OPEN chat repaints now,
@@ -1161,6 +1189,49 @@ public final class FlashBridge {
                 TLRPC.Chat chat = toChat(record, 0);
                 updates.chats.add(chat);
                 String type = record.optString("type", "group");
+                if ("direct".equals(type)) {
+                    // Disable Sharing flipped on the other side/device:
+                    // repaint the cached UserFull my/peer flags now so
+                    // FLAG_SECURE + copy/forward/save gates in the open
+                    // chat/profile follow without re-entry. The toggle
+                    // service message does the same via original
+                    // processUpdates; this covers request/accept races
+                    // and chats-row-only changes.
+                    TLRPC.Peer directPeer = peerCache.get(
+                            record.optString("id"));
+                    if (directPeer instanceof TLRPC.TL_peerUser) {
+                        try {
+                            org.telegram.messenger.MessagesController mc =
+                                    org.telegram.messenger.MessagesController
+                                            .getInstance(UserConfig.selectedAccount);
+                            TLRPC.UserFull full = mc.getUserFull(
+                                    directPeer.user_id);
+                            if (full != null) {
+                                boolean nf = record.optBoolean(
+                                        "noforwards", false);
+                                String by = cleanText(record.optString(
+                                        "noforwards_by", null));
+                                boolean both = record.optBoolean(
+                                        "noforwards_both", false);
+                                String me = client().getUserId();
+                                String peerUuid = uuidForLong(
+                                        directPeer.user_id);
+                                full.noforwards_my_enabled = nf
+                                        && (both || (by != null
+                                                && by.equals(me)));
+                                full.noforwards_peer_enabled = nf
+                                        && (both || (by != null
+                                                && by.equals(peerUuid)));
+                                AndroidUtilitiesRun(() ->
+                                        org.telegram.messenger.NotificationCenter
+                                                .getInstance(UserConfig.selectedAccount)
+                                                .postNotificationName(
+                                                        org.telegram.messenger.NotificationCenter.userInfoDidLoad,
+                                                        directPeer.user_id, full));
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
                 if ("channel".equals(type) || "megagroup".equals(type)
                         || "forum".equals(type)
                         || "community".equals(type)) {
@@ -1767,6 +1838,9 @@ public final class FlashBridge {
                 if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
                 FileLog.e(e);
             }
+            // Secret chats: invites/accepts/ciphertext missed while
+            // closed arrive by ordered qts sync (device-bound keys).
+            FlashSecret.start();
             // One-call startup (server v51-v53): flash_bootstrap
             // returns dialogs+me+settings+folders+contacts+flags+
             // limits+freeze+balance+announcements in ONE round trip
@@ -1926,6 +2000,7 @@ public final class FlashBridge {
                 ok(cb, new TLRPC.TL_auth_loggedOut());
             } else if (object instanceof TLRPC.TL_messages_getDialogs) {
                 loadDialogs((TLRPC.TL_messages_getDialogs) object, cb);
+                FlashSecret.syncSoon(false);
             } else if (object instanceof TLRPC.TL_messages_getHistory) {
                 TLRPC.TL_messages_getHistory req = (TLRPC.TL_messages_getHistory) object;
                 loadHistory(req.peer, req.limit <= 0 ? 50 : req.limit,
@@ -2248,6 +2323,8 @@ public final class FlashBridge {
                 TLRPC.TL_messages_getMessagesReactions req =
                         (TLRPC.TL_messages_getMessagesReactions) object;
                 messagesReactions(req.peer, req.id, cb);
+            } else if (FlashSecret.handle(object, cb)) {
+                // secret chats: DH/invite/accept/ciphertext relay
             } else if (FlashFiles.handle(object, cb)) {
                 // upload/download parts
             } else if (FlashStories.handle(object, cb)) {
@@ -3569,6 +3646,7 @@ public final class FlashBridge {
         result.join_to_send = chat.optBoolean("join_to_send", false);
         result.join_request = chat.optBoolean("join_request", false);
         result.noforwards = chat.optBoolean("noforwards", false);
+        noteNoForwards(chat);
         result.slowmode_enabled = chat.optInt("slow_mode_seconds", 0) > 0;
         String username = cleanText(chat.optString("username", null));
         if (username != null) {
@@ -3969,6 +4047,45 @@ public final class FlashBridge {
         JSONObject topicMedia = msg.optJSONObject("media");
         String topicMediaType = topicMedia == null ? ""
                 : topicMedia.optString("type", "");
+        // Disable Sharing service rows (v55): original toggle line and
+        // SharingOffer request tile, in history and realtime alike.
+        // Without this they rendered as empty text bubbles and the
+        // original processUpdates never flipped UserFull my/peer flags.
+        if ("service".equals(msg.optString("kind", ""))
+                && ("noforwards_toggle".equals(topicMediaType)
+                    || "noforwards_request".equals(topicMediaType))) {
+            TLRPC.TL_messageService service = new TLRPC.TL_messageService();
+            service.id = messageIdOf(msg);
+            service.peer_id = peer;
+            service.date = (int) epochSeconds(msg.optString("created_at", null));
+            service.message = "";
+            String nfSender = cleanText(msg.optString("sender_id", null));
+            if (nfSender != null) {
+                TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
+                from.user_id = longId(nfSender);
+                service.from_id = from;
+                service.flags |= 1 << 8;
+                service.out = nfSender.equals(client().getUserId());
+            }
+            boolean nfPrev = topicMedia.optBoolean("prev_value", false);
+            boolean nfNew = topicMedia.optBoolean("new_value", false);
+            if ("noforwards_request".equals(topicMediaType)) {
+                TLRPC.TL_messageActionNoForwardsRequest action =
+                        new TLRPC.TL_messageActionNoForwardsRequest();
+                action.prev_value = nfPrev;
+                action.new_value = nfNew;
+                action.expired = topicMedia.optBoolean("expired", false);
+                if (action.expired) action.flags |= 1;
+                service.action = action;
+            } else {
+                TLRPC.TL_messageActionNoForwardsToggle action =
+                        new TLRPC.TL_messageActionNoForwardsToggle();
+                action.prev_value = nfPrev;
+                action.new_value = nfNew;
+                service.action = action;
+            }
+            return service;
+        }
         if ("service".equals(msg.optString("kind", ""))
                 && ("forum_topic_create".equals(topicMediaType)
                         || "forum_topic_edit".equals(topicMediaType))) {
@@ -4356,6 +4473,13 @@ public final class FlashBridge {
         // Real pin state only (v54 history/search rows carry it):
         // FLAG_24 is the original pinned bit; never set it for rows
         // the server did not mark pinned.
+        // Original per-message restriction flag (FLAG_26): every
+        // original surface checks it beside isPeerNoForwards, and it is
+        // the only signal in global search / downloads / shared media
+        // for a peer whose UserFull was never loaded.
+        message.noforwards = msg.optBoolean("_noforwards", false)
+                || isNoForwardsChat(chatUuid);
+        if (message.noforwards) message.flags |= 1 << 26;
         message.pinned = msg.optBoolean("is_pinned_msg", false)
                 || msg.optBoolean("_pinned", false);
         if (message.pinned) message.flags |= 1 << 24;
@@ -6161,6 +6285,7 @@ public final class FlashBridge {
      * a delta row belongs to a chat this device does not know yet.
      */
     private static void deltaResync() {
+        FlashSecret.syncSoon(true);
         long after = globalMaxSeq.get();
         if (after <= 0 || !client().isLoggedIn()) {
             loadDialogs(null);
@@ -11171,6 +11296,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

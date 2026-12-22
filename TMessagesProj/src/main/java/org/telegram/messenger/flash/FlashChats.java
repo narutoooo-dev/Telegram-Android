@@ -6,6 +6,7 @@ import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_stars;
+import org.telegram.tgnet.tl.TL_update;
 import org.telegram.tgnet.tl.TL_stats;
 
 import java.util.ArrayList;
@@ -293,14 +294,118 @@ final class FlashChats {
             return true;
         }
         if (request instanceof TLRPC.TL_messages_toggleNoForwards) {
+            // Disable Sharing (v55). Root cause of the broken sheet:
+            // the old handler called editChat(chatId) for every peer,
+            // but peerIds returns chatId=null for a user peer, so the
+            // DM toggle always died with CHAT_ID_INVALID and no state
+            // ever existed for UserFull/FLAG_SECURE/copy/forward/save.
+            // Now one server RPC owns DM (Premium gate, SharingOffer
+            // request/accept, my/peer attribution) and group/channel
+            // (change_info admin right), returns the original service
+            // message so MessagesController status + processUpdates
+            // UserFull flipping work exactly as upstream.
             TLRPC.TL_messages_toggleNoForwards req =
                     (TLRPC.TL_messages_toggleNoForwards) request;
-            FlashBridge.peerIds(req.peer, (authorId, chatId, peer) -> {
-                try {
-                    editChat(chatId,
-                            new JSONObject().put("noforwards", req.enabled), cb, false);
-                } catch (Exception e) {
-                    FlashBridge.err(cb, 500, "FLASH_ERROR");
+            FlashBridge.resolveChat(req.peer, new FlashBridge.ChatResolver() {
+                @Override public void onChat(String chatId,
+                                             TLRPC.Peer peer) {
+                    try {
+                        JSONObject args = new JSONObject()
+                                .put("p_chat", chatId)
+                                .put("p_enabled", req.enabled);
+                        String requestMsg = req.request_msg_id != 0
+                                ? FlashBridge.uuidForInt(req.request_msg_id)
+                                : null;
+                        args.put("p_request_msg", requestMsg == null
+                                ? JSONObject.NULL : requestMsg);
+                        FlashBridge.client().rpc("flash_toggle_noforwards",
+                                args,
+                            new FlashSupabaseClient.Callback<JSONArray>() {
+                                @Override public void onSuccess(JSONArray rows) {
+                                    JSONObject result = rows.length() > 0
+                                            ? rows.optJSONObject(0) : null;
+                                    if (result == null && rows.length() > 0) {
+                                        try {
+                                            result = new JSONObject(
+                                                    rows.optString(0));
+                                        } catch (Exception ignored) {}
+                                    }
+                                    if (result == null) {
+                                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                                        return;
+                                    }
+                                    JSONObject chat = result.optJSONObject("chat");
+                                    JSONObject msg = result.optJSONObject("message");
+                                    FlashBridge.noteNoForwards(chat);
+                                    TLRPC.TL_updates res =
+                                            new TLRPC.TL_updates();
+                                    if (chat != null) {
+                                        res.chats.add(FlashBridge.toChat(chat, 0));
+                                    }
+                                    Runnable finish = () -> {
+                                        FlashBridge.ok(cb, res);
+                                        FlashBridge.loadDialogs(null);
+                                    };
+                                    if (msg == null) {
+                                        // Group/channel toggle or a
+                                        // rejected offer: no service
+                                        // line in the original.
+                                        finish.run();
+                                        return;
+                                    }
+                                    FlashBridge.registerMessageRow(msg);
+                                    TLRPC.Message message =
+                                            FlashBridge.toMessage(msg, peer);
+                                    res.date = message.date;
+                                    String type = FlashBridge.chatTypeOf(chatId);
+                                    if ("channel".equals(type)) {
+                                        TL_update.TL_updateNewChannelMessage update =
+                                                new TL_update.TL_updateNewChannelMessage();
+                                        update.message = message;
+                                        update.pts = message.id;
+                                        update.pts_count = 1;
+                                        res.updates.add(update);
+                                    } else {
+                                        TL_update.TL_updateNewMessage update =
+                                                new TL_update.TL_updateNewMessage();
+                                        update.message = message;
+                                        update.pts = message.id;
+                                        update.pts_count = 1;
+                                        res.updates.add(update);
+                                    }
+                                    // Sender identity for the service
+                                    // line / offer tile name.
+                                    ArrayList<String> ids = new ArrayList<>();
+                                    String sender = FlashBridge.cleanText(
+                                            msg.optString("sender_id", null));
+                                    if (sender != null) ids.add(sender);
+                                    if (peer instanceof TLRPC.TL_peerUser) {
+                                        String peerUuid = FlashBridge
+                                                .uuidForLong(peer.user_id);
+                                        if (peerUuid != null
+                                                && !ids.contains(peerUuid)) {
+                                            ids.add(peerUuid);
+                                        }
+                                    }
+                                    if (ids.isEmpty()) {
+                                        finish.run();
+                                    } else {
+                                        FlashBridge.loadProfiles(ids, users -> {
+                                            res.users.addAll(users);
+                                            finish.run();
+                                        });
+                                    }
+                                }
+                                @Override public void onError(int code, String msg) {
+                                    settingsError(cb, code, msg);
+                                }
+                            });
+                    } catch (Exception e) {
+                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                }
+                @Override public void onError() {
+                    FlashBridge.err(cb, 400, "PEER_ID_INVALID");
                 }
             });
             return true;
@@ -2644,7 +2749,9 @@ final class FlashChats {
                 "USER_BANNED_IN_CHANNEL", "LINK_NOT_MODIFIED",
                 "CHANNEL_INVALID", "TOPIC_DELETED",
                 "CHANNEL_ALREADY_LINKED", "CHANNELS_TOO_MUCH",
-                "CHANNEL_PRIVATE", "PEER_ID_INVALID"};
+                "CHANNEL_PRIVATE", "PEER_ID_INVALID",
+                "CHAT_FORWARDS_RESTRICTED", "PREMIUM_ACCOUNT_REQUIRED",
+                "MSG_ID_INVALID"};
         for (String text : known) {
             if (m.contains(text)) {
                 FlashBridge.err(cb, 403, text);
@@ -4221,6 +4328,86 @@ final class FlashChats {
                                                     new TLRPC.TL_updates());
                                             return;
                                         }
+                                        // Disable Sharing (v55): never
+                                        // start a forward out of a
+                                        // restricted chat, including
+                                        // drop_author (forward without
+                                        // author) which strips the
+                                        // forward marker. The server
+                                        // trigger is the backstop; this
+                                        // keeps the original error and
+                                        // sends nothing at all instead
+                                        // of a partial album.
+                                        java.util.Set<String> sourceChats =
+                                                new java.util.HashSet<>();
+                                        for (int i = 0; i < rows.length(); i++) {
+                                            JSONObject row = rows.optJSONObject(i);
+                                            String src = row == null ? null
+                                                    : FlashBridge.cleanText(
+                                                            row.optString("chat_id", null));
+                                            if (src != null && !src.equals(chatId)) {
+                                                sourceChats.add(src);
+                                            }
+                                        }
+                                        for (String src : sourceChats) {
+                                            if (FlashBridge.isNoForwardsChat(src)) {
+                                                FlashBridge.err(cb, 403,
+                                                        "CHAT_FORWARDS_RESTRICTED");
+                                                return;
+                                            }
+                                        }
+                                        if (!sourceChats.isEmpty()) {
+                                            // Cache may be cold (search /
+                                            // shared media entry): verify
+                                            // against the server rows
+                                            // before sending anything.
+                                            FlashBridge.client().select("chats",
+                                                    "id=in.(" + String.join(",", sourceChats)
+                                                            + ")&select=id,noforwards",
+                                                new FlashSupabaseClient.Callback<JSONArray>() {
+                                                    @Override public void onSuccess(JSONArray chats) {
+                                                        for (int i = 0; i < chats.length(); i++) {
+                                                            JSONObject row = chats.optJSONObject(i);
+                                                            FlashBridge.noteNoForwards(row);
+                                                            if (row != null && row.optBoolean("noforwards", false)) {
+                                                                FlashBridge.err(cb, 403,
+                                                                        "CHAT_FORWARDS_RESTRICTED");
+                                                                return;
+                                                            }
+                                                        }
+                                                        forwardRows(req, rows, ids, chatId, peer, cb);
+                                                    }
+                                                    @Override public void onError(int code, String msg) {
+                                                        // Server trigger still
+                                                        // enforces; do not block
+                                                        // a legitimate forward
+                                                        // on a read failure.
+                                                        forwardRows(req, rows, ids, chatId, peer, cb);
+                                                    }
+                                                });
+                                            return;
+                                        }
+                                        forwardRows(req, rows, ids, chatId, peer, cb);
+                                    }
+                                    @Override public void onError() {
+                                        FlashBridge.err(cb, 400,
+                                                "PEER_ID_INVALID");
+                                    }
+                                });
+                    }
+                    @Override public void onError(int code, String msg) {
+                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                });
+    }
+
+    /** Forward body split out for the Disable Sharing pre-check above;
+     *  behaviour is the previous inline loop unchanged. */
+    private static void forwardRows(TLRPC.TL_messages_forwardMessages req,
+                                    JSONArray rows, ArrayList<String> ids,
+                                    String chatId, TLRPC.Peer peer,
+                                    RequestDelegate cb) {
+                                        {
                                         // Preserve album grouping when
                                         // forwarding several grouped items.
                                         java.util.Map<String, String> groupedMap =
@@ -4444,17 +4631,7 @@ final class FlashChats {
                                                         }
                                                     });
                                         }
-                                    }
-                                    @Override public void onError() {
-                                        FlashBridge.err(cb, 400,
-                                                "PEER_ID_INVALID");
-                                    }
-                                });
-                    }
-                    @Override public void onError(int code, String msg) {
-                        FlashBridge.err(cb, 500, "FLASH_ERROR");
-                    }
-                });
+                                        }
     }
 
     private static void sendMedia(TLRPC.InputPeer peer, TLRPC.InputMedia media,
@@ -6752,6 +6929,7 @@ final class FlashChats {
     }
 
 }
+
 
 
 

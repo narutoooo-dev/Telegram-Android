@@ -155,6 +155,19 @@ public final class FlashPush {
         } catch (Exception ignored) {}
     }
 
+    /** After a secret-chat invite/message, ask the server to push
+     *  the other participant. Payload is generic by design (original
+     *  secret push): sender name + "You have a new message", never
+     *  content, which the server cannot read anyway. */
+    public static void requestSecretPush(long secretChatId) {
+        if (secretChatId <= 0) return;
+        try {
+            requestPush(new JSONObject()
+                    .put("type", "secret")
+                    .put("secret_chat_id", secretChatId));
+        } catch (Exception ignored) {}
+    }
+
     /** When starting a 1:1 call, ask the server to ring the callee. */
     public static void requestCallPush(String toUserId, boolean video) {
         if (toUserId == null || toUserId.isEmpty()) return;
@@ -195,6 +208,7 @@ public final class FlashPush {
             long chatId = parseLong(data.get("chat_dialog_id"));
             long topicId = parseLong(data.get("topic_id"));
             long messageSeq = parseLong(data.get("message_seq"));
+            long secretChatId = parseLong(data.get("secret_chat_id"));
             String chatUuid = data.getOrDefault("chat_id", "");
 
             ensureChannels(context);
@@ -203,8 +217,15 @@ public final class FlashPush {
             intent.setPackage(context.getPackageName());
             intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                     | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            if (chatId != 0) intent.putExtra("chatId", chatId);
-            if (userId != 0) intent.putExtra("userId", userId);
+            if (secretChatId != 0
+                    && secretChatId <= Integer.MAX_VALUE) {
+                // Original openchat encId extra -> secret chat.
+                // LaunchActivity checks it only when chat/user are 0.
+                intent.putExtra("encId", (int) secretChatId);
+            } else {
+                if (chatId != 0) intent.putExtra("chatId", chatId);
+                if (userId != 0) intent.putExtra("userId", userId);
+            }
             // Original LaunchActivity openchat extras: land in the
             // exact topic/message, not the forum topic list.
             if (topicId != 0) intent.putExtra("topicId", topicId);
@@ -285,3 +306,4 @@ public final class FlashPush {
         }
     }
 }
+

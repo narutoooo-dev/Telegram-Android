@@ -502,6 +502,41 @@ public final class FlashFiles {
             downloadRange(ref[0], ref[1], req.offset, req.limit, cb);
             return;
         }
+        if (req.location instanceof TLRPC.TL_inputEncryptedFileLocation) {
+            // Secret-chat media: bytes in the private secret-media
+            // bucket are the original client's encrypted file (key
+            // inside the E2E message); resolve id -> path server-side
+            // (participant-only RPC + storage RLS), then range-read.
+            TLRPC.TL_inputEncryptedFileLocation encLocation =
+                    (TLRPC.TL_inputEncryptedFileLocation) req.location;
+            FlashSecret.resolveFilePath(encLocation.id,
+                    encLocation.access_hash, path -> {
+                if (path == null) {
+                    FlashBridge.err(cb, 404, "FILE_REFERENCE_EXPIRED");
+                } else {
+                    downloadRange("secret-media", path,
+                            req.offset, req.limit, cb);
+                }
+            });
+            return;
+        }
+        if (req.location instanceof TLRPC.TL_inputDocumentFileLocation
+                && (req.location.file_reference == null
+                    || req.location.file_reference.length == 0)) {
+            // Secret-chat external document (sticker): id-only
+            // reference, resolve catalog bucket/path, then range-read.
+            TLRPC.TL_inputDocumentFileLocation docLocation =
+                    (TLRPC.TL_inputDocumentFileLocation) req.location;
+            FlashSecret.resolveDocumentPath(docLocation.id,
+                    (bucket, path) -> {
+                if (bucket == null || path == null) {
+                    FlashBridge.err(cb, 404, "FILE_REFERENCE_EXPIRED");
+                } else {
+                    downloadRange(bucket, path, req.offset, req.limit, cb);
+                }
+            });
+            return;
+        }
         if (req.location instanceof TLRPC.TL_inputPeerPhotoFileLocation) {
             TLRPC.TL_inputPeerPhotoFileLocation peerLocation =
                     (TLRPC.TL_inputPeerPhotoFileLocation) req.location;
@@ -554,4 +589,5 @@ public final class FlashFiles {
         });
     }
 }
+
 
