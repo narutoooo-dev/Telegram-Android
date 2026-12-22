@@ -36,6 +36,7 @@ import org.telegram.messenger.EmuDetector;
 import org.telegram.messenger.FeedReports;
 import org.telegram.messenger.FileLoadOperation;
 import org.telegram.messenger.FileLoader;
+import org.telegram.messenger.NativeLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.flash.FlashBridge;
 import org.telegram.messenger.flash.FlashConnection;
@@ -783,7 +784,8 @@ public class ConnectionsManager extends BaseController {
     }
 
     public boolean isTestBackend() {
-        return native_isTestBackend(currentAccount) != 0;
+        return NativeLoader.isVerified()
+                && native_isTestBackend(currentAccount) != 0;
     }
 
     public void resumeNetworkMaybe() {
@@ -882,11 +884,27 @@ public class ConnectionsManager extends BaseController {
     }
 
     public static void onUpdate(final int currentAccount) {
-        Utilities.stageQueue.postRunnable(() -> AccountInstance.getInstance(currentAccount).getMessagesController().updateTimerProc());
+        if (!NativeLoader.isVerified()) return;
+        Utilities.stageQueue.postRunnable(() -> {
+            if (!NativeLoader.isVerified()) return;
+            try {
+                AccountInstance.getInstance(currentAccount).getMessagesController().updateTimerProc();
+            } catch (UnsatisfiedLinkError | NoClassDefFoundError e) {
+                FileLog.e(e);
+            }
+        });
     }
 
     public static void onSessionCreated(final int currentAccount) {
-        Utilities.stageQueue.postRunnable(() -> AccountInstance.getInstance(currentAccount).getMessagesController().getDifference());
+        if (!NativeLoader.isVerified()) return;
+        Utilities.stageQueue.postRunnable(() -> {
+            if (!NativeLoader.isVerified()) return;
+            try {
+                AccountInstance.getInstance(currentAccount).getMessagesController().getDifference();
+            } catch (UnsatisfiedLinkError | NoClassDefFoundError e) {
+                FileLog.e(e);
+            }
+        });
     }
 
     public static void onConnectionStateChanged(final int state, final int currentAccount) {
@@ -1622,5 +1640,6 @@ public class ConnectionsManager extends BaseController {
 
 
 }
+
 
 

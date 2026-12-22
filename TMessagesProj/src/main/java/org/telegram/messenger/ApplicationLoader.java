@@ -249,6 +249,13 @@ public class ApplicationLoader extends Application {
         // skipped init entirely and crashed on null controllers. Each
         // subsystem is isolated below; the flag is set only at the end,
         // so a failed pass can be retried by the next entry point.
+        if (FlashCrashDiag.gatePending()) {
+            // Push/widget/provider entry while a crash report is
+            // gated: native is already loaded in attachBaseContext;
+            // do not run post-init/controllers behind the gate.
+            FlashCrashDiag.stage("post_init_deferred_crash_gate");
+            return;
+        }
         FlashCrashDiag.stage("post_init_start");
         try {
             NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
@@ -1004,6 +1011,7 @@ public class ApplicationLoader extends Application {
         return null;
     }
 }
+
 
 
 

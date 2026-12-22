@@ -701,6 +701,20 @@ public final class FlashCrashDiag {
             seq = p != null ? p.getLong("pending_seq", 0) : 0;
         }
         if (full == null || full.isEmpty()) return false;
+        // Loop-breaker: never gate twice on the same report seq.
+        // If a previous gate launch died before dismiss, the
+        // report is already persisted/uploaded; acknowledge and
+        // proceed instead of crash-looping on the dialog.
+        synchronized (LOCK) {
+            SharedPreferences p = prefs();
+            if (p != null && seq != 0) {
+                if (p.getLong("gate_shown_seq", 0) == seq) {
+                    acknowledge(seq);
+                    return false;
+                }
+                p.edit().putLong("gate_shown_seq", seq).commit();
+            }
+        }
         uploadPendingAsync();
         String summary = full.length() > 30_000
                 ? full.substring(0, 30_000)
@@ -790,4 +804,5 @@ public final class FlashCrashDiag {
         }
     }
 }
+
 
