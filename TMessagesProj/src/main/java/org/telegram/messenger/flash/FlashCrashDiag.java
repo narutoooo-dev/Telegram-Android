@@ -88,11 +88,96 @@ public final class FlashCrashDiag {
             FileLog.e(e);
         }
         stage("diag_installed");
+        // Upload any pending crash evidence to the server immediately,
+        // before anything else can crash again: a launch crash loop
+        // means the in-app dialog may never get a chance to show.
+        try {
+            new Thread(FlashCrashDiag::uploadPendingToServer,
+                    "flash-crash-upload").start();
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static void uploadPendingToServer() {
+        try {
+            StringBuilder body = new StringBuilder();
+            SharedPreferences pCheck = prefs();
+            long pendingAt = pCheck != null
+                    ? pCheck.getLong("pending_at", 0) : 0;
+            long uploadedAt = pCheck != null
+                    ? pCheck.getLong("pending_uploaded_at", -1) : -1;
+            String pending = pendingAt != uploadedAt
+                    ? readPendingReport() : null;
+            if (pending != null) body.append(pending).append("\n");
+            String exits = systemExitReport();
+            if (exits != null) body.append(exits).append("\n");
+            SharedPreferences p = prefs();
+            String prevStage = p != null
+                    ? p.getString("prev_last_stage", "") : "";
+            if (body.length() == 0) {
+                if (prevStage == null || prevStage.isEmpty()
+                        || "stable".equals(prevStage)
+                        || "diag_installed".equals(prevStage)) {
+                    return;
+                }
+                body.append(header())
+                        .append("previous_start_died_at_stage=")
+                        .append(prevStage).append("\n");
+            }
+            org.json.JSONObject json = new org.json.JSONObject();
+            Context c = ctx();
+            json.put("package", c != null ? c.getPackageName() : "");
+            json.put("device", Build.MANUFACTURER + " " + Build.MODEL);
+            json.put("android", Build.VERSION.RELEASE
+                    + " sdk=" + Build.VERSION.SDK_INT);
+            json.put("last_stage", prevStage == null ? "" : prevStage);
+            String report = body.toString();
+            if (report.length() > 200_000) {
+                report = report.substring(0, 200_000);
+            }
+            json.put("report", report);
+            java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
+                    new java.net.URL(FlashServerConfig.REST_URL
+                            + "/crash_reports").openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(10_000);
+            conn.setReadTimeout(10_000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("apikey",
+                    FlashServerConfig.SUPABASE_ANON_KEY);
+            conn.setRequestProperty("Authorization", "Bearer "
+                    + FlashServerConfig.SUPABASE_ANON_KEY);
+            conn.setRequestProperty("Content-Type", "application/json");
+            try (java.io.OutputStream out = conn.getOutputStream()) {
+                out.write(json.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300 && pending != null) {
+                // Keep local copy for the in-app dialog; mark uploaded
+                // so we do not resend the same report every start.
+                if (p != null) {
+                    p.edit().putLong("pending_uploaded_at",
+                            p.getLong("pending_at", 0)).commit();
+                }
+            }
+            conn.disconnect();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
     }
 
     /** Breadcrumb: committed synchronously so process death keeps it. */
     public static void stage(String name) {
         lastStage = name;
+        try {
+            SharedPreferences p0 = prefs();
+            if (p0 != null && "diag_installed".equals(name)) {
+                String prev = p0.getString("last_stage", "");
+                p0.edit().putString("prev_last_stage",
+                        prev == null ? "" : prev).commit();
+            }
+        } catch (Throwable ignore) {
+        }
         try {
             SharedPreferences p = prefs();
             if (p != null) {
@@ -358,3 +443,4 @@ public final class FlashCrashDiag {
         }
     }
 }
+
