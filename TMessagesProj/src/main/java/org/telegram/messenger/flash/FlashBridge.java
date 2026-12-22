@@ -1011,6 +1011,21 @@ public final class FlashBridge {
                     loadDialogs(null);
                     if ("INSERT".equals(event)) {
                         deliverRealtimeChannelPost(chatUuid, msg);
+                        // Bot/private/group chat not in peer cache yet:
+                        // the reply was dropped and only appeared after
+                        // exit/re-enter. Retry once dialogs resync has
+                        // populated the peer (un-consume dedup first).
+                        seenMessageIds.remove(msg.optString("id"));
+                        final JSONObject retryMsg = msg;
+                        FlashGuard.delayed("rt-retry-" + msg.optString("id"),
+                                1500, () -> {
+                                    if (peerCache.get(chatUuid) != null) {
+                                        handleRealtimeChange("messages",
+                                                "INSERT", retryMsg, null);
+                                    } else {
+                                        deltaResync();
+                                    }
+                                });
                     }
                     return;
                 }
