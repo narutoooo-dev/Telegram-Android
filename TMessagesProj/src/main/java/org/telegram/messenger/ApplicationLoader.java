@@ -9,6 +9,7 @@
 package org.telegram.messenger;
 
 import org.telegram.messenger.flash.FlashMapsProvider;
+import org.telegram.messenger.flash.FlashCrashDiag;
 import org.telegram.messenger.flash.FlashStartupHeal;
 import org.telegram.messenger.simbinding.SimBindController;
 import android.annotation.SuppressLint;
@@ -221,6 +222,7 @@ public class ApplicationLoader extends Application {
         // skipped init entirely and crashed on null controllers. Each
         // subsystem is isolated below; the flag is set only at the end,
         // so a failed pass can be retried by the next entry point.
+        FlashCrashDiag.stage("post_init_start");
         try {
             NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
         } catch (Throwable e) {
@@ -362,6 +364,7 @@ public class ApplicationLoader extends Application {
             }
         }, 1500);
         applicationInited = true;
+        FlashCrashDiag.stage("post_init_done");
         // HTML widgets: the isolated engine's process up front, after the app's own start, so that a widget's first
         // frame does not wait for it.
         AndroidUtilities.runOnUIThread(() -> Utilities.globalQueue.postRunnable(() -> {
@@ -384,6 +387,14 @@ public class ApplicationLoader extends Application {
         }
 
         super.onCreate();
+        // Crash diagnostics first: full stack + stage breadcrumbs are
+        // persisted before process death and shown next open in the
+        // original dialog (no new screen). Must precede heal/native.
+        try {
+            FlashCrashDiag.install();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
 
         // The widget engine's isolated process has no files, network or accounts: none of the client starts there.
         if (org.telegram.utils.twidget.WidgetEngineService.isEngineProcess()) {
@@ -427,18 +438,24 @@ public class ApplicationLoader extends Application {
         // if the previous two cold starts died before a stable chat
         // list, this posts a rebuildable-cache quarantine ahead of
         // the cached-dialogs read (session/chats/settings preserved).
+        FlashCrashDiag.stage("before_heal");
         try {
             FlashStartupHeal.beginColdStart();
         } catch (Throwable e) {
             FileLog.e(e);
         }
 
-        NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
-
+        // Native load failure must not be an invisible splash->exit
+        // loop: record the full error for the next-open report and
+        // let the original screens open instead of throwing here.
+        FlashCrashDiag.stage("before_native_libs");
         try {
+            NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
             ConnectionsManager.native_setJava(false);
-        } catch (UnsatisfiedLinkError error) {
-            throw new RuntimeException("can't load native libraries " +  Build.CPU_ABI + " lookup folder " + NativeLoader.getAbiFolder());
+            FlashCrashDiag.stage("native_libs_ok");
+        } catch (Throwable error) {
+            FileLog.e(error);
+            FlashCrashDiag.stage("native_libs_failed: " + error);
         }
         new ForegroundDetector(this) {
             @Override
@@ -874,6 +891,7 @@ public class ApplicationLoader extends Application {
         return null;
     }
 }
+
 
 
 

@@ -117,6 +117,7 @@ import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.flash.FlashBridge;
+import org.telegram.messenger.flash.FlashCrashDiag;
 import org.telegram.messenger.flash.FlashStartupHeal;
 import org.telegram.messenger.FingerprintController;
 import org.telegram.messenger.FlagSecureReason;
@@ -404,6 +405,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        FlashCrashDiag.stage("launch_on_create");
         isActive = true;
         activeInstanceCount++;
         if (BuildVars.DEBUG_VERSION) {
@@ -591,12 +593,27 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
         LiteMode.addOnPowerSaverAppliedListener(onPowerSaverCallback = this::onPowerSaver);
         if (actionBarLayout.getFragmentStack().isEmpty() && (layersActionBarLayout == null || layersActionBarLayout.getFragmentStack().isEmpty())) {
+            FlashCrashDiag.stage("before_main_fragment");
             if (!flashSignedIn()) {
                 actionBarLayout.addFragmentToStack(getClientNotActivatedFragment());
             } else {
-                MainTabsActivity mainTabsActivity = new MainTabsActivity();
-                actionBarLayout.addFragmentToStack(mainTabsActivity);
+                try {
+                    MainTabsActivity mainTabsActivity = new MainTabsActivity();
+                    actionBarLayout.addFragmentToStack(mainTabsActivity);
+                } catch (Throwable e) {
+                    // A poisoned cached row must not exit at splash:
+                    // log full error (diag handler keeps it if the
+                    // process still dies) and open the original
+                    // dialogs screen directly instead.
+                    if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+                    FileLog.e(e);
+                    FlashCrashDiag.stage("main_fragment_failed: " + e);
+                    Bundle dialogsArgs = new Bundle();
+                    dialogsArgs.putInt("dialogsType", DialogsActivity.DIALOGS_TYPE_DEFAULT);
+                    actionBarLayout.addFragmentToStack(new DialogsActivity(dialogsArgs));
+                }
             }
+            FlashCrashDiag.stage("main_fragment_added");
 
             try {
                 if (savedInstanceState != null) {
@@ -7305,6 +7322,11 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     @Override
     protected void onResume() {
         super.onResume();
+        FlashCrashDiag.stage("launch_resumed");
+        // Show last crash's full report once, original dialog only,
+        // after the original screens are actually up.
+        AndroidUtilities.runOnUIThread(
+                () -> FlashCrashDiag.showPendingReportIfAny(this), 1200);
         WidgetMedia.onAppPaused(false);
         isResumed = true;
         PipCoordinator.getInstance().onActivityResume(this);
@@ -7340,6 +7362,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                     if (isResumed && actionBarLayout != null
                             && !actionBarLayout.getFragmentStack().isEmpty()) {
                         FlashStartupHeal.markStable();
+                        FlashCrashDiag.stage("stable");
                     }
                 }, 8000);
         showLanguageAlert(false);
@@ -9643,6 +9666,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 }
+
 
 
 

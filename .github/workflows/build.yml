@@ -15,7 +15,7 @@ on:
         description: 'Which variants to build'
         type: choice
         default: release
-        options: [release, beta, admin, release-admin, all]
+        options: [release, beta, admin, release-admin, debug, release-admin-debug, all]
   # Push trigger disabled by Naruto 2026-12-20: batch all updates first,
   # dispatch ONE final release+admin build at the end (variants input).
 
@@ -45,6 +45,8 @@ jobs:
             beta) M=$(echo "$ALL" | jq -c '[.[] | select(.variant | startswith("beta"))]') ;;
             admin) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "admin")]') ;;
             release-admin) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "release" or .variant == "admin")]') ;;
+            debug) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "debug")]') ;;
+            release-admin-debug) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "release" or .variant == "admin" or .variant == "debug")]') ;;
             *) M=$(echo "$ALL" | jq -c '[.[] | select(.variant == "release")]') ;;
           esac
           echo "matrix={\"include\":$M}" >> "$GITHUB_OUTPUT"
@@ -163,3 +165,4 @@ jobs:
             **/app.apk
             *.apk
           if-no-files-found: error
+
