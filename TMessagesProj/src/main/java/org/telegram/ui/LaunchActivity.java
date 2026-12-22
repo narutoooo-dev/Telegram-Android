@@ -7336,7 +7336,12 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         // A poisoned cached row crashes during first render, before
         // this fires, so the next start sees the evidence.
         AndroidUtilities.runOnUIThread(
-                FlashStartupHeal::markStable, 1000);
+                () -> {
+                    if (isResumed && actionBarLayout != null
+                            && !actionBarLayout.getFragmentStack().isEmpty()) {
+                        FlashStartupHeal.markStable();
+                    }
+                }, 8000);
         showLanguageAlert(false);
         Utilities.stageQueue.postRunnable(() -> {
             ApplicationLoader.mainInterfacePausedStageQueue = false;

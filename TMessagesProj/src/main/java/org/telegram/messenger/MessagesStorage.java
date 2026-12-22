@@ -2244,6 +2244,10 @@ public class MessagesStorage extends BaseController {
      * storage queue ahead of the cached-dialogs read.
      */
     public void flashQuarantineRebuildableCache(Runnable onDone) {
+        flashQuarantineRebuildableCache(onDone, false);
+    }
+
+    public void flashQuarantineRebuildableCache(Runnable onDone, boolean escalate) {
         storageQueue.postRunnable(() -> {
             try {
                 String[] tables = {
@@ -2271,6 +2275,21 @@ public class MessagesStorage extends BaseController {
                                 .stepThis().dispose();
                     } catch (Exception ignored) {
                         // Table absent in this schema version.
+                    }
+                }
+                if (escalate) {
+                    // Identity cache an older build may have poisoned
+                    // (null photo/status/title): server rebuilds it
+                    // via bootstrap; session/settings preserved.
+                    String[] identity = {"users", "chats",
+                            "dialog_photos", "dialog_photos_count",
+                            "media_v4", "media_holes_v2",
+                            "media_holes_topics", "user_settings"};
+                    for (String table : identity) {
+                        try {
+                            database.executeFast("DELETE FROM " + table)
+                                    .stepThis().dispose();
+                        } catch (Exception ignored) {}
                     }
                 }
                 FileLog.e("flashQuarantineRebuildableCache done");
@@ -12074,6 +12093,29 @@ public class MessagesStorage extends BaseController {
         state.dispose();
     }
 
+    /** Repair null fields older builds may have cached; original
+     *  screens dereference these on first render (launch crash). */
+    static void flashSanitizeUser(TLRPC.User user) {
+        if (user == null) return;
+        if (user.first_name == null) user.first_name = "";
+        if (user.last_name == null) user.last_name = "";
+        if (user.username == null) user.username = "";
+        if (user.phone == null) user.phone = "";
+        if (user.photo == null) user.photo = new TLRPC.TL_userProfilePhotoEmpty();
+        if (user.status == null) user.status = new TLRPC.TL_userStatusOffline();
+        if (user.usernames == null) user.usernames = new java.util.ArrayList<>();
+        if (user.restriction_reason == null) user.restriction_reason = new java.util.ArrayList<>();
+    }
+
+    static void flashSanitizeChat(TLRPC.Chat chat) {
+        if (chat == null) return;
+        if (chat.title == null) chat.title = "";
+        if (chat.username == null) chat.username = "";
+        if (chat.photo == null) chat.photo = new TLRPC.TL_chatPhotoEmpty();
+        if (chat.usernames == null) chat.usernames = new java.util.ArrayList<>();
+        if (chat.restriction_reason == null) chat.restriction_reason = new java.util.ArrayList<>();
+    }
+
     public void getUsersInternal(ArrayList<Long> userIds, ArrayList<TLRPC.User> result) throws Exception {
         getUsersInternal(userIds, result, false);
     }
@@ -12102,6 +12144,7 @@ public class MessagesStorage extends BaseController {
                         TLRPC.User user = TLRPC.User.TLdeserialize(data, data.readInt32(false), false);
                         data.reuse();
                         if (user != null) {
+                            flashSanitizeUser(user);
                             if (user.status != null) {
                                 user.status.expires = cursor.intValue(1);
                             }
@@ -12143,6 +12186,7 @@ public class MessagesStorage extends BaseController {
                         TLRPC.User user = TLRPC.User.TLdeserialize(data, data.readInt32(false), false);
                         data.reuse();
                         if (user != null) {
+                            flashSanitizeUser(user);
                             if (user.status != null) {
                                 user.status.expires = cursor.intValue(1);
                             }
@@ -12174,6 +12218,7 @@ public class MessagesStorage extends BaseController {
                     TLRPC.Chat chat = TLRPC.Chat.TLdeserialize(data, data.readInt32(false), false, parseFullData);
                     data.reuse();
                     if (chat != null) {
+                        flashSanitizeChat(chat);
                         result.add(chat);
                         if (chat.linked_monoforum_id != 0) {
                             if (loadMore == null) {

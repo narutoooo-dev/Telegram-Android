@@ -53,11 +53,13 @@ import org.telegram.messenger.UserConfig;
 public final class FlashStartupHeal {
 
     /** Bump when the quarantine scope changes; recorded for support. */
-    static final int HEAL_VERSION = 4;
+    static final int HEAL_VERSION = 5;
     private static final int LOOP_THRESHOLD = 2;
 
     private static volatile boolean begun;
     private static volatile boolean quarantinePosted;
+    private static volatile long startElapsed;
+    private static volatile boolean stableReached;
 
     private FlashStartupHeal() {}
 
@@ -87,6 +89,8 @@ public final class FlashStartupHeal {
     public static boolean beginColdStart() {
         if (begun) return quarantinePosted;
         begun = true;
+        startElapsed = android.os.SystemClock.elapsedRealtime();
+        stableReached = false;
         try {
             // Admin is a separate app sharing this Application class
             // but never reaches LaunchActivity.markStable(); its
@@ -124,9 +128,14 @@ public final class FlashStartupHeal {
                 // the poisoned rows. Server rebuilds via the
                 // normal startupSync dialogs resync.
                 try {
+                    // Escalation: a loop AFTER a previous quarantine
+                    // means the poison lives in preserved identity
+                    // cache (users/chats/photos) -- drop that too;
+                    // session/settings/contacts/drafts untouched.
+                    boolean escalate = intPref(p, "quarantines", 0) >= 2;
                     MessagesStorage.getInstance(UserConfig.clampAccount(
                             UserConfig.selectedAccount))
-                            .flashQuarantineRebuildableCache(null);
+                            .flashQuarantineRebuildableCache(null, escalate);
                 } catch (Throwable e) {
                     if (e instanceof VirtualMachineError) {
                         throw (VirtualMachineError) e;
@@ -160,10 +169,18 @@ public final class FlashStartupHeal {
      * healthy cache, resetting avatars to initials.)
      */
     public static void markBackgrounded() {
-        markStable();
+        // v5: a pause inside the first seconds (finish/redirect/
+        // crash-after-pause, splash still up) must NOT erase loop
+        // evidence; only a start that actually reached the screens
+        // or lived a while counts as a normal exit.
+        if (stableReached
+                || android.os.SystemClock.elapsedRealtime() - startElapsed > 8_000) {
+            markStable();
+        }
     }
 
     public static void markStable() {
+        stableReached = true;
         try {
             SharedPreferences p = prefs();
             if (p == null) return;
