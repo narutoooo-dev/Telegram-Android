@@ -1005,8 +1005,17 @@ public class MainActivity extends Activity {
      * instead of presenting the same refresh token twice (reuse can
      * revoke the whole session family server-side).
      */
+    private boolean retriedRefresh;
+
     private int refreshSession(String staleAccessToken) {
         synchronized (refreshLock) {
+            retriedRefresh = false;
+            return refreshSessionLocked(staleAccessToken);
+        }
+    }
+
+    private int refreshSessionLocked(String staleAccessToken) {
+        {
             if (refreshToken == null) return REFRESH_REJECTED;
             if (staleAccessToken != null && !staleAccessToken.equals(token)
                     && token != null
@@ -1054,10 +1063,30 @@ public class MainActivity extends Activity {
                             session.optString("refresh_token", refreshToken));
                     return REFRESH_OK;
                 }
-                if (code == 400 || code == 401
-                        || (code == 403 && text.contains("banned"))) {
-                    return REFRESH_REJECTED;
+                // Only a DEFINITIVE rejection ends the session.
+                // A bare 400/401 can be a transient auth-server
+                // hiccup or refresh-token reuse inside the server
+                // reuse interval (process died after rotation but
+                // before the response landed): retry once after a
+                // short wait, then keep the session on anything
+                // that is not an explicit invalid/revoked grant.
+                boolean definitive = text.contains("invalid_grant")
+                        || text.contains("refresh_token_not_found")
+                        || text.contains("refresh_token_already_used")
+                        || text.contains("session_not_found")
+                        || text.contains("user_banned")
+                        || (code == 403 && text.contains("banned"));
+                if ((code == 400 || code == 401) && !definitive
+                        && !retriedRefresh) {
+                    retriedRefresh = true;
+                    try { Thread.sleep(2000); }
+                    catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return refreshSessionLocked(staleAccessToken);
                 }
+                retriedRefresh = false;
+                if (definitive) return REFRESH_REJECTED;
                 return REFRESH_TRANSIENT;
             } catch (Exception e) {
                 return REFRESH_TRANSIENT; // network hiccup: keep session
