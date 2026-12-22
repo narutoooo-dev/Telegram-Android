@@ -134,7 +134,7 @@ public final class FlashSecret {
             } else if (object instanceof TLRPC.TL_messages_receivedQueue) {
                 // Original qts acknowledgement; our cursor is local
                 // and sync is idempotent, so nothing to confirm.
-                FlashBridge.ok(cb, new ArrayList<Long>());
+                FlashBridge.ok(cb, new org.telegram.tgnet.Vector<>(TLRPC.User::TLdeserialize));
             } else if (object
                     instanceof TLRPC.TL_messages_reportEncryptedSpam) {
                 TLRPC.TL_messages_reportEncryptedSpam req =
@@ -1041,3 +1041,4 @@ public final class FlashSecret {
         return out;
     }
 }
+

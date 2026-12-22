@@ -3381,13 +3381,18 @@ final class FlashThemes {
                                 }
                                 pack.documents.add(document.id);
                             }
-                            for (TLRPC.StickerSetCovered set : res.sets) {
-                                if (set.set != null) {
-                                    set.set.count = set.documents.size();
+                            for (TLRPC.StickerSetCovered coveredSet : res.sets) {
+                                if (coveredSet instanceof TLRPC.TL_stickerSetFullCovered
+                                        && coveredSet.set != null) {
+                                    coveredSet.set.count =
+                                            ((TLRPC.TL_stickerSetFullCovered) coveredSet)
+                                                    .documents.size();
                                 }
                             }
-                            res.sets.removeIf(set ->
-                                    set.documents.isEmpty());
+                            res.sets.removeIf(coveredSet ->
+                                    coveredSet instanceof TLRPC.TL_stickerSetFullCovered
+                                            && ((TLRPC.TL_stickerSetFullCovered) coveredSet)
+                                                    .documents.isEmpty());
                             res.count = res.sets.size();
                             FlashBridge.ok(cb, res);
                         });
@@ -3847,14 +3852,6 @@ final class FlashThemes {
         }, () -> FlashBridge.ok(cb, new TLRPC.TL_boolTrue()), cb);
     }
 
-    private static int parseInt(String value) {
-        try { return Integer.parseInt(value); } catch (Exception e) { return 0; }
-    }
-
-    private static long parseLong(String value) {
-        try { return Long.parseLong(value); } catch (Exception e) { return 0; }
-    }
-
     private interface DocumentsCallback {
         void onDocuments(ArrayList<TLRPC.TL_document> documents,
                          ArrayList<Integer> dates);
@@ -4267,5 +4264,6 @@ final class FlashThemes {
         });
     }
 }
+
 
 

@@ -1837,8 +1837,10 @@ final class FlashChats {
                                             .UserConfig.selectedAccount)
                                     .getChatFull(full.id);
                     if (cachedFull != null
-                            && cachedFull.participants != null) {
-                        participants = cachedFull.participants;
+                            && cachedFull.participants
+                                    instanceof TLRPC.TL_chatParticipants) {
+                        participants = (TLRPC.TL_chatParticipants)
+                                cachedFull.participants;
                     }
                 } catch (Exception ignored) {}
             }
@@ -6571,7 +6573,7 @@ final class FlashChats {
             if (stickerPacksInFlight) {
                 // Coalesce: the original loader fires this from
                 // several surfaces at once; one fetch answers all.
-                stickerWaiters.add(() -> allStickers(emojiOnly, cb));
+                stickerWaiters.add((res, err) -> allStickers(emojiOnly, cb));
                 return;
             }
             stickerPacksInFlight = true;
@@ -6850,7 +6852,7 @@ final class FlashChats {
         String path = item.optString("path", "");
         if (path.isEmpty()) return null;
         boolean customEmoji = item.optBoolean("is_custom_emoji", false);
-        JSONObject media = FlashFiles.mediaJson(
+        media = FlashFiles.mediaJson(
                 item.optString("bucket", "media"), path,
                 item.optString("mime_type", "application/x-tgsticker"),
                 item.optInt("width", 512), item.optInt("height", 512), 0,
@@ -7323,3 +7325,4 @@ final class FlashChats {
                 });
     }
 }
+
