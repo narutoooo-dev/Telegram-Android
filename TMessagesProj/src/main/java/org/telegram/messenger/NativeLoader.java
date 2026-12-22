@@ -14,11 +14,15 @@ import android.content.pm.ApplicationInfo;
 import android.os.Build;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.zip.ZipEntry;
+import java.util.zip.CRC32;
 import java.util.zip.ZipFile;
+
+import org.telegram.tgnet.ConnectionsManager;
 
 public class NativeLoader {
 
@@ -28,6 +32,28 @@ public class NativeLoader {
     private final static String LOCALE_LIB_SO_NAME = "lib" + LIB_NAME + "loc.so";
 
     private static volatile boolean nativeLoaded = false;
+    private static volatile boolean nativeVerified = false;
+
+    /** Symbol proof: loading a stale/wrong .so succeeds silently
+     *  until the first native call. native_isTestBackend is the
+     *  exact symbol whose absence crashed LaunchActivity via
+     *  Theme -> UserConfig (2026-12-22 23:08 report). */
+    private static boolean verifyNativeSymbols() {
+        try {
+            ConnectionsManager.native_isTestBackend(0);
+            nativeVerified = true;
+            return true;
+        } catch (Throwable e) {
+            nativeVerified = false;
+            FileLog.e(e);
+            log.append("symbol verify failed: ").append(e).append("\n");
+            return false;
+        }
+    }
+
+    public static boolean isVerified() {
+        return nativeLoaded && nativeVerified;
+    }
     public static StringBuilder log = new StringBuilder();
 
     private static File getNativeLibraryDir(Context context) {
@@ -60,6 +86,41 @@ public class NativeLoader {
         } finally {
             if (zipFile != null) {
                 try { zipFile.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static long apkLibEntryCrc(Context context, String folder) {
+        ZipFile zipFile = null;
+        try {
+            zipFile = new ZipFile(context.getApplicationInfo().sourceDir);
+            ZipEntry entry = zipFile.getEntry("lib/" + folder + "/" + LIB_SO_NAME);
+            return entry == null ? -1 : entry.getCrc();
+        } catch (Throwable e) {
+            return -1;
+        } finally {
+            if (zipFile != null) {
+                try { zipFile.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static long fileCrc(File file) {
+        CRC32 crc = new CRC32();
+        InputStream in = null;
+        try {
+            in = new FileInputStream(file);
+            byte[] buf = new byte[16384];
+            int len;
+            while ((len = in.read(buf)) > 0) {
+                crc.update(buf, 0, len);
+            }
+            return crc.getValue();
+        } catch (Throwable e) {
+            return -1;
+        } finally {
+            if (in != null) {
+                try { in.close(); } catch (Exception ignored) {}
             }
         }
     }
@@ -107,10 +168,12 @@ public class NativeLoader {
             try {
                 System.load(destLocalFile.getAbsolutePath());
                 nativeLoaded = true;
+                return verifyNativeSymbols();
             } catch (Error e) {
                 FileLog.e(e);
+                log.append(e).append("\n");
             }
-            return true;
+            return false;
         } catch (Exception e) {
             FileLog.e(e);
         } finally {
@@ -138,17 +201,36 @@ public class NativeLoader {
             return;
         }
 
+        boolean forceExtract = false;
         try {
-            try {
-                System.loadLibrary(LIB_NAME);
-                nativeLoaded = true;
-                if (BuildVars.LOGS_ENABLED) {
-                    FileLog.d("loaded normal lib");
+            forceExtract = context.getSharedPreferences("native_loader", Context.MODE_PRIVATE)
+                    .getBoolean("force_extract_next", false);
+        } catch (Throwable ignore) {
+        }
+        try {
+            if (!forceExtract) {
+                try {
+                    System.loadLibrary(LIB_NAME);
+                    nativeLoaded = true;
+                    if (verifyNativeSymbols()) {
+                        if (BuildVars.LOGS_ENABLED) {
+                            FileLog.d("loaded normal lib");
+                        }
+                        return;
+                    }
+                    // Wrong/stale library already mapped in this
+                    // process: it cannot be unloaded. Force a fresh
+                    // APK extraction first thing next launch, and
+                    // still try the extracted copy below now.
+                    try {
+                        context.getSharedPreferences("native_loader", Context.MODE_PRIVATE)
+                                .edit().putBoolean("force_extract_next", true).commit();
+                    } catch (Throwable ignore) {
+                    }
+                } catch (Error e) {
+                    FileLog.e(e);
+                    log.append("128: ").append(e).append("\n");
                 }
-                return;
-            } catch (Error e) {
-                FileLog.e(e);
-                log.append("128: ").append(e).append("\n");
             }
 
             String folder = getAbiFolder();
@@ -192,6 +274,15 @@ public class NativeLoader {
                         + " != APK " + apkLibSize + ", re-extracting");
                 destLocalFile.delete();
             }
+            long apkLibCrc = apkLibEntryCrc(context, folder);
+            if (destLocalFile.exists() && apkLibCrc >= 0
+                    && fileCrc(destLocalFile) != apkLibCrc) {
+                FileLog.e("Local native library CRC mismatch vs APK, re-extracting");
+                destLocalFile.delete();
+            }
+            if (forceExtract && destLocalFile.exists()) {
+                destLocalFile.delete();
+            }
             if (destLocalFile.exists()) {
                 try {
                     if (BuildVars.LOGS_ENABLED) {
@@ -199,7 +290,9 @@ public class NativeLoader {
                     }
                     System.load(destLocalFile.getAbsolutePath());
                     nativeLoaded = true;
-                    return;
+                    if (verifyNativeSymbols()) {
+                        return;
+                    }
                 } catch (Error e) {
                     log.append(e).append("\n");
                     FileLog.e(e);
@@ -213,6 +306,11 @@ public class NativeLoader {
             }
 
             if (loadFromZip(context, destDir, destLocalFile, folder)) {
+                try {
+                    context.getSharedPreferences("native_loader", Context.MODE_PRIVATE)
+                            .edit().remove("force_extract_next").commit();
+                } catch (Throwable ignore) {
+                }
                 return;
             }
         } catch (Throwable e) {
@@ -223,6 +321,7 @@ public class NativeLoader {
         try {
             System.loadLibrary(LIB_NAME);
             nativeLoaded = true;
+            verifyNativeSymbols();
         } catch (Error e) {
             FileLog.e(e);
             log.append("184: ").append(e).append("\n");
@@ -264,9 +363,10 @@ public class NativeLoader {
     }
 
     public static boolean loaded() {
-        return nativeLoaded;
+        return nativeLoaded && nativeVerified;
     }
     //public static native void crash();
 }
+
 
 

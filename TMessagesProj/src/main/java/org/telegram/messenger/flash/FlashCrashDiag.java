@@ -14,6 +14,7 @@ import android.os.SystemClock;
 
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.NativeLoader;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -719,7 +720,11 @@ public final class FlashCrashDiag {
                 }
             }
         };
-        try {
+        // If native symbols are not verified, the Telegram
+        // AlertDialog itself triggers Theme/UserConfig native
+        // calls and poisons those classes for the process
+        // (23:08 crash). Use the platform dialog directly then.
+        if (NativeLoader.isVerified()) try {
             dialogShowing = true;
             org.telegram.ui.ActionBar.AlertDialog dialog =
                     new org.telegram.ui.ActionBar.AlertDialog.Builder(activity)
@@ -785,3 +790,4 @@ public final class FlashCrashDiag {
         }
     }
 }
+

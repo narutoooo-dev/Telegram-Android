@@ -14,6 +14,8 @@ import org.telegram.messenger.flash.FlashStartupHeal;
 import org.telegram.messenger.simbinding.SimBindController;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 import android.app.Application;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -404,6 +406,25 @@ public class ApplicationLoader extends Application {
         // in the original AlertDialog and the owner dismisses it:
         // crash-prone init must not kill this launch before the
         // error is visible (native SIGSEGV before_main_fragment).
+        // Native FIRST, even when a crash report gates startup:
+        // the report dialog (Telegram AlertDialog -> Theme ->
+        // UserConfig -> ConnectionsManager.native_isTestBackend)
+        // crashed with UnsatisfiedLinkError and poisoned Theme
+        // for the whole process when native load was deferred
+        // behind the gate (2026-12-22 23:08 report).
+        FlashCrashDiag.stage("before_native_libs_gate");
+        try {
+            NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
+            if (NativeLoader.isVerified()) {
+                ConnectionsManager.native_setJava(false);
+                FlashCrashDiag.stage("native_libs_ok_gate");
+            } else {
+                FlashCrashDiag.stage("native_libs_unverified_gate");
+            }
+        } catch (Throwable error) {
+            FileLog.e(error);
+            FlashCrashDiag.stage("native_libs_failed_gate: " + error);
+        }
         if (FlashCrashDiag.gatePending()) {
             return;
         }
@@ -412,6 +433,46 @@ public class ApplicationLoader extends Application {
 
     /** Run deferred Application init after the crash dialog. */
     public static void runDeferredInitIfNeeded() {
+        // Wrong/stale native library already mapped in this
+        // process cannot be unloaded, and Theme/UserConfig
+        // classes may already be poisoned. NativeLoader set
+        // force_extract_next; restart ONCE per APK update so
+        // the next process extracts the APK library first.
+        // Guarded by lastUpdateTime: never a restart loop,
+        // session/data untouched.
+        if (!NativeLoader.isVerified() && applicationContext != null) {
+            try {
+                long updated = applicationContext.getPackageManager()
+                        .getPackageInfo(applicationContext.getPackageName(), 0)
+                        .lastUpdateTime;
+                SharedPreferences prefs = applicationContext
+                        .getSharedPreferences("native_loader", Context.MODE_PRIVATE);
+                if (prefs.getBoolean("force_extract_next", false)
+                        && prefs.getLong("restarted_for_update", 0) != updated) {
+                    prefs.edit().putLong("restarted_for_update", updated).commit();
+                    Intent intent = applicationContext.getPackageManager()
+                            .getLaunchIntentForPackage(applicationContext.getPackageName());
+                    if (intent != null) {
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                                | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                        PendingIntent pending = PendingIntent.getActivity(
+                                applicationContext, 0, intent,
+                                PendingIntent.FLAG_CANCEL_CURRENT
+                                        | PendingIntent.FLAG_IMMUTABLE);
+                        AlarmManager alarm = (AlarmManager) applicationContext
+                                .getSystemService(Context.ALARM_SERVICE);
+                        if (alarm != null) {
+                            alarm.set(AlarmManager.RTC,
+                                    System.currentTimeMillis() + 300, pending);
+                            android.os.Process.killProcess(android.os.Process.myPid());
+                            return;
+                        }
+                    }
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        }
         if (applicationLoaderInstance != null) {
             applicationLoaderInstance.initApplication();
         }
@@ -917,6 +978,7 @@ public class ApplicationLoader extends Application {
         return null;
     }
 }
+
 
 
 
