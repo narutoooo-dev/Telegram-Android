@@ -64,6 +64,7 @@ public class ApplicationLoader extends Application {
 
     private static ConnectivityManager connectivityManager;
     private static volatile boolean applicationInited = false;
+    private static volatile boolean applicationInitStarted = false;
     private static volatile  ConnectivityManager.NetworkCallback networkCallback;
     private static long lastNetworkCheckTypeTime;
     private static int lastKnownNetworkType = -1;
@@ -85,6 +86,16 @@ public class ApplicationLoader extends Application {
     @Override
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
+        // Earliest app code in every process (main + isolated
+        // :widgets): crash handler first, before providers,
+        // heal/native/post-init. Main also harvests previous
+        // native/widget exits and starts the upload here.
+        applicationLoaderInstance = this;
+        applicationContext = base;
+        try {
+            FlashCrashDiag.install(base);
+        } catch (Throwable ignore) {
+        }
     }
 
     public static ILocationServiceProvider getLocationServiceProvider() {
@@ -387,15 +398,30 @@ public class ApplicationLoader extends Application {
         }
 
         super.onCreate();
-        // Crash diagnostics first: full stack + stage breadcrumbs are
-        // persisted before process death and shown next open in the
-        // original dialog (no new screen). Must precede heal/native.
-        try {
-            FlashCrashDiag.install();
-        } catch (Throwable e) {
-            FileLog.e(e);
+        // Handler/exit-harvest/upload already ran in
+        // attachBaseContext. If an unshown crash report is pending,
+        // defer heal/native/push until LaunchActivity has shown it
+        // in the original AlertDialog and the owner dismisses it:
+        // crash-prone init must not kill this launch before the
+        // error is visible (native SIGSEGV before_main_fragment).
+        if (FlashCrashDiag.gatePending()) {
+            return;
         }
+        initApplication();
+    }
 
+    /** Run deferred Application init after the crash dialog. */
+    public static void runDeferredInitIfNeeded() {
+        if (applicationLoaderInstance != null) {
+            applicationLoaderInstance.initApplication();
+        }
+    }
+
+    private void initApplication() {
+        if (applicationInitStarted) {
+            return;
+        }
+        applicationInitStarted = true;
         // The widget engine's isolated process has no files, network or accounts: none of the client starts there.
         if (org.telegram.utils.twidget.WidgetEngineService.isEngineProcess()) {
             return;
@@ -438,13 +464,6 @@ public class ApplicationLoader extends Application {
         // if the previous two cold starts died before a stable chat
         // list, this posts a rebuildable-cache quarantine ahead of
         // the cached-dialogs read (session/chats/settings preserved).
-        FlashCrashDiag.stage("before_heal");
-        try {
-            FlashStartupHeal.beginColdStart();
-        } catch (Throwable e) {
-            FileLog.e(e);
-        }
-
         // Native load failure must not be an invisible splash->exit
         // loop: record the full error for the next-open report and
         // let the original screens open instead of throwing here.
@@ -457,6 +476,13 @@ public class ApplicationLoader extends Application {
             FileLog.e(error);
             FlashCrashDiag.stage("native_libs_failed: " + error);
         }
+        FlashCrashDiag.stage("before_heal");
+        try {
+            FlashStartupHeal.beginColdStart();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+
         new ForegroundDetector(this) {
             @Override
             public void onActivityStarted(Activity activity) {
@@ -891,6 +917,7 @@ public class ApplicationLoader extends Application {
         return null;
     }
 }
+
 
 
 

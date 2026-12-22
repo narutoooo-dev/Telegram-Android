@@ -17,6 +17,7 @@ import android.os.SystemClock;
 import org.telegram.messenger.AppGlobalConfig;
 import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.flash.FlashCrashDiag;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 
@@ -295,6 +296,10 @@ final class WidgetRemoteEngine extends WidgetEngine {
                     // given up, and its waiting session fails.
                     String message = error.getMessage();
                     if (message != null && message.startsWith(WidgetEngineService.NO_LIBRARY)) off(WidgetEngineService.NO_LIBRARY, message);
+                    // No seccomp filter on this device/kernel: same
+                    // stop, or topUp() respawns a spare that dies the
+                    // same way (the w2/w3 exit-CRASH loop).
+                    else if (WidgetEngineService.NO_FILTER.equals(message)) off(WidgetEngineService.NO_FILTER, message);
                     close(this);
                     return;
                 }
@@ -630,24 +635,22 @@ final class WidgetRemoteEngine extends WidgetEngine {
     private void logExit(EngineProcess process, String why, int sessions) {
         String line = "widget engine process " + process.id + " " + why + " with " + sessions + " sessions";
         android.util.Log.w("WidgetEngine", line);
-        if (Build.VERSION.SDK_INT < 30 || process.pid == 0 || context == null) {
-            FileLog.d(line);
+        FileLog.d(line);
+        if (context == null) {
             return;
         }
+        final Context appContext = context;
+        final int pid = process.pid;
+        final String label = "widget w" + process.id;
         Utilities.globalQueue.postRunnable(() -> {
-            String reason = "";
-            try {
-                ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
-                List<android.app.ApplicationExitInfo> exits = manager.getHistoricalProcessExitReasons(context.getPackageName(), process.pid, 1);
-                if (!exits.isEmpty()) {
-                    android.app.ApplicationExitInfo exit = exits.get(0);
-                    reason = ": exit reason " + exit.getReason() + ", status " + exit.getStatus() + ", " + exit.getDescription()
-                            + ", rss " + (exit.getRss() >> 10) + " MB";
-                }
-            } catch (Exception ignored) {
+            boolean found = FlashCrashDiag.recordProcessExit(
+                    appContext, pid, label, sessions, why);
+            if (!found) {
+                Utilities.globalQueue.postRunnable(() ->
+                        FlashCrashDiag.recordProcessExit(
+                                appContext, pid, label, sessions, why),
+                        2500);
             }
-            android.util.Log.w("WidgetEngine", "process " + process.id + reason);
-            FileLog.d(line + reason);
         }, 700);
     }
 
@@ -1012,3 +1015,4 @@ final class WidgetRemoteEngine extends WidgetEngine {
         }
     }
 }
+

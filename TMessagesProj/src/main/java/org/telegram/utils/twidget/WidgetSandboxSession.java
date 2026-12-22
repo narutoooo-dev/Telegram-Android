@@ -397,8 +397,24 @@ public final class WidgetSandboxSession {
         android.app.ActivityManager activityManager = (android.app.ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         if (activityManager == null || activityManager.isLowRamDevice()) return;
         org.telegram.ui.Components.ForegroundDetector detector = org.telegram.ui.Components.ForegroundDetector.getInstance();
+        // No account yet (registration / login screens): no widget
+        // can exist, so do not spawn the isolated engine process at
+        // all. It was starting ~3 s after every cold start and on
+        // every foreground return during registration, dying there
+        // (exit CRASH, w2/w3) and being respawned as the spare,
+        // with no stack reaching the client. The foreground
+        // listener below is still registered, so the first return
+        // to the foreground after login prewarms as before; a real
+        // widget session also starts its engine on demand.
+        boolean activated = false;
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            if (UserConfig.getInstance(a).isClientActivated()) {
+                activated = true;
+                break;
+            }
+        }
         // A process started for a push, with nothing on screen, keeps no engine: the app's first screen brings it.
-        if (detector == null || detector.isForeground()) {
+        if (activated && (detector == null || detector.isForeground())) {
             try {
                 WidgetRemoteEngine.INSTANCE.prewarm(context);
             } catch (Exception e) {
@@ -1102,3 +1118,4 @@ public final class WidgetSandboxSession {
         }
     }
 }
+

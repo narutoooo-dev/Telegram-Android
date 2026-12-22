@@ -194,7 +194,11 @@ public class WidgetEngineService extends Service {
                 WidgetSandboxNative.prepare(key.getBytes(StandardCharsets.UTF_8));
                 if (org.telegram.messenger.BuildConfig.DEBUG_PRIVATE_VERSION) Log.i(TAG, "warm: bundles in " + bundles + " ms, fonts in " + fonts + " ms, the validator in "
                         + (SystemClock.uptimeMillis() - start - bundles - fonts) + " ms");
-            } catch (RuntimeException error) {
+            } catch (Throwable error) {
+                // An Error here (e.g. a native linkage failure in the
+                // isolated process) must not kill the process with
+                // no stack for the client: the first session reports
+                // it, as the comment below says.
                 Log.e(TAG, "warmup failed", error);  // the first session reports it
             }
         }
@@ -203,7 +207,12 @@ public class WidgetEngineService extends Service {
         public void files(IBinder gate) {
             // The bind's first call on every Android version: the client learns here that this process has no library.
             if (!WidgetSandboxNative.available()) throw new IllegalStateException(noLibrary());
-            if (unfiltered || Build.VERSION.SDK_INT < 29) return;
+            // Same for no filter: tell the client at bind time so it
+            // stops starting engine processes (WidgetRemoteEngine#off)
+            // instead of keeping a warm spare that can never serve a
+            // session, dying, and being respawned.
+            if (unfiltered) throw new IllegalStateException(NO_FILTER);
+            if (Build.VERSION.SDK_INT < 29) return;
             fileGate(gate);
             // The self-test opens files: from Android 10 through the gate, which comes only now.
             if (org.telegram.messenger.BuildConfig.DEBUG_PRIVATE_VERSION) selfTest();
@@ -355,7 +364,16 @@ public class WidgetEngineService extends Service {
             probes = new String[] {getApplicationInfo().dataDir, "/data/data/" + getPackageName(),
                     "/storage/emulated/0/Android/data/" + getPackageName(), "/storage/emulated/0", "/sdcard"};
         }
-        filter(Build.VERSION.SDK_INT < 29 || intent.getBooleanExtra(EXTRA_SHARED, true), probes, getAssets());
+        try {
+            filter(Build.VERSION.SDK_INT < 29 || intent.getBooleanExtra(EXTRA_SHARED, true), probes, getAssets());
+        } catch (Throwable error) {
+            // Never crash onBind: a dead isolated process gives the
+            // client no stack and it respawns the spare (w2, w3, ...).
+            // Refuse sessions instead; files() reports NO_FILTER and
+            // the client stops starting engines for this run.
+            unfiltered = true;
+            Log.e(TAG, "engine filter failed, refusing sessions", error);
+        }
         return engine;
     }
 
@@ -410,8 +428,11 @@ public class WidgetEngineService extends Service {
             return;
         } else {
             // A kernel with seccomp and TSYNC that still refused the filter: no engine rather than one without it.
-            Log.e(TAG, "seccomp filter refused (errno " + seccomp + "): the engine does not start");
-            android.os.Process.killProcess(android.os.Process.myPid());
+            // Refuse sessions (files() reports NO_FILTER, the client
+            // stops starting engines) instead of killing this process,
+            // which the client respawned as a fresh spare each time.
+            unfiltered = true;
+            Log.e(TAG, "seccomp filter refused (errno " + seccomp + "): the engine makes no session");
             return;
         }
         if (verbose) Log.i(TAG, "engine up: " + (Build.VERSION.SDK_INT >= 24 ? createdAt - android.os.Process.getStartUptimeMillis() : -1)
@@ -481,3 +502,4 @@ public class WidgetEngineService extends Service {
         }
     }
 }
+

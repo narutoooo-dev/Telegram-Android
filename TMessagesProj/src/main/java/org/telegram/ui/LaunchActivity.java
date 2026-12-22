@@ -276,6 +276,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     public final static Pattern PREFIX_T_ME_PATTERN = Pattern.compile("^(?:http(?:s|)://|)([A-z0-9-]+?)\\.t\\.me");
 
     public static boolean isActive;
+    private boolean crashGateInstance;
     private static int activeInstanceCount;
     public static boolean isResumed;
     public static Runnable onResumeStaticCallback;
@@ -405,6 +406,26 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // Crash-visibility gate: show the previous crash (main
+        // native / widget w<id> / Java) in the original Telegram
+        // AlertDialog BEFORE post-init, theme/fragment creation or
+        // any other crash-prone init, and proceed only after the
+        // owner dismisses it (Copy/Share/Close). No new screen:
+        // the original start theme stays behind the dialog.
+        if (FlashCrashDiag.gatePending()) {
+            crashGateInstance = true;
+            instance = this;
+            super.onCreate(savedInstanceState);
+            boolean shown = FlashCrashDiag.showPendingReportIfAny(this, () -> {
+                ApplicationLoader.runDeferredInitIfNeeded();
+                recreate();
+            });
+            if (!shown) {
+                ApplicationLoader.runDeferredInitIfNeeded();
+                recreate();
+            }
+            return;
+        }
         FlashCrashDiag.stage("launch_on_create");
         isActive = true;
         activeInstanceCount++;
@@ -7001,6 +7022,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     @Override
     protected void onPause() {
         super.onPause();
+        if (crashGateInstance) {
+            return;
+        }
         // Normal exit/backgrounding is not a crash: clear the
         // startup marker so a later background process kill is
         // never counted as an incomplete start (FlashStartupHeal v4).
@@ -7062,6 +7086,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     @Override
     protected void onStart() {
         super.onStart();
+        if (crashGateInstance) {
+            return;
+        }
         isStarted = true;
         PipCoordinator.getInstance().onActivityStart(this);
         Browser.bindCustomTabsService(this);
@@ -7078,6 +7105,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     @Override
     protected void onStop() {
         super.onStop();
+        if (crashGateInstance) {
+            return;
+        }
         GramWalletStorageAuth.onActivityStopped(this);
         isStarted = false;
         PipCoordinator.getInstance().onActivityStop(this);
@@ -7207,6 +7237,10 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
     @Override
     protected void onDestroy() {
+        if (crashGateInstance) {
+            super.onDestroy();
+            return;
+        }
         GramWalletStorageAuth.onActivityDestroyed(this);
         PipCoordinator.getInstance().onActivityDestroy(this);
         isActive = false;
@@ -7322,9 +7356,13 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     @Override
     protected void onResume() {
         super.onResume();
+        if (crashGateInstance) {
+            return;
+        }
         FlashCrashDiag.stage("launch_resumed");
-        // Show last crash's full report once, original dialog only,
-        // after the original screens are actually up.
+        // Fallback only (e.g. a widget process died while the app
+        // was running): the launch gate in onCreate is the primary
+        // path and runs before post-init/main fragment.
         AndroidUtilities.runOnUIThread(
                 () -> FlashCrashDiag.showPendingReportIfAny(this), 1200);
         WidgetMedia.onAppPaused(false);
@@ -9675,6 +9713,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 }
+
 
 
 

@@ -48,6 +48,22 @@ public class NativeLoader {
         return null;
     }
 
+    private static long apkLibEntrySize(Context context, String folder) {
+        ZipFile zipFile = null;
+        try {
+            zipFile = new ZipFile(context.getApplicationInfo().sourceDir);
+            ZipEntry entry = zipFile.getEntry("lib/" + folder + "/" + LIB_SO_NAME);
+            return entry == null ? -1 : entry.getSize();
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return -1;
+        } finally {
+            if (zipFile != null) {
+                try { zipFile.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
     @SuppressLint({"UnsafeDynamicallyLoadedCode", "SetWorldReadable"})
     private static boolean loadFromZip(Context context, File destDir, File destLocalFile, String folder) {
         try {
@@ -68,7 +84,8 @@ public class NativeLoader {
             }
             stream = zipFile.getInputStream(entry);
 
-            OutputStream out = new FileOutputStream(destLocalFile);
+            File tmpFile = new File(destDir, LOCALE_LIB_SO_NAME + ".tmp");
+            OutputStream out = new FileOutputStream(tmpFile);
             byte[] buf = new byte[4096];
             int len;
             while ((len = stream.read(buf)) > 0) {
@@ -77,9 +94,15 @@ public class NativeLoader {
             }
             out.close();
 
-            destLocalFile.setReadable(true, false);
-            destLocalFile.setExecutable(true, false);
-            destLocalFile.setWritable(true);
+            tmpFile.setReadable(true, false);
+            tmpFile.setExecutable(true, false);
+            tmpFile.setWritable(true);
+            if (tmpFile.length() != entry.getSize()
+                    || (destLocalFile.exists() && !destLocalFile.delete())
+                    || !tmpFile.renameTo(destLocalFile)) {
+                tmpFile.delete();
+                throw new Exception("Unable to extract native library");
+            }
 
             try {
                 System.load(destLocalFile.getAbsolutePath());
@@ -162,6 +185,13 @@ public class NativeLoader {
                 }
             } catch (Throwable ignore) {
             }
+            long apkLibSize = apkLibEntrySize(context, folder);
+            if (destLocalFile.exists() && apkLibSize >= 0
+                    && destLocalFile.length() != apkLibSize) {
+                FileLog.e("Local native library size " + destLocalFile.length()
+                        + " != APK " + apkLibSize + ", re-extracting");
+                destLocalFile.delete();
+            }
             if (destLocalFile.exists()) {
                 try {
                     if (BuildVars.LOGS_ENABLED) {
@@ -238,4 +268,5 @@ public class NativeLoader {
     }
     //public static native void crash();
 }
+
 

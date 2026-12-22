@@ -2,7 +2,6 @@ package org.telegram.messenger.flash;
 
 import android.app.Activity;
 import android.app.ActivityManager;
-import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -19,56 +18,136 @@ import org.telegram.messenger.FileLog;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Crash diagnostics behind the original screens (no new screen/design).
  *
- * Why: the launch crash on the owner's device exits at splash with no
- * visible error, so neither the owner nor support can see what died.
- * This records, synchronously and before process death:
- *  - every uncaught Java/Kotlin exception: full stack + cause chain,
- *    thread, app/device/version, and the last startup stage reached;
- *  - startup stage breadcrumbs (committed to disk at each stage), so
- *    even a native crash / low-memory kill / ANR leaves evidence of
- *    exactly how far startup got;
- *  - on Android 11+, the system's own historical process-exit reason
- *    (native crash, low memory, ANR, signal, status, description).
- * On the next successful open the report is shown once in the
- * original AlertDialog component with Copy / Share, so the owner can
- * send the full error. Nothing is uploaded anywhere automatically.
+ * Visibility contract (2026-12-22 repair): a crash must never be
+ * invisible just because it happened before the dialog could show.
+ *  - install() runs in attachBaseContext, the earliest app code, in
+ *    EVERY process (main and the isolated :widgets engine processes),
+ *    before heal/native/post-init/main-fragment.
+ *  - Uncaught Java exceptions: full stack + cause chain, thread,
+ *    process, last stage, appended (never overwritten) to a pending
+ *    report file with fsync + a committed prefs copy.
+ *  - Native SIGSEGV / ANR / signalled exits have no Java handler, so
+ *    the main process harvests ApplicationExitInfo for ALL processes
+ *    (main + w<id> widget instances) at install, including
+ *    getTraceInputStream() (the tombstone / ANR trace: the actual
+ *    native stack), and persists it BEFORE any watermark moves.
+ *  - The isolated widget process has no files/network/prefs, so it
+ *    cannot persist or upload itself; WidgetRemoteEngine reports its
+ *    binder death to recordProcessExit() in the main process, which
+ *    persists + uploads the widget exit (with trace) immediately.
+ *  - Upload starts at install, before crash-prone init, and a report
+ *    is marked uploaded only on a 2xx; failures retry next launch.
+ *  - On next launch the pending report gates startup: Application
+ *    defers heal/native and LaunchActivity shows the full error in
+ *    the original Telegram AlertDialog (Copy/Share/Close) before
+ *    post-init or the main fragment, proceeding only after dismiss.
+ *    The report is cleared only on dismiss, never before showing.
  */
 public final class FlashCrashDiag {
 
     private static final String PREFS = "flash_crash_diag";
     private static final String FILE_NAME = "flash_crash_last.txt";
+    private static final int MAX_TRACE_BYTES = 256_000;
+    private static final int MAX_PENDING_CHARS = 400_000;
+    private static final int MAX_EXIT_RECORDS = 32;
+    private static final Object LOCK = new Object();
     private static volatile boolean installed;
+    private static volatile boolean dialogShowing;
     private static volatile String lastStage = "process_start";
     private static volatile long startElapsed;
+    private static volatile Context appContext;
+    private static volatile String processName = "";
 
     private FlashCrashDiag() {}
 
     private static Context ctx() {
+        Context c = appContext;
+        if (c != null) return c;
         return ApplicationLoader.applicationContext;
     }
 
     private static SharedPreferences prefs() {
         Context c = ctx();
-        if (c == null) return null;
-        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (c == null || isIsolatedWidgetProcess()) return null;
+        try {
+            return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        } catch (Throwable ignore) {
+            return null;
+        }
     }
 
-    /** Install as early as possible in Application.onCreate. */
+    public static String processName() {
+        if (!processName.isEmpty()) return processName;
+        try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                String name = android.app.Application.getProcessName();
+                if (name != null) processName = name;
+            }
+        } catch (Throwable ignore) {
+        }
+        return processName;
+    }
+
+    /** Isolated :widgets engine process: no files, network or prefs. */
+    public static boolean isIsolatedWidgetProcess() {
+        try {
+            if (Build.VERSION.SDK_INT >= 29 && Process.isIsolated()) {
+                return true;
+            }
+        } catch (Throwable ignore) {
+        }
+        String name = processName();
+        return name.endsWith(":widgets") || name.contains(":widgets:");
+    }
+
+    public static boolean isMainProcess() {
+        Context c = ctx();
+        String name = processName();
+        return c == null || name.isEmpty()
+                || name.equals(c.getPackageName());
+    }
+
+    private static String processKey() {
+        String name = processName();
+        Context c = ctx();
+        if (c != null && name.startsWith(c.getPackageName())) {
+            name = name.substring(c.getPackageName().length());
+        }
+        if (name.isEmpty()) name = "main";
+        return name.replaceAll("[^A-Za-z0-9_]", "_");
+    }
+
+    /** Earliest entry: ApplicationLoader.attachBaseContext. */
+    public static void install(Context base) {
+        if (base != null && appContext == null) {
+            try {
+                appContext = base.getApplicationContext();
+            } catch (Throwable ignore) {
+                appContext = base;
+            }
+        }
+        install();
+    }
+
     public static void install() {
         if (installed) return;
         installed = true;
         startElapsed = SystemClock.elapsedRealtime();
+        processName();
         try {
             final Thread.UncaughtExceptionHandler previous =
                     Thread.getDefaultUncaughtExceptionHandler();
@@ -87,10 +166,42 @@ public final class FlashCrashDiag {
         } catch (Throwable e) {
             FileLog.e(e);
         }
+        if (isIsolatedWidgetProcess()) {
+            // Handler only: this process cannot persist/upload/show.
+            // Main harvests its exit (with tombstone) via
+            // recordProcessExit() + collectSystemExits().
+            lastStage = "diag_installed_widget";
+            return;
+        }
         stage("diag_installed");
-        // Upload any pending crash evidence to the server immediately,
-        // before anything else can crash again: a launch crash loop
-        // means the in-app dialog may never get a chance to show.
+        // Harvest previous exits (main native + widget) synchronously,
+        // before heal/native/post-init, so the startup gate and the
+        // upload both see the full report even if this start then
+        // crashes again at the same place.
+        try {
+            collectSystemExits();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        uploadPendingAsync();
+    }
+
+    /**
+     * True when an unshown report must gate this launch: heal/native
+     * (Application) and post-init/main-fragment (LaunchActivity) wait
+     * until the owner dismisses the original AlertDialog.
+     */
+    public static boolean gatePending() {
+        return isMainProcess() && hasPendingReport();
+    }
+
+    public static boolean hasPendingReport() {
+        String report = readPendingReport();
+        return report != null && !report.isEmpty();
+    }
+
+    public static void uploadPendingAsync() {
+        if (isIsolatedWidgetProcess()) return;
         try {
             new Thread(FlashCrashDiag::uploadPendingToServer,
                     "flash-crash-upload").start();
@@ -100,41 +211,30 @@ public final class FlashCrashDiag {
 
     private static void uploadPendingToServer() {
         try {
-            StringBuilder body = new StringBuilder();
-            SharedPreferences pCheck = prefs();
-            long pendingAt = pCheck != null
-                    ? pCheck.getLong("pending_at", 0) : 0;
-            long uploadedAt = pCheck != null
-                    ? pCheck.getLong("pending_uploaded_at", -1) : -1;
-            String pending = pendingAt != uploadedAt
-                    ? readPendingReport() : null;
-            if (pending != null) body.append(pending).append("\n");
-            String exits = systemExitReport();
-            if (exits != null) body.append(exits).append("\n");
-            SharedPreferences p = prefs();
-            String prevStage = p != null
-                    ? p.getString("prev_last_stage", "") : "";
-            if (body.length() == 0) {
-                if (prevStage == null || prevStage.isEmpty()
-                        || "stable".equals(prevStage)
-                        || "diag_installed".equals(prevStage)) {
+            String pending;
+            long seq;
+            synchronized (LOCK) {
+                SharedPreferences p = prefs();
+                if (p == null) return;
+                seq = p.getLong("pending_seq", 0);
+                if (seq == 0 || seq == p.getLong("uploaded_seq", -1)) {
                     return;
                 }
-                body.append(header())
-                        .append("previous_start_died_at_stage=")
-                        .append(prevStage).append("\n");
+                pending = readPendingReport();
             }
+            if (pending == null || pending.isEmpty()) return;
             org.json.JSONObject json = new org.json.JSONObject();
             Context c = ctx();
             json.put("package", c != null ? c.getPackageName() : "");
             json.put("device", Build.MANUFACTURER + " " + Build.MODEL);
             json.put("android", Build.VERSION.RELEASE
                     + " sdk=" + Build.VERSION.SDK_INT);
+            SharedPreferences p = prefs();
+            String prevStage = p != null
+                    ? p.getString("prev_last_stage_main", "") : "";
             json.put("last_stage", prevStage == null ? "" : prevStage);
-            String report = body.toString();
-            if (report.length() > 200_000) {
-                report = report.substring(0, 200_000);
-            }
+            String report = pending.length() > 200_000
+                    ? pending.substring(0, 200_000) : pending;
             json.put("report", report);
             java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
                     new java.net.URL(FlashServerConfig.REST_URL
@@ -152,15 +252,18 @@ public final class FlashCrashDiag {
                 out.write(json.toString().getBytes(StandardCharsets.UTF_8));
             }
             int code = conn.getResponseCode();
-            if (code >= 200 && code < 300 && pending != null) {
-                // Keep local copy for the in-app dialog; mark uploaded
-                // so we do not resend the same report every start.
-                if (p != null) {
-                    p.edit().putLong("pending_uploaded_at",
-                            p.getLong("pending_at", 0)).commit();
+            conn.disconnect();
+            if (code >= 200 && code < 300) {
+                // Mark uploaded only on success; keep the local copy
+                // until the dialog is dismissed. A failed/killed
+                // upload retries on the next launch.
+                synchronized (LOCK) {
+                    SharedPreferences p2 = prefs();
+                    if (p2 != null) {
+                        p2.edit().putLong("uploaded_seq", seq).commit();
+                    }
                 }
             }
-            conn.disconnect();
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -169,25 +272,27 @@ public final class FlashCrashDiag {
     /** Breadcrumb: committed synchronously so process death keeps it. */
     public static void stage(String name) {
         lastStage = name;
-        try {
-            SharedPreferences p0 = prefs();
-            if (p0 != null && "diag_installed".equals(name)) {
-                String prev = p0.getString("last_stage", "");
-                p0.edit().putString("prev_last_stage",
-                        prev == null ? "" : prev).commit();
-            }
-        } catch (Throwable ignore) {
-        }
+        if (isIsolatedWidgetProcess()) return;
+        String key = processKey();
         try {
             SharedPreferences p = prefs();
-            if (p != null) {
-                p.edit()
-                        .putString("last_stage", name)
-                        .putLong("last_stage_at", System.currentTimeMillis())
-                        .putLong("last_stage_elapsed_ms",
-                                SystemClock.elapsedRealtime() - startElapsed)
-                        .commit();
+            if (p == null) return;
+            SharedPreferences.Editor edit = p.edit();
+            if ("diag_installed".equals(name)) {
+                String prev = p.getString("last_stage_" + key, "");
+                edit.putString("prev_last_stage_" + key,
+                        prev == null ? "" : prev);
+                // Legacy keys read by older builds / upload payload.
+                edit.putString("prev_last_stage",
+                        prev == null ? "" : prev);
             }
+            edit.putString("last_stage_" + key, name)
+                    .putString("last_stage", name)
+                    .putLong("last_stage_at_" + key,
+                            System.currentTimeMillis())
+                    .putLong("last_stage_elapsed_ms_" + key,
+                            SystemClock.elapsedRealtime() - startElapsed)
+                    .commit();
         } catch (Throwable ignore) {
         }
     }
@@ -198,6 +303,11 @@ public final class FlashCrashDiag {
         sb.append("Flash crash report\n");
         sb.append("time=").append(new SimpleDateFormat(
                 "yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())).append('\n');
+        sb.append("process=").append(processName())
+                .append(" pid=").append(Process.myPid())
+                .append(" uid=").append(Process.myUid())
+                .append(" isolated=").append(isIsolatedWidgetProcess())
+                .append('\n');
         sb.append("last_stage=").append(lastStage).append('\n');
         sb.append("uptime_ms=")
                 .append(SystemClock.elapsedRealtime() - startElapsed).append('\n');
@@ -237,6 +347,7 @@ public final class FlashCrashDiag {
         StringWriter sw = new StringWriter();
         PrintWriter pw = new PrintWriter(sw);
         pw.print(header());
+        pw.println("kind=uncaught_exception");
         pw.println("thread=" + (thread != null ? thread.getName() : "?")
                 + " id=" + (thread != null ? thread.getId() : -1));
         pw.println("---- full stack trace ----");
@@ -253,30 +364,60 @@ public final class FlashCrashDiag {
             }
         }
         pw.flush();
-        writeReport(sw.toString());
+        // Isolated widget process cannot persist: logcat is its only
+        // in-process trace; main harvests the exit trace as well.
+        try { android.util.Log.e("FlashCrashDiag", sw.toString()); } catch (Throwable ignore) {}
+        appendReport(sw.toString());
     }
 
-    private static void writeReport(String report) {
-        try {
-            SharedPreferences p = prefs();
-            if (p != null) {
-                p.edit()
-                        .putString("pending_report", report)
-                        .putLong("pending_at", System.currentTimeMillis())
-                        .commit();
-            }
-        } catch (Throwable ignore) {
+    /**
+     * Append to the pending report (never overwrite an unshown one):
+     * file first with fsync, then the committed prefs copy.
+     */
+    private static boolean appendReport(String report) {
+        if (report == null || report.isEmpty()
+                || isIsolatedWidgetProcess()) {
+            return false;
         }
-        try {
-            Context c = ctx();
-            if (c != null) {
-                File f = new File(c.getFilesDir(), FILE_NAME);
-                try (FileOutputStream out = new FileOutputStream(f)) {
-                    out.write(report.getBytes(StandardCharsets.UTF_8));
-                    out.getFD().sync();
+        synchronized (LOCK) {
+            boolean fileOk = false;
+            try {
+                Context c = ctx();
+                if (c != null) {
+                    File f = new File(c.getFilesDir(), FILE_NAME);
+                    try (FileOutputStream out =
+                                 new FileOutputStream(f, true)) {
+                        out.write(report.getBytes(StandardCharsets.UTF_8));
+                        out.write('\n');
+                        out.flush();
+                        out.getFD().sync();
+                    }
+                    fileOk = true;
                 }
+            } catch (Throwable ignore) {
             }
-        } catch (Throwable ignore) {
+            try {
+                SharedPreferences p = prefs();
+                if (p != null) {
+                    String old = p.getString("pending_report", "");
+                    String merged = (old == null || old.isEmpty())
+                            ? report : old + "\n" + report;
+                    if (merged.length() > MAX_PENDING_CHARS) {
+                        merged = merged.substring(
+                                merged.length() - MAX_PENDING_CHARS);
+                    }
+                    p.edit()
+                            .putString("pending_report", merged)
+                            .putLong("pending_at",
+                                    System.currentTimeMillis())
+                            .putLong("pending_seq",
+                                    p.getLong("pending_seq", 0) + 1)
+                            .commit();
+                    return true;
+                }
+            } catch (Throwable ignore) {
+            }
+            return fileOk;
         }
     }
 
@@ -291,14 +432,20 @@ public final class FlashCrashDiag {
         }
         try {
             Context c = ctx();
-            if (c != null) {
+            if (c != null && !isIsolatedWidgetProcess()) {
                 File f = new File(c.getFilesDir(), FILE_NAME);
                 if (f.exists() && f.length() > 0 && f.length() < 512_000) {
                     byte[] buf = new byte[(int) f.length()];
                     try (FileInputStream in = new FileInputStream(f)) {
-                        int read = in.read(buf);
+                        int read = 0;
+                        while (read < buf.length) {
+                            int n = in.read(buf, read, buf.length - read);
+                            if (n <= 0) break;
+                            read += n;
+                        }
                         if (read > 0) {
-                            return new String(buf, 0, read, StandardCharsets.UTF_8);
+                            return new String(buf, 0, read,
+                                    StandardCharsets.UTF_8);
                         }
                     }
                 }
@@ -308,80 +455,215 @@ public final class FlashCrashDiag {
         return null;
     }
 
-    private static void clearPendingReport() {
-        try {
-            SharedPreferences p = prefs();
-            if (p != null) p.edit().remove("pending_report").commit();
-        } catch (Throwable ignore) {
-        }
-        try {
-            Context c = ctx();
-            if (c != null) new File(c.getFilesDir(), FILE_NAME).delete();
-        } catch (Throwable ignore) {
+    /** Clear only the report that was actually dismissed. */
+    private static void acknowledge(long shownSeq) {
+        synchronized (LOCK) {
+            try {
+                SharedPreferences p = prefs();
+                if (p != null
+                        && p.getLong("pending_seq", 0) == shownSeq) {
+                    p.edit().remove("pending_report").commit();
+                    Context c = ctx();
+                    if (c != null) {
+                        new File(c.getFilesDir(), FILE_NAME).delete();
+                    }
+                }
+            } catch (Throwable ignore) {
+            }
         }
     }
 
-    /**
-     * System-recorded exit reasons (Android 11+): covers native
-     * crashes, low-memory kills and ANRs that no Java handler sees.
-     * Returns null when unavailable or nothing abnormal is recorded
-     * after the last report we already showed.
-     */
-    private static String systemExitReport() {
+    private static boolean isAbnormalExit(int reason) {
+        if (Build.VERSION.SDK_INT < 30) return false;
+        return reason == android.app.ApplicationExitInfo.REASON_CRASH
+                || reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE
+                || reason == android.app.ApplicationExitInfo.REASON_ANR
+                || reason == android.app.ApplicationExitInfo.REASON_LOW_MEMORY
+                || reason == android.app.ApplicationExitInfo.REASON_SIGNALED
+                || reason == android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE;
+    }
+
+    /** Tombstone (native) / stack (Java) / ANR trace, bounded. */
+    private static String readExitTrace(
+            android.app.ApplicationExitInfo exit) {
         if (Build.VERSION.SDK_INT < 30) return null;
-        try {
-            Context c = ctx();
-            if (c == null) return null;
-            ActivityManager am = (ActivityManager)
-                    c.getSystemService(Context.ACTIVITY_SERVICE);
-            if (am == null) return null;
-            List<android.app.ApplicationExitInfo> exits =
-                    am.getHistoricalProcessExitReasons(c.getPackageName(), 0, 5);
-            if (exits == null || exits.isEmpty()) return null;
-            SharedPreferences p = prefs();
-            long shownAt = p != null ? p.getLong("exit_shown_at", 0) : 0;
-            StringBuilder sb = new StringBuilder();
-            long newest = shownAt;
-            for (android.app.ApplicationExitInfo e : exits) {
-                int reason = e.getReason();
-                boolean abnormal =
-                        reason == android.app.ApplicationExitInfo.REASON_CRASH
-                        || reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE
-                        || reason == android.app.ApplicationExitInfo.REASON_ANR
-                        || reason == android.app.ApplicationExitInfo.REASON_LOW_MEMORY
-                        || reason == android.app.ApplicationExitInfo.REASON_SIGNALED
-                        || reason == android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE;
-                if (!abnormal || e.getTimestamp() <= shownAt) continue;
-                newest = Math.max(newest, e.getTimestamp());
-                sb.append(header());
-                sb.append("system_exit_reason=").append(reasonName(reason))
-                        .append(" (").append(reason).append(")\n");
-                sb.append("status=").append(e.getStatus())
-                        .append(" importance=").append(e.getImportance())
-                        .append(" pss_kb=").append(e.getPss())
-                        .append(" rss_kb=").append(e.getRss()).append('\n');
-                sb.append("exit_time=").append(new SimpleDateFormat(
-                        "yyyy-MM-dd HH:mm:ss", Locale.US)
-                        .format(new Date(e.getTimestamp()))).append('\n');
-                String desc = e.getDescription();
-                if (desc != null && !desc.isEmpty()) {
-                    sb.append("description=").append(desc).append('\n');
-                }
-                sb.append("process=").append(e.getProcessName()).append('\n');
-                sb.append("----\n");
+        try (InputStream in = exit.getTraceInputStream()) {
+            if (in == null) return null;
+            byte[] buf = new byte[MAX_TRACE_BYTES];
+            int read = 0;
+            while (read < buf.length) {
+                int n = in.read(buf, read, buf.length - read);
+                if (n <= 0) break;
+                read += n;
             }
-            if (sb.length() == 0) return null;
-            if (p != null) {
-                p.edit().putLong("exit_shown_at", newest).commit();
-            }
-            return sb.toString();
-        } catch (Throwable e) {
-            FileLog.e(e);
+            if (read == 0) return null;
+            return new String(buf, 0, read, StandardCharsets.UTF_8);
+        } catch (Throwable ignore) {
             return null;
         }
     }
 
+    private static String formatExit(
+            android.app.ApplicationExitInfo e, String label) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(header());
+        sb.append("kind=system_exit");
+        if (label != null && !label.isEmpty()) {
+            sb.append(" label=").append(label);
+        }
+        sb.append('\n');
+        sb.append("system_exit_reason=").append(reasonName(e.getReason()))
+                .append(" (").append(e.getReason()).append(")\n");
+        sb.append("exit_process=").append(e.getProcessName())
+                .append(" exit_pid=").append(e.getPid()).append('\n');
+        sb.append("status=").append(e.getStatus())
+                .append(" importance=").append(e.getImportance())
+                .append(" pss_kb=").append(e.getPss())
+                .append(" rss_kb=").append(e.getRss()).append('\n');
+        sb.append("exit_time=").append(new SimpleDateFormat(
+                "yyyy-MM-dd HH:mm:ss", Locale.US)
+                .format(new Date(e.getTimestamp()))).append('\n');
+        String desc = e.getDescription();
+        if (desc != null && !desc.isEmpty()) {
+            sb.append("description=").append(desc).append('\n');
+        }
+        SharedPreferences p = prefs();
+        if (p != null) {
+            sb.append("prev_last_stage_main=")
+                    .append(p.getString("prev_last_stage_main", ""))
+                    .append('\n');
+        }
+        String trace = readExitTrace(e);
+        if (trace != null && !trace.isEmpty()) {
+            sb.append("---- exit trace (tombstone/stack) ----\n");
+            sb.append(trace);
+            if (!trace.endsWith("\n")) sb.append('\n');
+        } else {
+            sb.append("exit_trace=unavailable\n");
+        }
+        sb.append("----\n");
+        return sb.toString();
+    }
+
+    /**
+     * Persist one exit if not recorded before. Dedupe keys and the
+     * watermark move only AFTER the report is on disk, so a crash
+     * during collect/upload/show can never consume the evidence
+     * (the old exit_shown_at bug hid native/widget exits entirely).
+     */
+    private static boolean persistExit(
+            android.app.ApplicationExitInfo e, String label) {
+        String key = e.getPid() + "@" + e.getTimestamp();
+        synchronized (LOCK) {
+            SharedPreferences p = prefs();
+            if (p == null) return false;
+            Set<String> seen = new HashSet<>(
+                    p.getStringSet("exit_keys", new HashSet<>()));
+            if (seen.contains(key)) return false;
+            if (!appendReport(formatExit(e, label))) return false;
+            seen.add(key);
+            while (seen.size() > 64) {
+                seen.remove(seen.iterator().next());
+            }
+            p.edit()
+                    .putStringSet("exit_keys", seen)
+                    .putLong("exit_persisted_at",
+                            Math.max(p.getLong("exit_persisted_at", 0),
+                                    e.getTimestamp()))
+                    .commit();
+            return true;
+        }
+    }
+
+    /**
+     * Harvest abnormal exits of every process (main native SIGSEGV,
+     * isolated widget w<id> instances, ANR) at install. The old
+     * limit of 5 let widget churn push the main crash out.
+     */
+    public static int collectSystemExits() {
+        if (Build.VERSION.SDK_INT < 30 || isIsolatedWidgetProcess()) {
+            return 0;
+        }
+        try {
+            Context c = ctx();
+            if (c == null) return 0;
+            ActivityManager am = (ActivityManager)
+                    c.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return 0;
+            List<android.app.ApplicationExitInfo> exits =
+                    am.getHistoricalProcessExitReasons(
+                            c.getPackageName(), 0, MAX_EXIT_RECORDS);
+            if (exits == null || exits.isEmpty()) return 0;
+            int added = 0;
+            // Oldest first so the dialog reads in crash order.
+            for (int i = exits.size() - 1; i >= 0; i--) {
+                android.app.ApplicationExitInfo e = exits.get(i);
+                if (!isAbnormalExit(e.getReason())) continue;
+                if (e.getPid() == Process.myPid()) continue;
+                if (persistExit(e, null)) added++;
+            }
+            return added;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return 0;
+        }
+    }
+
+    /**
+     * Main-process record of an isolated widget process death
+     * (WidgetRemoteEngine binder death, label "widget w<id>").
+     * Returns true when the system's exit record was found (caller
+     * need not retry); false when it is not visible yet.
+     */
+    public static boolean recordProcessExit(Context context, int pid,
+            String label, int sessions, String why) {
+        if (context != null && appContext == null) {
+            appContext = context.getApplicationContext();
+        }
+        if (isIsolatedWidgetProcess()) return true;
+        boolean found = false;
+        boolean added = false;
+        if (Build.VERSION.SDK_INT >= 30 && pid > 0) {
+            try {
+                Context c = ctx();
+                ActivityManager am = c != null ? (ActivityManager)
+                        c.getSystemService(Context.ACTIVITY_SERVICE) : null;
+                if (am != null) {
+                    List<android.app.ApplicationExitInfo> exits =
+                            am.getHistoricalProcessExitReasons(
+                                    c.getPackageName(), pid, 3);
+                    if (exits != null && !exits.isEmpty()) {
+                        found = true;
+                        android.app.ApplicationExitInfo e = exits.get(0);
+                        if (isAbnormalExit(e.getReason())) {
+                            added = persistExit(e, label
+                                    + " sessions=" + sessions
+                                    + " why=" + why);
+                        }
+                        // A normal/system exit (evicted, idle-unbound,
+                        // timeout kill) is not a crash: record nothing.
+                    }
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        }
+        if (!found && why != null && why.contains("died")) {
+            // No system record (yet / pre-Android-11): still persist
+            // + upload + show what is known instead of losing it.
+            // A later collect may add the fuller trace version.
+            added = appendReport(header()
+                    + "kind=process_death_no_exit_record label=" + label
+                    + " pid=" + pid + " sessions=" + sessions
+                    + " why=" + why + "\n"
+                    + "exit_trace=unavailable\n----\n");
+        }
+        if (added) uploadPendingAsync();
+        return found;
+    }
+
     private static String reasonName(int reason) {
+        if (Build.VERSION.SDK_INT < 30) return "OTHER";
         switch (reason) {
             case android.app.ApplicationExitInfo.REASON_CRASH: return "CRASH";
             case android.app.ApplicationExitInfo.REASON_CRASH_NATIVE: return "CRASH_NATIVE";
@@ -394,53 +676,112 @@ public final class FlashCrashDiag {
         }
     }
 
+    public static boolean showPendingReportIfAny(Activity activity) {
+        return showPendingReportIfAny(activity, null);
+    }
+
     /**
-     * Show the pending report once, in the original AlertDialog
-     * component, with Copy / Share. Call from LaunchActivity once
-     * the original screens are up. Safe to call on every resume.
+     * Show the full pending report in the ORIGINAL Telegram
+     * AlertDialog with Copy / Share / Close. onDismissed runs once,
+     * after acknowledgement, so gated startup proceeds only then.
+     * Returns false when there is nothing to show (caller proceeds).
      */
-    public static void showPendingReportIfAny(Activity activity) {
-        if (activity == null || activity.isFinishing()) return;
-        try {
-            String report = readPendingReport();
-            String exit = systemExitReport();
-            if (exit != null) {
-                report = (report != null ? report + "\n" : "") + exit;
+    public static boolean showPendingReportIfAny(
+            Activity activity, Runnable onDismissed) {
+        if (activity == null || activity.isFinishing()
+                || dialogShowing) {
+            return false;
+        }
+        final String full;
+        final long seq;
+        synchronized (LOCK) {
+            full = readPendingReport();
+            SharedPreferences p = prefs();
+            seq = p != null ? p.getLong("pending_seq", 0) : 0;
+        }
+        if (full == null || full.isEmpty()) return false;
+        uploadPendingAsync();
+        String summary = full.length() > 30_000
+                ? full.substring(0, 30_000)
+                        + "\n... (full report via Copy/Share)"
+                : full;
+        final boolean[] done = {false};
+        Runnable finish = () -> {
+            if (done[0]) return;
+            done[0] = true;
+            dialogShowing = false;
+            acknowledge(seq);
+            if (onDismissed != null) {
+                try {
+                    onDismissed.run();
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                }
             }
-            if (report == null || report.isEmpty()) return;
-            final String full = report;
-            clearPendingReport();
-            String summary = full.length() > 6000
-                    ? full.substring(0, 6000) + "\n... (full report via Copy/Share)"
-                    : full;
-            new AlertDialog.Builder(activity)
-                    .setTitle("Crash report")
-                    .setMessage(summary)
-                    .setPositiveButton("Copy", (d, w) -> {
-                        try {
-                            ClipboardManager cm = (ClipboardManager) activity
-                                    .getSystemService(Context.CLIPBOARD_SERVICE);
-                            if (cm != null) {
-                                cm.setPrimaryClip(ClipData.newPlainText(
-                                        "crash report", full));
-                            }
-                        } catch (Throwable ignore) {
-                        }
-                    })
-                    .setNeutralButton("Share", (d, w) -> {
-                        try {
-                            Intent send = new Intent(Intent.ACTION_SEND);
-                            send.setType("text/plain");
-                            send.putExtra(Intent.EXTRA_TEXT, full);
-                            activity.startActivity(Intent.createChooser(send, "Crash report"));
-                        } catch (Throwable ignore) {
-                        }
-                    })
-                    .setNegativeButton("Close", null)
-                    .show();
+        };
+        try {
+            dialogShowing = true;
+            org.telegram.ui.ActionBar.AlertDialog dialog =
+                    new org.telegram.ui.ActionBar.AlertDialog.Builder(activity)
+                            .setTitle("Crash report")
+                            .setMessage(summary)
+                            .setPositiveButton("Copy", (d, w) -> copy(activity, full))
+                            .setNeutralButton("Share", (d, w) -> share(activity, full))
+                            .setNegativeButton("Close", null)
+                            .setOnDismissListener(d -> finish.run())
+                            .create();
+            dialog.setCanceledOnTouchOutside(false);
+            dialog.show();
+            return true;
+        } catch (Throwable e) {
+            // Original component must not become the invisible crash:
+            // fall back to the platform dialog with the same text.
+            FileLog.e(e);
+            dialogShowing = false;
+        }
+        try {
+            dialogShowing = true;
+            android.app.AlertDialog dialog =
+                    new android.app.AlertDialog.Builder(activity)
+                            .setTitle("Crash report")
+                            .setMessage(summary)
+                            .setPositiveButton("Copy",
+                                    (d, w) -> copy(activity, full))
+                            .setNeutralButton("Share",
+                                    (d, w) -> share(activity, full))
+                            .setNegativeButton("Close", null)
+                            .setOnDismissListener(d -> finish.run())
+                            .create();
+            dialog.setCanceledOnTouchOutside(false);
+            dialog.show();
+            return true;
         } catch (Throwable e) {
             FileLog.e(e);
+            dialogShowing = false;
+            return false;
+        }
+    }
+
+    private static void copy(Activity activity, String full) {
+        try {
+            ClipboardManager cm = (ClipboardManager) activity
+                    .getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText(
+                        "crash report", full));
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static void share(Activity activity, String full) {
+        try {
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.putExtra(Intent.EXTRA_TEXT, full);
+            activity.startActivity(
+                    Intent.createChooser(send, "Crash report"));
+        } catch (Throwable ignore) {
         }
     }
 }
-
