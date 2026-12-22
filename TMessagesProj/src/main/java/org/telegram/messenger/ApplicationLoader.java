@@ -98,6 +98,20 @@ public class ApplicationLoader extends Application {
             FlashCrashDiag.install(base);
         } catch (Throwable ignore) {
         }
+        // Native load at the earliest choke point, before
+        // providers/gate/dialog/heal/post-init. Only heal and
+        // post-init may be deferred by the crash gate, never
+        // native: Telegram UI classes touch native symbols in
+        // their static init (23:08 crash).
+        if (!org.telegram.utils.twidget.WidgetEngineService.isEngineProcess()) {
+            try {
+                NativeLoader.initNativeLibs(base);
+                if (NativeLoader.isVerified()) {
+                    ConnectionsManager.native_setJava(false);
+                }
+            } catch (Throwable ignore) {
+            }
+        }
     }
 
     public static ILocationServiceProvider getLocationServiceProvider() {
@@ -240,6 +254,14 @@ public class ApplicationLoader extends Application {
             NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
         } catch (Throwable e) {
             FileLog.e(e);
+        }
+        if (!NativeLoader.isVerified()) {
+            // Fail closed: controllers/native calls below would
+            // throw UnsatisfiedLinkError and poison classes.
+            // Leave applicationInited=false so a later entry
+            // (after self-heal restart) retries cleanly.
+            FlashCrashDiag.stage("post_init_blocked_native_unverified");
+            return;
         }
 
         try {
@@ -538,10 +560,14 @@ public class ApplicationLoader extends Application {
             FlashCrashDiag.stage("native_libs_failed: " + error);
         }
         FlashCrashDiag.stage("before_heal");
-        try {
-            FlashStartupHeal.beginColdStart();
-        } catch (Throwable e) {
-            FileLog.e(e);
+        if (NativeLoader.isVerified()) {
+            try {
+                FlashStartupHeal.beginColdStart();
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        } else {
+            FlashCrashDiag.stage("heal_skipped_native_unverified");
         }
 
         new ForegroundDetector(this) {

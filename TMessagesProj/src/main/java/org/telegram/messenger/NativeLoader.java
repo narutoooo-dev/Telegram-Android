@@ -207,6 +207,21 @@ public class NativeLoader {
                     .getBoolean("force_extract_next", false);
         } catch (Throwable ignore) {
         }
+        // Pre-load identity check: never dlopen a stale/wrong
+        // installer-extracted .so (it cannot be unloaded after).
+        if (!forceExtract) {
+            try {
+                File sysDir = getNativeLibraryDir(context);
+                File sysLib = sysDir != null ? new File(sysDir, LIB_SO_NAME) : null;
+                long crc = apkLibEntryCrc(context, getAbiFolder());
+                if (sysLib != null && sysLib.exists() && crc >= 0
+                        && fileCrc(sysLib) != crc) {
+                    FileLog.e("System native library CRC mismatch vs APK, forcing extract");
+                    forceExtract = true;
+                }
+            } catch (Throwable ignore) {
+            }
+        }
         try {
             if (!forceExtract) {
                 try {
@@ -331,18 +346,18 @@ public class NativeLoader {
     public static String getAbiFolder() {
         String folder;
         try {
-            String str = Build.CPU_ABI;
-            if (Build.CPU_ABI.equalsIgnoreCase("x86_64")) {
+            String str = Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : Build.CPU_ABI;
+            if (str.equalsIgnoreCase("x86_64")) {
                 folder = "x86_64";
-            } else if (Build.CPU_ABI.equalsIgnoreCase("arm64-v8a")) {
+            } else if (str.equalsIgnoreCase("arm64-v8a")) {
                 folder = "arm64-v8a";
-            } else if (Build.CPU_ABI.equalsIgnoreCase("armeabi-v7a")) {
+            } else if (str.equalsIgnoreCase("armeabi-v7a")) {
                 folder = "armeabi-v7a";
-            } else if (Build.CPU_ABI.equalsIgnoreCase("armeabi")) {
+            } else if (str.equalsIgnoreCase("armeabi")) {
                 folder = "armeabi";
-            } else if (Build.CPU_ABI.equalsIgnoreCase("x86")) {
+            } else if (str.equalsIgnoreCase("x86")) {
                 folder = "x86";
-            } else if (Build.CPU_ABI.equalsIgnoreCase("mips")) {
+            } else if (str.equalsIgnoreCase("mips")) {
                 folder = "mips";
             } else {
                 folder = "armeabi";
