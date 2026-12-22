@@ -3116,7 +3116,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("premium_usernames", "select=username,kind,status,price_stars,created_at&order=created_at.desc&limit=50",
+        select("premium_usernames", "select=username,kind,status,price_stars,created_at,owner_id,is_active,is_editable,display_order&order=display_order.asc,created_at.desc&limit=100",
                 (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -3136,13 +3136,34 @@ public class MainActivity extends Activity {
                                 item.optString("status") + " — "
                                         + item.optLong("price_stars") + " نجمة",
                                 i < rows.length() - 1);
-                        cell.setOnClickListener(v -> confirmPreview(
-                                "@" + item.optString("username"), null,
-                                usernamePreview(item.optString("username"),
-                                        item.optLong("price_stars"),
-                                        item.optString("status")),
-                                "نقل اليوزر لمستخدم (المالك فقط)", false,
-                                () -> transferUsername(item.optString("username"))));
+                        boolean owned = "owned".equals(item.optString("status"))
+                                && !item.optString("owner_id", "").isEmpty()
+                                && !"null".equals(item.optString("owner_id"));
+                        cell.setOnClickListener(v -> sheet(
+                                "@" + item.optString("username"),
+                                owned ? new String[]{
+                                        "منح كيوزر إضافي لمستخدم آخر (المالك فقط)",
+                                        "سحب اليوزر الإضافي من مالكه (المالك فقط)"}
+                                      : new String[]{
+                                        "منح كيوزر إضافي لمستخدم (المالك فقط)"},
+                                (d, which) -> {
+                                    if (which == 0) {
+                                        transferUsername(
+                                                item.optString("username"));
+                                    } else {
+                                        confirmPreview(
+                                                "سحب @" + item.optString("username"),
+                                                null,
+                                                usernamePreview(
+                                                        item.optString("username"),
+                                                        0, "سيُسحب ويعود محجوزًا"),
+                                                "سحب اليوزر الإضافي", true,
+                                                () -> rpcDone(
+                                                        "admin_revoke_username",
+                                                        obj("p_username",
+                                                            item.optString("username"))));
+                                    }
+                                }));
                         cell.setBackground(Theme.getSelectorDrawable(false));
                         addTo(box, cell);
                     }
@@ -4102,7 +4123,8 @@ public class MainActivity extends Activity {
     private void transferUsername(String username) {
         screen("نقل @" + username, true);
         header("معاينة اليوزرنيم");
-        addTo(root, usernamePreview(username, 0, "سيُنقل للمستخدم المختار"));
+        addTo(root, usernamePreview(username, 0,
+                "سيُمنح كيوزر إضافي — اليوزر الأساسي للمستخدم لن يتغيّر"));
         shadow();
         header("اختر المستخدم المستلم — سيؤكد قبل التنفيذ");
         LinearLayout box = new LinearLayout(this);
@@ -4127,10 +4149,12 @@ public class MainActivity extends Activity {
                                         userPreview(user),
                                         userPreview(cloneWith(user,
                                                 "username", username)),
-                                        "نقل @" + username + " إلى "
-                                                + user.optString("display_name", ""),
+                                        "منح @" + username + " كيوزر إضافي إلى "
+                                                + user.optString("display_name", "")
+                                                + " (الأساسي @" + user.optString("username", "")
+                                                + " يبقى أولًا)",
                                         false,
-                                        () -> rpcDone("admin_transfer_username",
+                                        () -> rpcDone("admin_grant_username",
                                                 obj("p_username", username,
                                                         "p_to_user",
                                                         user.optString("id")))));
@@ -4610,6 +4634,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 

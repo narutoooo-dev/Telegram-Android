@@ -1410,6 +1410,10 @@ final class FlashExtra {
         try {
             JSONObject args = new JSONObject().put("p_bot", botId);
             if ((req.flags & 8) != 0 && req.name != null) {
+                if (req.name.trim().isEmpty()) {
+                    FlashBridge.err(cb, 400, "FIRSTNAME_INVALID");
+                    return;
+                }
                 args.put("p_name", req.name.trim());
             }
             if ((req.flags & 1) != 0 && req.about != null) {
@@ -1426,6 +1430,16 @@ final class FlashExtra {
 
     static void editBotProfile(JSONObject args, RequestDelegate cb,
                                boolean boolResult) {
+        if (args != null && args.has("p_name")
+                && args.optString("p_name", "").trim().isEmpty()) {
+            FlashBridge.err(cb, 400, "FIRSTNAME_INVALID");
+            return;
+        }
+        if (args != null && args.has("p_username")
+                && args.optString("p_username", "").trim().isEmpty()) {
+            FlashBridge.err(cb, 400, "USERNAME_INVALID");
+            return;
+        }
         FlashBridge.client().rpc("owner_edit_bot_profile", args,
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
@@ -1602,7 +1616,13 @@ final class FlashExtra {
             JSONObject patch = new JSONObject();
             String first = req.first_name == null ? "" : req.first_name.trim();
             String last = req.last_name == null ? "" : req.last_name.trim();
-            if (!first.isEmpty() || !last.isEmpty()) {
+            // Blank first name from a poisoned edit screen must never
+            // overwrite the set name (v58 server guard is second).
+            if (first.isEmpty() && !last.isEmpty()) {
+                FlashBridge.err(cb, 400, "FIRSTNAME_INVALID");
+                return;
+            }
+            if (!first.isEmpty()) {
                 patch.put("first_name", first)
                      .put("last_name", last)
                      .put("display_name", (first + " " + last).trim());
@@ -2816,5 +2836,6 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 

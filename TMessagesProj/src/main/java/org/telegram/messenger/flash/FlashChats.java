@@ -891,7 +891,13 @@ final class FlashChats {
         }
         if (request instanceof TLRPC.TL_messages_saveDraft) {
             TLRPC.TL_messages_saveDraft req = (TLRPC.TL_messages_saveDraft) request;
-            saveDraft(req.peer, req.message, req.reply_to, cb);
+            // Rich draft: req.message is "" and the body is
+            // rich_message; saving "" cleared the server draft.
+            // Flat text syncs (local draft keeps the rich body).
+            String draftText = req.rich_message != null
+                    ? FlashBridge.richFlatText(req.rich_message)
+                    : req.message;
+            saveDraft(req.peer, draftText, req.reply_to, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getAllDrafts) {
@@ -1478,12 +1484,33 @@ final class FlashChats {
             FlashBridge.errSilent(cb, "CHAT_ID_INVALID");
             return;
         }
+        // Authoritative identity row (type/title/photo/count/role)
+        // so a poisoned cached TL_chat cannot force a basic-group
+        // full/profile/edit for a channel/megagroup/community.
+        ArrayList<String> identityIds = new ArrayList<>();
+        identityIds.add(chatId);
+        FlashBridge.loadChatsIdentity(identityIds, identityChats -> {
+            if (!identityChats.isEmpty()) {
+                // Correct the cached Chat (type/title/photo/count)
+                // before the full arrives: profile/edit re-render
+                // from cache instantly, full enriches after.
+                TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                updates.chats.addAll(identityChats);
+                FlashBridge.pushUpdates(updates);
+            }
+            getFullChatRow(chatId, channel, cb);
+        });
+    }
+
+    private static void getFullChatRow(String chatId, boolean channel,
+            RequestDelegate cb) {
         FlashBridge.client().select("chats", "id=eq." + chatId + "&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject chat = rows.length() > 0 ? rows.optJSONObject(0) : null;
                         if (chat == null) {
                             FlashBridge.errSilent(cb, "CHAT_ID_INVALID");
+                            FlashBridge.healChatIdentity(chatId);
                             return;
                         }
                         if ("community".equals(chat.optString("type", ""))) {
@@ -1499,6 +1526,13 @@ final class FlashChats {
                                         buildFullChat(chat, members, channel, cb);
                                     }
                                     @Override public void onError(int code, String msg) {
+                                        // Unknown members != 0 members:
+                                        // buildFullChat preserves the
+                                        // cached count/participants.
+                                        try {
+                                            chat.put("_members_unknown",
+                                                    true);
+                                        } catch (Exception ignored) {}
                                         buildFullChat(chat, new JSONArray(), channel, cb);
                                     }
                                 });
@@ -1536,13 +1570,42 @@ final class FlashChats {
         final int adminCount = admins;
         FlashBridge.loadProfiles(memberIds, users -> {
             TLRPC.TL_messages_chatFull res = new TLRPC.TL_messages_chatFull();
-            TLRPC.ChatFull full = channel
+            // Server type wins over the request shape: a poisoned
+            // cached TL_chat made ProfileActivity ask for a basic
+            // full for a channel (members/Add Member/Group name).
+            String serverType = chat.optString("type", "");
+            boolean channelFull = "channel".equals(serverType)
+                    || "megagroup".equals(serverType)
+                    || "forum".equals(serverType)
+                    || "monoforum".equals(serverType)
+                    || (serverType.isEmpty() && channel);
+            final boolean channelShape = channelFull;
+            TLRPC.ChatFull full = channelShape
                     ? new TLRPC.TL_channelFull() : new TLRPC.TL_chatFull();
             full.id = FlashBridge.longId(chat.optString("id"));
             String about = FlashBridge.cleanText(
                     chat.optString("about", null));
             full.about = about == null ? "" : about;
-            full.participants_count = members.length();
+            // Real count: server _participants_count when present,
+            // else the member rows; a failed member read preserves
+            // the cached count instead of emitting 0.
+            int serverCount = chat.optInt("_participants_count", 0);
+            full.participants_count = Math.max(members.length(),
+                    serverCount);
+            if (full.participants_count == 0
+                    || chat.optBoolean("_members_unknown", false)) {
+                TLRPC.Chat cachedChat =
+                        FlashBridge.cachedChat(full.id);
+                if (cachedChat != null
+                        && cachedChat.participants_count
+                                > full.participants_count) {
+                    full.participants_count =
+                            cachedChat.participants_count;
+                }
+                if (full.participants_count == 0) {
+                    FlashBridge.healChatIdentity(chatUuid);
+                }
+            }
             full.admins_count = adminCount;
             // Viewer rights drive the original edit screens: offering a
             // setting the server refuses (or hiding one it allows) is
@@ -1684,7 +1747,7 @@ final class FlashChats {
                         ? "channel" : "group";
                 full.bot_verification =
                         FlashBridge.officialVerification(noun);
-                if (channel) full.flags2 |= 1 << 17;
+                if (channelShape) full.flags2 |= 1 << 17;
             }
             full.can_view_participants = true;
             // Channel/group gift profile + transfer target: without
@@ -1707,6 +1770,18 @@ final class FlashChats {
                         chat.optString("description", null));
                 full.about = description == null ? "" : description;
             }
+            if (full.about.isEmpty() && !chat.has("description")) {
+                try {
+                    TLRPC.ChatFull cachedFull =
+                            org.telegram.messenger.MessagesController
+                                    .getInstance(org.telegram.messenger
+                                            .UserConfig.selectedAccount)
+                                    .getChatFull(full.id);
+                    if (cachedFull != null && cachedFull.about != null) {
+                        full.about = cachedFull.about;
+                    }
+                } catch (Exception ignored) {}
+            }
             String avatar = FlashBridge.cleanText(
                     chat.optString("avatar_url", null));
             if (avatar != null) {
@@ -1714,7 +1789,7 @@ final class FlashChats {
                         "avatars", FlashFiles.avatarPath(avatar), "image/jpeg",
                         640, 640, 0, 0, "avatar.jpg", "photo"));
             }
-            if (channel) {
+            if (channelShape) {
                 // TL_channelFull: chat_photo and notify_settings serialize
                 // UNCONDITIONALLY - a null chat_photo (no avatar, the
                 // common case) NPE'd in MessagesStorage.updateChatInfo
@@ -1791,27 +1866,40 @@ final class FlashChats {
                 }
                 participants.participants.add(participant);
             }
-            // TL_channelFull has no participants field on the wire;
-            // original channel code reads participants_count and loads
-            // members via channels.getParticipants. Keep the basic-group
-            // participant list only for TL_chatFull.
-            if (!channel) {
-                full.participants = participants;
+            // TL_channelFull has no participants field on the wire,
+            // but the in-memory object feeds ProfileActivity members
+            // rows / Members tab immediately (cached-first, no empty
+            // tab strip oval while getParticipants is in flight).
+            // A failed member read preserves cached participants.
+            if (participants.participants.isEmpty()
+                    && chat.optBoolean("_members_unknown", false)) {
+                try {
+                    TLRPC.ChatFull cachedFull =
+                            org.telegram.messenger.MessagesController
+                                    .getInstance(org.telegram.messenger
+                                            .UserConfig.selectedAccount)
+                                    .getChatFull(full.id);
+                    if (cachedFull != null
+                            && cachedFull.participants != null) {
+                        participants = cachedFull.participants;
+                    }
+                } catch (Exception ignored) {}
             }
-            applyAvailableReactions(full, chat, channel);
+            full.participants = participants;
+            applyAvailableReactions(full, chat, channelShape);
             // Stored chat theme / wallpaper (v28 chats columns) so the
             // original chat screen reopens with the applied theme.
-            FlashThemes.applyStoredChatTheme(full, chat, channel);
+            FlashThemes.applyStoredChatTheme(full, chat, channelShape);
             // The viewer's personal theme/background (member choice, or
             // admin choice before v38) wins over the shared row: without
             // this, reopening the chat overwrote the applied theme with
             // the empty shared value and it "did not apply".
-            String peerKey = (channel ? "channel_" : "chat_") + full.id;
-            FlashThemes.applyStoredPersonalTheme(full, peerKey, channel, () -> {
+            String peerKey = (channelShape ? "channel_" : "chat_") + full.id;
+            FlashThemes.applyStoredPersonalTheme(full, peerKey, channelShape, () -> {
             // QR decoration theme from the chats row (v33 share_theme);
             // async only when it is a gift theme to rebuild.
             FlashThemes.applyStoredChatShareTheme(full, chat, () -> {
-                loadFullExtras(full, chat, channel, () -> {
+                loadFullExtras(full, chat, channelShape, () -> {
                     // Real read markers on the full chat: the original
                     // controller advances ticks from
                     // full_chat.read_outbox_max_id on entry; leaving it
@@ -2931,6 +3019,19 @@ final class FlashChats {
         if (chatId == null) {
             FlashBridge.err(cb, 400, "CHAT_ID_INVALID");
             return;
+        }
+        // Save from a poisoned/blank edit screen must never persist a
+        // blank overwrite (server v58 guard is the second line).
+        // Description/avatar/username blank stays an explicit clear
+        // from the original edit screen; title can never be blank.
+        if (patch != null && patch.has("title")) {
+            String title = FlashBridge.cleanText(
+                    patch.optString("title", null));
+            if (title == null) {
+                FlashBridge.err(cb, 400, "CHAT_TITLE_INVALID");
+                FlashBridge.healChatIdentity(chatId);
+                return;
+            }
         }
         // One guarded server write (v38 flash_chat_settings): rights are
         // checked per field and a refusal is a real TL error. The old
@@ -4837,6 +4938,63 @@ final class FlashChats {
         });
     }
 
+    private static String mediaCountKey(TLRPC.MessagesFilter filter) {
+        if (filter instanceof TLRPC.TL_inputMessagesFilterPhotoVideo
+                || filter instanceof TLRPC.TL_inputMessagesFilterPhotos
+                || filter instanceof TLRPC.TL_inputMessagesFilterVideo
+                || filter instanceof TLRPC.TL_inputMessagesFilterChatPhotos) {
+            return "photo_video";
+        }
+        if (filter instanceof TLRPC.TL_inputMessagesFilterDocument) {
+            return "files";
+        }
+        if (filter instanceof TLRPC.TL_inputMessagesFilterVoice
+                || filter instanceof TLRPC.TL_inputMessagesFilterRoundVoice
+                || filter instanceof TLRPC.TL_inputMessagesFilterRoundVideo) {
+            return "voice";
+        }
+        if (filter instanceof TLRPC.TL_inputMessagesFilterUrl) {
+            return "links";
+        }
+        if (filter instanceof TLRPC.TL_inputMessagesFilterMusic) {
+            return "audio";
+        }
+        if (filter instanceof TLRPC.TL_inputMessagesFilterGif) {
+            return "gif";
+        }
+        if (filter instanceof TLRPC.TL_inputMessagesFilterPoll) {
+            return "poll";
+        }
+        return null;
+    }
+
+    private interface TotalCallback { void onTotal(int total); }
+
+    private static void mediaTotal(String chatId, String key,
+            TotalCallback callback) {
+        try {
+            FlashBridge.client().rpc("flash_chat_media_counts",
+                    new JSONObject().put("p_chat", chatId),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject row = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            JSONObject counts = row == null ? null
+                                    : row.optJSONObject(
+                                            "flash_chat_media_counts");
+                            if (counts == null) counts = row;
+                            callback.onTotal(counts == null ? 0
+                                    : counts.optInt(key, 0));
+                        }
+                        @Override public void onError(int code, String msg) {
+                            callback.onTotal(0);
+                        }
+                    });
+        } catch (Exception e) {
+            callback.onTotal(0);
+        }
+    }
+
     private static void searchMessagesIn(String chatId, String q, int limit,
                                          int topMsgId,
                                          TLRPC.MessagesFilter filter,
@@ -4861,7 +5019,19 @@ final class FlashChats {
         FlashBridge.client().select("messages", base + "&order=seq.desc",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
-                        buildMessagesResult(rows, cb);
+                        // Shared-media tabs key off the TOTAL count,
+                        // not this page: page-size counts poisoned
+                        // hasMedia and left a zero-tab strip (empty
+                        // dark oval) over the empty media page.
+                        String countKey = mediaCountKey(filter);
+                        if (chatId != null && q.isEmpty()
+                                && countKey != null) {
+                            mediaTotal(chatId, countKey, total ->
+                                    buildMessagesResult(rows, cb, false,
+                                            total));
+                        } else {
+                            buildMessagesResult(rows, cb);
+                        }
                     }
                     @Override public void onError(int code, String msg) {
                         FlashBridge.client().select("messages",
@@ -6929,6 +7099,7 @@ final class FlashChats {
     }
 
 }
+
 
 
 

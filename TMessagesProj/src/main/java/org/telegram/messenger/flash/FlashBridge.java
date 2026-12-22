@@ -13,7 +13,9 @@ import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
+import org.telegram.tgnet.SerializedData;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_iv;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_update;
 import org.telegram.tgnet.tl.TL_stories;
@@ -83,6 +85,123 @@ public final class FlashBridge {
     // No new screen/design; server triggers are the enforcement.
     static volatile JSONObject selfFreeze;
     private static volatile long lastFreezeLoadAt;
+
+
+    // ---------- multiple usernames (v59), original Username screen ----------
+    private static FlashSupabaseClient.Callback<JSONArray> boolRpcCallback(
+            RequestDelegate cb) {
+        return new FlashSupabaseClient.Callback<JSONArray>() {
+            @Override public void onSuccess(JSONArray rows) {
+                loadDialogs(null);
+                ok(cb, new TLRPC.TL_boolTrue());
+            }
+            @Override public void onError(int code, String msg) {
+                String m = msg == null ? "" : msg;
+                if (m.contains("USERNAMES_ACTIVE_TOO_MUCH")) {
+                    err(cb, 400, "USERNAMES_ACTIVE_TOO_MUCH");
+                } else if (m.contains("username_taken")
+                        || m.contains("username_reserved")
+                        || m.contains("username_in_use")
+                        || m.contains("username_owned")) {
+                    err(cb, 400, "USERNAME_OCCUPIED");
+                } else if (m.contains("bad_username")) {
+                    err(cb, 400, "USERNAME_INVALID");
+                } else {
+                    err(cb, 500, "FLASH_ERROR");
+                }
+            }
+        };
+    }
+
+    private static void usernameRpc(String fn, String k1, Object v1,
+            String k2, Object v2, RequestDelegate cb) {
+        try {
+            client().rpc(fn, new JSONObject().put(k1, v1).put(k2, v2),
+                    boolRpcCallback(cb));
+        } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
+    }
+
+    private static void checkUsername(String raw, RequestDelegate cb) {
+        String name = raw == null ? ""
+                : raw.trim().toLowerCase().replace("@", "");
+        if (!name.matches("[a-z][a-z0-9_]{4,31}")) {
+            err(cb, 400, "USERNAME_INVALID"); return;
+        }
+        try {
+            client().rpc("resolve_username",
+                    new JSONObject().put("p_username", name),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            Object v = rows.length() > 0 ? rows.opt(0)
+                                    : null;
+                            boolean taken = v != null
+                                    && v != JSONObject.NULL
+                                    && !"null".equals(String.valueOf(v));
+                            // Reserved/available premium rows also block
+                            // a free claim; resolve only covers owned.
+                            client().select("premium_usernames",
+                                    "username=eq." + name
+                                            + "&select=username",
+                                    new FlashSupabaseClient.Callback<JSONArray>() {
+                                        @Override public void onSuccess(
+                                                JSONArray r) {
+                                            if (taken || r.length() > 0) {
+                                                err(cb, 400,
+                                                        "USERNAME_OCCUPIED");
+                                            } else {
+                                                ok(cb, new TLRPC.TL_boolTrue());
+                                            }
+                                        }
+                                        @Override public void onError(
+                                                int c, String m) {
+                                            err(cb, 500, "FLASH_ERROR");
+                                        }
+                                    });
+                        }
+                        @Override public void onError(int c, String m) {
+                            err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
+    }
+
+    private static void updateEditableUsername(String raw,
+            RequestDelegate cb) {
+        String name = raw == null ? ""
+                : raw.trim().toLowerCase().replace("@", "");
+        try {
+            client().rpc("update_editable_username",
+                    new JSONObject().put("p_username", name),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            String me = client().getUserId();
+                            client().select("profiles", "id=eq." + me
+                                            + "&select=" + PROFILE_SELECT,
+                                    new FlashSupabaseClient.Callback<JSONArray>() {
+                                        @Override public void onSuccess(
+                                                JSONArray r) {
+                                            JSONObject p = r.length() > 0
+                                                    ? r.optJSONObject(0)
+                                                    : null;
+                                            if (p == null) {
+                                                err(cb, 500, "FLASH_ERROR");
+                                                return;
+                                            }
+                                            ok(cb, toUser(p, true));
+                                            loadDialogs(null);
+                                        }
+                                        @Override public void onError(
+                                                int c, String m) {
+                                            err(cb, 500, "FLASH_ERROR");
+                                        }
+                                    });
+                        }
+                        @Override public void onError(int code, String msg) {
+                            boolRpcCallback(cb).onError(code, msg);
+                        }
+                    });
+        } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
+    }
 
     static void loadMyFreeze() {
         long now = System.currentTimeMillis();
@@ -648,6 +767,7 @@ public final class FlashBridge {
     }
 
     static void pushUpdates(TLRPC.TL_updates updates) {
+        sanitizeIdentityResult(updates);
         AndroidUtilitiesRun(() -> {
             try {
                 MessagesController.getInstance(UserConfig.selectedAccount)
@@ -808,6 +928,10 @@ public final class FlashBridge {
                 String chatUuid = cleanText(msg.optString("chat_id", null));
                 String sender = cleanText(msg.optString("sender_id", null));
                 int msgSeq = registerMessageRow(msg);
+                if (chatUuid != null) {
+                    historyPrefetch.remove(chatUuid);
+                    historyPrefetchAt.remove(chatUuid);
+                }
                 if (chatUuid != null && msgSeq > 0
                         && !"DELETE".equals(event) && !isDeletedRow(msg)) {
                     Integer prevTop = topSeqByChat.get(chatUuid);
@@ -1258,6 +1382,12 @@ public final class FlashBridge {
                 }
                 updates.updates.add(wallpaperUpdate);
                 pushUpdates(updates);
+                // Realtime row has no member count / my role: correct
+                // both from the authoritative read, live on the
+                // second account, without waiting for dialogs reload.
+                if (!"direct".equals(type)) {
+                    healChatIdentity(record.optString("id"));
+                }
                 String emoticon = record.optString("chat_theme_emoticon", "");
                 String oldEmoticon = oldRecord == null ? null
                         : oldRecord.optString("chat_theme_emoticon", "");
@@ -1685,6 +1815,7 @@ public final class FlashBridge {
 
     static void ok(RequestDelegate cb, TLObject res) {
         if (cb == null) return;
+        sanitizeIdentityResult(res);
         // A throwing original-screen callback must not kill the process
         // (pool/UI thread). It also must not turn a SUCCESSFUL server
         // action into the generic "An error occurred." banner (that was
@@ -2012,7 +2143,8 @@ public final class FlashBridge {
                 TLRPC.TL_messages_sendMessage req = (TLRPC.TL_messages_sendMessage) object;
                 sendMessageFull(req.peer, req.message, req.reply_to, req.entities,
                         req.silent, req.schedule_date, req.random_id,
-                        req.effect, req.no_webpage, req.invert_media, cb);
+                        req.effect, req.no_webpage, req.invert_media,
+                        req.rich_message, cb);
             } else if (object instanceof TLRPC.TL_messages_getBotCallbackAnswer) {
                 // Inline keyboard taps (BotFather menus, bot buttons).
                 FlashEconomy.botCallback(
@@ -2043,6 +2175,26 @@ public final class FlashBridge {
                     @Override public void onError() {}
                 });
                 ok(cb, new TLRPC.TL_boolTrue());
+            } else if (object instanceof TL_account.checkUsername) {
+                checkUsername(((TL_account.checkUsername) object).username, cb);
+            } else if (object instanceof TL_account.updateUsername) {
+                updateEditableUsername(
+                        ((TL_account.updateUsername) object).username, cb);
+            } else if (object instanceof TL_account.toggleUsername) {
+                TL_account.toggleUsername req =
+                        (TL_account.toggleUsername) object;
+                usernameRpc("toggle_username", "p_username", req.username,
+                        "p_active", req.active, cb);
+            } else if (object instanceof TL_account.reorderUsernames) {
+                TL_account.reorderUsernames req =
+                        (TL_account.reorderUsernames) object;
+                try {
+                    JSONArray order = new JSONArray();
+                    for (String name : req.order) order.put(name);
+                    client().rpc("reorder_usernames",
+                            new JSONObject().put("p_order", order),
+                            boolRpcCallback(cb));
+                } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
             } else if (object instanceof TL_account.sendVerifyEmailCode) {
                 // Original Telegram email surface (recovery/login email in
                 // settings) preserved exactly; NOT registration/login
@@ -2719,7 +2871,9 @@ public final class FlashBridge {
             + "is_scam,is_fake,last_seen_at,birthday,color_index,profile_color_index,"
             + "emoji_status_document_id,background_emoji_id,"
             + "profile_background_emoji_id,personal_channel_id,"
-            + "business,collectible_style,emoji_status_until,created_at,updated_at";
+            + "business,collectible_style,emoji_status_until,created_at,updated_at,"
+            + "premium_usernames!premium_usernames_owner_id_fkey"
+            + "(username,is_active,is_editable,display_order,status)";
 
     static String profileLinkBase() { return profileLinkBase; }
 
@@ -2973,6 +3127,10 @@ public final class FlashBridge {
     }
 
     private static void updateProfileName(String name, RequestDelegate cb) {
+        if (name == null || name.trim().isEmpty()) {
+            err(cb, 400, "FIRSTNAME_INVALID");
+            return;
+        }
         String uid = client().getUserId();
         try {
             JSONObject row = new JSONObject().put("display_name", name);
@@ -3029,12 +3187,56 @@ public final class FlashBridge {
         }
         if (username != null) {
             user.username = username;
-            TLRPC.TL_username active = new TLRPC.TL_username();
-            active.username = username;
-            active.active = true;
-            active.editable = self
-                    || (viewerIsOwner() && "botfather".equals(username));
-            user.usernames.add(active);
+            // Multiple usernames (v59): owned set from the embed, in
+            // display_order; first active is the public username.
+            // Falls back to the single primary when no embed arrived
+            // (RPC profile rows) so nothing regresses.
+            JSONArray owned = profile.optJSONArray("premium_usernames");
+            if (owned == null) owned = profile.optJSONArray("usernames");
+            java.util.ArrayList<JSONObject> rows =
+                    new java.util.ArrayList<>();
+            if (owned != null) {
+                for (int i = 0; i < owned.length(); i++) {
+                    JSONObject r = owned.optJSONObject(i);
+                    if (r != null && !"owned".equals(
+                            r.optString("status", "owned"))) continue;
+                    if (r != null) rows.add(r);
+                }
+                rows.sort((a, b) -> Integer.compare(
+                        a.optInt("display_order", 0),
+                        b.optInt("display_order", 0)));
+            }
+            if (rows.isEmpty()) {
+                TLRPC.TL_username active = new TLRPC.TL_username();
+                active.username = username;
+                active.active = true;
+                active.editable = self
+                        || (viewerIsOwner() && "botfather".equals(username));
+                user.usernames.add(active);
+            } else {
+                for (JSONObject r : rows) {
+                    String name = cleanText(r.optString("username", null));
+                    if (name == null) continue;
+                    TLRPC.TL_username u = new TLRPC.TL_username();
+                    u.username = name;
+                    u.active = r.optBoolean("is_active",
+                            r.optBoolean("active", true));
+                    u.editable = self && r.optBoolean("is_editable",
+                            r.optBoolean("editable", false));
+                    user.usernames.add(u);
+                    if (u.active && username.equals(
+                            user.username)) {
+                        // keep server primary; order already encodes it
+                    }
+                }
+                if (user.usernames.isEmpty()) {
+                    TLRPC.TL_username active = new TLRPC.TL_username();
+                    active.username = username;
+                    active.active = true;
+                    active.editable = self;
+                    user.usernames.add(active);
+                }
+            }
         }
         // Blue verified badge = is_verified ONLY. is_official is the
         // separate representative mark (icon before the name + profile
@@ -3154,8 +3356,10 @@ public final class FlashBridge {
         try {
             boolean needUsername = !profile.has("username")
                     && (user.username == null || user.username.isEmpty());
-            boolean needName = !profile.has("first_name")
-                    && !profile.has("display_name");
+            boolean needName = (!profile.has("first_name")
+                    && !profile.has("display_name"))
+                    || user.first_name == null
+                    || user.first_name.isEmpty();
             boolean needPhoto = !profile.has("avatar_url");
             boolean needBadges = !profile.has("is_verified")
                     || !profile.has("is_premium")
@@ -3493,6 +3697,38 @@ public final class FlashBridge {
                 ? FlashFiles.userPhotoMedia(photoMedia)
                 : FlashFiles.userPhoto(bot.optString("photo_url", null), botId);
         user.status = new TLRPC.TL_userStatusOffline();
+        // Partial bot row: absent name/username/photo inherit cache.
+        try {
+            TLRPC.User cachedBot = cachedUser(user.id);
+            if (cachedBot != null) {
+                if ((user.first_name == null
+                        || user.first_name.isEmpty())
+                        && cachedBot.first_name != null
+                        && !cachedBot.first_name.isEmpty()) {
+                    user.first_name = cachedBot.first_name;
+                }
+                if (!bot.has("username") && user.username == null
+                        && cachedBot.username != null
+                        && !cachedBot.username.isEmpty()) {
+                    user.username = cachedBot.username;
+                    if (user.usernames.isEmpty()
+                            && cachedBot.usernames != null) {
+                        user.usernames.addAll(cachedBot.usernames);
+                    }
+                }
+                if (!bot.has("photo_url") && !bot.has("photo_media")
+                        && (user.photo == null || user.photo instanceof
+                            TLRPC.TL_userProfilePhotoEmpty)
+                        && cachedBot.photo != null
+                        && !(cachedBot.photo instanceof
+                            TLRPC.TL_userProfilePhotoEmpty)) {
+                    user.photo = cachedBot.photo;
+                }
+                if (!bot.has("is_verified")) {
+                    user.verified = cachedBot.verified;
+                }
+            }
+        } catch (Exception ignored) {}
         String placeholder = bot.optString("inline_placeholder", "");
         if (bot.optBoolean("supports_inline", false)
                 && placeholder != null && !placeholder.isEmpty()
@@ -3556,6 +3792,10 @@ public final class FlashBridge {
      */
     public static void renameBotUsername(long botLongId, String username,
                                          BotRenameCallback callback) {
+        if (username == null || username.trim().isEmpty()) {
+            callback.onResult(false, "USERNAME_INVALID");
+            return;
+        }
         String botId = uuidForLong(botLongId);
         if (botId == null) {
             callback.onResult(false, "USERNAME_INVALID");
@@ -3589,8 +3829,248 @@ public final class FlashBridge {
         }
     }
 
+
+    // ---------- profile identity merge (v58) ----------
+    // A partial row (realtime record without _role/count, RPC summary,
+    // search result, edit response with participants=0, placeholder for
+    // a failed read) must never blank identity we already know: the
+    // original cache replaces objects wholesale and persists them, so
+    // one partial object poisoned title/photo/count/type in the chat
+    // list, header, profile and edit screens until a full reload.
+    // Absent/empty = unknown, inherit cached; explicit server values
+    // (including a real photo/username removal, JSON null in a full
+    // row) always win. Server title/name can never be blank (v58
+    // guard), so an empty title/name is always "unknown", never a
+    // removal.
+    static TLRPC.Chat cachedChat(long id) {
+        try {
+            return MessagesController.getInstance(
+                    UserConfig.selectedAccount).getChat(id);
+        } catch (Exception ignored) { return null; }
+    }
+
+    static TLRPC.User cachedUser(long id) {
+        try {
+            return MessagesController.getInstance(
+                    UserConfig.selectedAccount).getUser(id);
+        } catch (Exception ignored) { return null; }
+    }
+
+    private static boolean emptyPhoto(TLRPC.ChatPhoto photo) {
+        return photo == null
+                || photo instanceof TLRPC.TL_chatPhotoEmpty;
+    }
+
+    /** Last-line merge for any Chat object about to enter the
+     *  original cache, whatever constructed it. */
+    static void sanitizeChatIdentity(TLRPC.Chat chat) {
+        if (chat == null || chat.id == 0) return;
+        TLRPC.Chat cached = cachedChat(chat.id);
+        if (cached == null || cached == chat) return;
+        if ((chat.title == null || chat.title.isEmpty())
+                && cached.title != null && !cached.title.isEmpty()) {
+            chat.title = cached.title;
+        }
+        if (emptyPhoto(chat.photo) && !emptyPhoto(cached.photo)
+                && chat.min) {
+            chat.photo = cached.photo;
+        }
+        if (chat.participants_count == 0
+                && cached.participants_count > 0) {
+            chat.participants_count = cached.participants_count;
+        }
+        if ((chat.username == null || chat.username.isEmpty())
+                && cached.username != null
+                && !cached.username.isEmpty() && chat.min) {
+            chat.username = cached.username;
+            if (chat.usernames.isEmpty() && cached.usernames != null) {
+                chat.usernames.addAll(cached.usernames);
+            }
+        }
+    }
+
+    static void sanitizeUserIdentity(TLRPC.User user) {
+        if (user == null || user.id == 0) return;
+        TLRPC.User cached = cachedUser(user.id);
+        if (cached == null || cached == user) return;
+        if ((user.first_name == null || user.first_name.isEmpty())
+                && cached.first_name != null
+                && !cached.first_name.isEmpty()) {
+            user.first_name = cached.first_name;
+            if ((user.last_name == null || user.last_name.isEmpty())
+                    && cached.last_name != null) {
+                user.last_name = cached.last_name;
+            }
+        }
+        if (user.min) {
+            if ((user.username == null || user.username.isEmpty())
+                    && cached.username != null
+                    && !cached.username.isEmpty()) {
+                user.username = cached.username;
+                if (user.usernames.isEmpty()
+                        && cached.usernames != null) {
+                    user.usernames.addAll(cached.usernames);
+                }
+            }
+            if ((user.photo == null || user.photo instanceof
+                    TLRPC.TL_userProfilePhotoEmpty)
+                    && cached.photo != null && !(cached.photo instanceof
+                    TLRPC.TL_userProfilePhotoEmpty)) {
+                user.photo = cached.photo;
+            }
+        }
+    }
+
+    /** Scan the result containers original screens putChats/putUsers
+     *  from, so no construction path bypasses the merge. */
+    static void sanitizeIdentityResult(Object res) {
+        try {
+            java.util.List<TLRPC.Chat> chats = null;
+            java.util.List<TLRPC.User> users = null;
+            if (res instanceof TLRPC.TL_updates) {
+                chats = ((TLRPC.TL_updates) res).chats;
+                users = ((TLRPC.TL_updates) res).users;
+            } else if (res instanceof TLRPC.TL_messages_dialogs) {
+                chats = ((TLRPC.TL_messages_dialogs) res).chats;
+                users = ((TLRPC.TL_messages_dialogs) res).users;
+            } else if (res instanceof TLRPC.TL_messages_messages) {
+                chats = ((TLRPC.TL_messages_messages) res).chats;
+                users = ((TLRPC.TL_messages_messages) res).users;
+            } else if (res instanceof TLRPC.TL_messages_chatFull) {
+                chats = ((TLRPC.TL_messages_chatFull) res).chats;
+                users = ((TLRPC.TL_messages_chatFull) res).users;
+                TLRPC.ChatFull full =
+                        ((TLRPC.TL_messages_chatFull) res).full_chat;
+                if (full != null && full.participants_count == 0) {
+                    TLRPC.Chat cached = cachedChat(full.id);
+                    if (cached != null
+                            && cached.participants_count > 0) {
+                        full.participants_count =
+                                cached.participants_count;
+                    }
+                }
+            } else if (res instanceof TLRPC.TL_users_userFull) {
+                users = ((TLRPC.TL_users_userFull) res).users;
+                chats = ((TLRPC.TL_users_userFull) res).chats;
+            } else if (res instanceof TLRPC.TL_contacts_found) {
+                chats = ((TLRPC.TL_contacts_found) res).chats;
+                users = ((TLRPC.TL_contacts_found) res).users;
+            } else if (res instanceof TLRPC.TL_messages_chats) {
+                chats = ((TLRPC.TL_messages_chats) res).chats;
+            } else if (res instanceof TLRPC.TL_channels_channelParticipants) {
+                users = ((TLRPC.TL_channels_channelParticipants) res).users;
+                chats = ((TLRPC.TL_channels_channelParticipants) res).chats;
+            } else if (res instanceof TLRPC.Chat) {
+                sanitizeChatIdentity((TLRPC.Chat) res);
+            } else if (res instanceof TLRPC.User) {
+                sanitizeUserIdentity((TLRPC.User) res);
+            }
+            if (chats != null) {
+                for (TLRPC.Chat chat : chats) sanitizeChatIdentity(chat);
+            }
+            if (users != null) {
+                for (TLRPC.User user : users) sanitizeUserIdentity(user);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static final java.util.Map<String, Long> identityHealAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Heal a poisoned/partial cached identity from the authoritative
+     *  server read (v58 flash_chats_identity), throttled per chat.
+     *  Cached identity renders instantly; this corrects it live. */
+    static void healChatIdentity(String chatUuid) {
+        if (chatUuid == null || chatUuid.isEmpty()
+                || client().getUserId() == null) return;
+        long now = System.currentTimeMillis();
+        Long last = identityHealAt.get(chatUuid);
+        if (last != null && now - last < 15000) return;
+        identityHealAt.put(chatUuid, now);
+        ArrayList<String> ids = new ArrayList<>();
+        ids.add(chatUuid);
+        loadChatsIdentity(ids, chats -> {
+            if (chats.isEmpty()) return;
+            TLRPC.TL_updates updates = new TLRPC.TL_updates();
+            updates.chats.addAll(chats);
+            TLRPC.Chat chat = chats.get(0);
+            if (chat instanceof TLRPC.TL_channel
+                    || chat instanceof TLRPC.TL_community) {
+                TL_update.TL_updateChannel update =
+                        new TL_update.TL_updateChannel();
+                update.channel_id = chat.id;
+                updates.updates.add(update);
+            } else {
+                TL_update.TL_updateChat update =
+                        new TL_update.TL_updateChat();
+                update.chat_id = chat.id;
+                updates.updates.add(update);
+            }
+            pushUpdates(updates);
+        });
+    }
+
+    /** Identity rows via v58 RPC; handles both PostgREST shapes for
+     *  setof jsonb. Empty result = not visible / pre-v58 server. */
+    static void loadChatsIdentity(ArrayList<String> ids,
+            ChatsCallback callback) {
+        ArrayList<TLRPC.Chat> result = new ArrayList<>();
+        if (ids == null || ids.isEmpty()) {
+            callback.onChats(result);
+            return;
+        }
+        try {
+            JSONArray array = new JSONArray();
+            for (String id : ids) array.put(id);
+            client().rpc("flash_chats_identity",
+                    new JSONObject().put("p_ids", array),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            for (int i = 0; i < rows.length(); i++) {
+                                JSONObject row = rows.optJSONObject(i);
+                                if (row == null) continue;
+                                JSONObject inner = row.optJSONObject(
+                                        "flash_chats_identity");
+                                if (inner != null) row = inner;
+                                if (row.optString("id", "").isEmpty()) {
+                                    continue;
+                                }
+                                result.add(toChat(row,
+                                        row.optInt(
+                                                "_participants_count", 0)));
+                            }
+                            callback.onChats(result);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            callback.onChats(result);
+                        }
+                    });
+        } catch (Exception e) {
+            callback.onChats(result);
+        }
+    }
+
     static TLRPC.Chat toChat(JSONObject chat, int participants) {
-        String type = chat.optString("type", "group");
+        String chatUuidEarly = cleanText(chat.optString("id", null));
+        String type = cleanText(chat.optString("type", null));
+        boolean typeKnown = type != null;
+        if (type == null && chatUuidEarly != null) {
+            // Partial row without type: guessing "group" turned a
+            // channel into a basic group in profile/edit (0 members,
+            // Add Member, Group name) while description still loaded.
+            type = chatTypeCache.get(chatUuidEarly);
+            TLRPC.Chat cachedEarly = cachedChat(longId(chatUuidEarly));
+            if (type == null && cachedEarly instanceof TLRPC.TL_community) {
+                type = "community";
+            } else if (type == null
+                    && cachedEarly instanceof TLRPC.TL_channel) {
+                TLRPC.TL_channel ch = (TLRPC.TL_channel) cachedEarly;
+                type = ch.broadcast ? "channel"
+                        : ch.forum ? "forum" : "megagroup";
+            }
+            if (type == null) type = "group";
+        }
+        if (type == null) type = "group";
         FlashCommunities.noteRow(chat);
         TLRPC.Chat result;
         if ("community".equals(type)) {
@@ -3736,7 +4216,14 @@ public final class FlashBridge {
             ((TLRPC.TL_channel) result).gigagroup = perms != null
                     && perms.optBoolean("gigagroup", false);
         }
+        preserveCachedChatIdentity(result, chat, typeKnown);
         if (result.photo == null) result.photo = new TLRPC.TL_chatPhotoEmpty();
+        if (!"direct".equals(type)
+                && (result.title == null || result.title.isEmpty())) {
+            // Poisoned cache + partial row: heal from server now,
+            // cached screen keeps rendering meanwhile.
+            healChatIdentity(chatId);
+        }
         // Optional TL_chat/TL_channel fields serialize only with their
         // flag bits; without them the DB round-trip dropped username,
         // access_hash, admin/banned/default rights, participants_count,
@@ -3778,6 +4265,107 @@ public final class FlashBridge {
             // on the wire; migrated_to stays null with flag 6 clear.
         }
         return result;
+    }
+
+
+    private static void preserveCachedChatIdentity(TLRPC.Chat result,
+            JSONObject chat, boolean typeKnown) {
+        try {
+            TLRPC.Chat cached = cachedChat(result.id);
+            if (cached == null || cached == result) return;
+            String type = cleanText(chat.optString("type", null));
+            if ((result.title == null || result.title.isEmpty())
+                    && cached.title != null && !cached.title.isEmpty()
+                    && !"direct".equals(type)) {
+                result.title = cached.title;
+            }
+            // Photo: absent key or empty string = unknown; explicit
+            // JSON null in a full row = real removal, honoured.
+            boolean avatarUnknown = !chat.has("avatar_url")
+                    || "".equals(chat.optString("avatar_url", ""));
+            if (emptyPhoto(result.photo) && !emptyPhoto(cached.photo)
+                    && avatarUnknown) {
+                result.photo = cached.photo;
+            }
+            if (!chat.has("username") && result.username == null
+                    && cached.username != null
+                    && !cached.username.isEmpty()) {
+                result.username = cached.username;
+                if (result.usernames.isEmpty()
+                        && cached.usernames != null) {
+                    result.usernames.addAll(cached.usernames);
+                }
+                result.has_link = true;
+            }
+            if (result.participants_count == 0
+                    && cached.participants_count > 0) {
+                result.participants_count = cached.participants_count;
+            }
+            if (!chat.has("is_verified")) result.verified = cached.verified;
+            if (!chat.has("is_official")) {
+                result.bot_verification_icon =
+                        cached.bot_verification_icon;
+            }
+            if (!chat.has("is_scam")) result.scam = cached.scam;
+            if (!chat.has("is_fake")) result.fake = cached.fake;
+            boolean roleKnown = chat.has("_role") || chat.has("_my_role")
+                    || chat.has("_is_admin");
+            if (!roleKnown) {
+                result.creator = result.creator || cached.creator;
+                result.moderator = result.moderator || cached.moderator;
+                if (cached.admin_rights != null
+                        && (cached.creator || cached.moderator)) {
+                    result.admin_rights = cached.admin_rights;
+                }
+            }
+            if (!chat.has("_banned_rights")
+                    && cached.banned_rights != null) {
+                result.banned_rights = cached.banned_rights;
+            }
+            if (!chat.has("permissions")
+                    && cached.default_banned_rights != null) {
+                result.default_banned_rights =
+                        cached.default_banned_rights;
+            }
+            if (!chat.has("_left")) result.left = cached.left;
+            if (!chat.has("_in_news")) result.in_news = cached.in_news;
+            if (!chat.has("join_to_send")) {
+                result.join_to_send = cached.join_to_send;
+            }
+            if (!chat.has("join_request")) {
+                result.join_request = cached.join_request;
+            }
+            if (!chat.has("noforwards")) {
+                result.noforwards = cached.noforwards;
+            }
+            if (!chat.has("slow_mode_seconds")) {
+                result.slowmode_enabled = cached.slowmode_enabled;
+            }
+            if (!chat.has("created_at") && cached.date != 0) {
+                result.date = cached.date;
+            }
+            if (result.color == null && cached.color != null
+                    && !chat.has("color_index")) {
+                result.color = cached.color;
+            }
+            if (result.profile_color == null
+                    && cached.profile_color != null
+                    && !chat.has("profile_color_index")) {
+                result.profile_color = cached.profile_color;
+            }
+            if (result.emoji_status == null
+                    && cached.emoji_status != null
+                    && !chat.has("emoji_status_document_id")) {
+                result.emoji_status = cached.emoji_status;
+            }
+            if (result.linked_community_id == 0
+                    && cached.linked_community_id != 0
+                    && !chat.has("_linked_community_id")) {
+                result.linked_community_id =
+                        cached.linked_community_id;
+            }
+            if (!typeKnown) result.min = true;
+        } catch (Exception ignored) {}
     }
 
     static TLRPC.TL_chatAdminRights adminRights(boolean all) {
@@ -4275,6 +4863,30 @@ public final class FlashBridge {
         String mediaKind = media == null ? kind
                 : cleanText(media.optString("kind", null));
         if (mediaKind == null) mediaKind = kind;
+        // Rich message (table/checklist-style blocks, headings, math):
+        // the TL payload rides in media.rich (see richJson). Without
+        // restoring it the row is empty text with no media: the bubble
+        // collapsed to a sliver on re-entry and its reply quote lost
+        // the Table summary (2026-12-22 screenshots).
+        if (media != null && media.optJSONObject("rich") != null) {
+            message.rich_message = richFromJson(
+                    media.optJSONObject("rich"));
+            if (message.rich_message != null) {
+                // Original shape: rich body, empty plain message. The
+                // server text column holds the flat text only for
+                // dialog preview/search/quote fallback.
+                message.message = "";
+                // flags2 FLAG_13 is set by TL_message serialize
+                // itself; flags FLAG_9 is HAS_MEDIA and must stay
+                // clear (media is null for a rich body).
+            } else if (message.message.isEmpty()) {
+                // Unparseable rich payload: flat text beats a blank
+                // collapsed bubble.
+                String flat = cleanText(media.optJSONObject("rich")
+                        .optString("flat", null));
+                if (flat != null) message.message = flat;
+            }
+        }
         if ("poll".equals(mediaKind) && media != null) {
             message.media = pollMedia(msg, media);
         } else if ("todo".equals(mediaKind) && media != null) {
@@ -4374,21 +4986,31 @@ public final class FlashBridge {
             idMap().edit().putInt("m" + threadRoot, (int) topicSeq)
                     .putString("i" + topicSeq, threadRoot).apply();
         }
+        JSONObject quote = media == null ? null
+                : media.optJSONObject("quote");
         if (replyStory != null) {
             TLRPC.TL_messageReplyStoryHeader header =
                     new TLRPC.TL_messageReplyStoryHeader();
             header.story_id = intId(replyStory);
             header.peer = peer;
             message.reply_to = header;
-        } else if (replyTo != null || topicSeq > 1) {
+        } else if (replyTo != null || topicSeq > 1 || quote != null) {
+            // Quote-only header too: cross-chat quote and quote of a
+            // since-deleted original have no same-chat reply_to_id,
+            // but the original bubble still renders the quote block.
             TLRPC.TL_messageReplyHeader header = new TLRPC.TL_messageReplyHeader();
+            int quoteMsgId = quote == null ? 0
+                    : quote.optInt("reply_msg_id", 0);
             header.reply_to_msg_id = replyTo != null ? intId(replyTo)
-                    : (int) topicSeq;
-            header.reply_to_peer_id = peer;
+                    : topicSeq > 1 ? (int) topicSeq : quoteMsgId;
+            long quotePeerDialog = quote == null ? 0
+                    : quote.optLong("reply_peer_dialog", 0);
+            header.reply_to_peer_id = quotePeerDialog != 0
+                    ? peerForDialogId(quotePeerDialog) : peer;
             // Inner optional fields need their own flag bits or the DB
             // round-trip drops them (reply target became 0/null).
-            header.flags |= 1 << 4; // reply_to_msg_id
-            header.flags |= 1;      // reply_to_peer_id
+            if (header.reply_to_msg_id != 0) header.flags |= 1 << 4;
+            if (header.reply_to_peer_id != null) header.flags |= 1;
             if (topicSeq > 1 && topicSeq <= Integer.MAX_VALUE) {
                 header.forum_topic = true;
                 header.flags |= 1 << 3; // forum_topic
@@ -4397,11 +5019,26 @@ public final class FlashBridge {
                     header.flags |= 1 << 1; // reply_to_top_id
                 }
             }
-            JSONObject quote = media == null ? null
-                    : media.optJSONObject("quote");
             if (quote != null) {
                 String quoteText = cleanText(quote.optString("text", null));
-                if (quoteText != null) {
+                ArrayList<TL_iv.RichText> quoteRich =
+                        quoteRichFromJson(quote);
+                if (quoteRich != null && !quoteRich.isEmpty()) {
+                    header.quote_rich = quoteRich;
+                    header.quote = true;
+                    header.flags |= 1 << 9;
+                    header.flags |= 1 << 14;
+                    // Flat fallback so every original surface that
+                    // reads quote_text (search, notifications, older
+                    // cells) shows the quoted table/checklist text.
+                    if (quoteText == null) {
+                        try {
+                            quoteText = org.telegram.messenger.RichQuote
+                                    .flatText(quoteRich, null);
+                        } catch (Exception ignored) {}
+                    }
+                }
+                if (quoteText != null && !quoteText.isEmpty()) {
                     header.quote_text = quoteText;
                     header.quote = true;
                     header.flags |= 1 << 6;
@@ -4414,7 +5051,10 @@ public final class FlashBridge {
                         for (int i = 0; i < quoteEntities.length(); i++) {
                             TLRPC.MessageEntity parsed = parseEntity(
                                     quoteEntities.optJSONObject(i));
-                            if (parsed != null) {
+                            if (parsed != null && parsed.offset >= 0
+                                    && parsed.length > 0
+                                    && parsed.offset + parsed.length
+                                            <= quoteText.length()) {
                                 header.quote_entities.add(parsed);
                             }
                         }
@@ -4427,6 +5067,15 @@ public final class FlashBridge {
                 if (todoItem != 0) {
                     header.todo_item_id = todoItem;
                     header.flags |= 1 << 11;
+                }
+                String pollOption = cleanText(
+                        quote.optString("poll_option", null));
+                if (pollOption != null) {
+                    try {
+                        header.poll_option = android.util.Base64.decode(
+                                pollOption, android.util.Base64.NO_WRAP);
+                        header.flags |= 1 << 12;
+                    } catch (Exception ignored) {}
                 }
             }
             message.reply_to = header;
@@ -4483,6 +5132,16 @@ public final class FlashBridge {
         message.pinned = msg.optBoolean("is_pinned_msg", false)
                 || msg.optBoolean("_pinned", false);
         if (message.pinned) message.flags |= 1 << 24;
+        // Legacy empty row (rich body dropped by an older build, text
+        // and media both empty): an empty original bubble measures
+        // ~0 height, overlapping the date chip and the next bubble.
+        // One invisible NBSP restores normal bubble geometry; the
+        // row itself is untouched server-side.
+        if ("text".equals(kind) && message.message.isEmpty()
+                && message.media == null && message.rich_message == null
+                && message.fwd_from == null) {
+            message.message = "\u00A0";
+        }
         return message;
     }
 
@@ -6032,7 +6691,23 @@ public final class FlashBridge {
         if (offsetId == 0) {
             JSONObject cached = historyPrefetch.get(chatUuid);
             Long at = historyPrefetchAt.get(chatUuid);
-            if (cached != null && at != null
+            // Cached-first only when the page still covers the newest
+            // seq this device knows for the chat; a stale page served
+            // on re-entry made recent messages disappear until the
+            // background refresh landed (disappear/reappear).
+            boolean cacheCoversTop = false;
+            if (cached != null) {
+                JSONArray cachedMsgs = cached.optJSONArray("messages");
+                Integer knownTop = topSeqByChat.get(chatUuid);
+                long cachedTop = cachedMsgs != null
+                        && cachedMsgs.length() > 0
+                        && cachedMsgs.optJSONObject(0) != null
+                        ? cachedMsgs.optJSONObject(0).optLong("seq", 0)
+                        : 0;
+                cacheCoversTop = knownTop == null
+                        || cachedTop >= knownTop;
+            }
+            if (cached != null && at != null && cacheCoversTop
                     && System.currentTimeMillis() - at < 30_000) {
                 // Cached-first paint; refresh the cache behind it and
                 // let realtime/delta merge anything newer.
@@ -6050,7 +6725,14 @@ public final class FlashBridge {
                     new FlashSupabaseClient.Callback<JSONArray>() {
                 @Override public void onSuccess(JSONArray rows) {
                     JSONObject result = rpcObject(rows);
-                    if (result == null || !result.has("messages")) {
+                    JSONArray pageMsgs = result == null ? null
+                            : result.optJSONArray("messages");
+                    if (result == null || pageMsgs == null
+                            || (pageMsgs.length() == 0
+                                && result.optLong("count", 0) > 0
+                                && offsetId == 0)) {
+                        // Never paint a blank chat from an empty page
+                        // that claims a non-empty history.
                         windowHistory(chatUuid, peer, limit, offsetId,
                                 0, 0, 0, cb);
                         return;
@@ -6619,8 +7301,13 @@ public final class FlashBridge {
             TLRPC.User cached = MessagesController.getInstance(
                     UserConfig.selectedAccount).getUser(longId(uuid));
             if (cached instanceof TLRPC.TL_user
-                    && cached.username != null
-                    && !cached.username.isEmpty()) {
+                    && ((cached.first_name != null
+                            && !cached.first_name.isEmpty())
+                        || (cached.username != null
+                            && !cached.username.isEmpty())
+                        || cached.bot
+                        || (cached.photo != null && !(cached.photo
+                            instanceof TLRPC.TL_userProfilePhotoEmpty)))) {
                 return (TLRPC.TL_user) cached;
             }
             if (uuid != null && uuid.equals(client().getUserId())) {
@@ -6635,6 +7322,7 @@ public final class FlashBridge {
         user.last_name = "";
         user.photo = new TLRPC.TL_userProfilePhotoEmpty();
         user.status = new TLRPC.TL_userStatusOffline();
+        user.min = true;
         applyUserFlags(user);
         return user;
     }
@@ -8646,17 +9334,58 @@ public final class FlashBridge {
                 }
             }
             if (!present) {
-                TLRPC.TL_chat chat = new TLRPC.TL_chat();
+                // A failed/partial read must not blank a chat we
+                // already know (this placeholder, persisted by the
+                // original cache, is the nameless-group glitch).
+                TLRPC.Chat cached = cachedChat(longId);
+                if (cached != null && cached.title != null
+                        && !cached.title.isEmpty()) {
+                    result.add(cached);
+                    healChatIdentity(id);
+                    continue;
+                }
+                String knownType = chatTypeCache.get(id);
+                TLRPC.Chat chat;
+                if ("channel".equals(knownType)
+                        || "megagroup".equals(knownType)
+                        || "forum".equals(knownType)
+                        || "monoforum".equals(knownType)) {
+                    TLRPC.TL_channel channel = new TLRPC.TL_channel();
+                    channel.broadcast = "channel".equals(knownType)
+                            || "monoforum".equals(knownType);
+                    channel.megagroup = !"channel".equals(knownType)
+                            && !"monoforum".equals(knownType);
+                    channel.forum = "forum".equals(knownType);
+                    chat = channel;
+                } else if ("community".equals(knownType)) {
+                    chat = new TLRPC.TL_community();
+                } else {
+                    chat = new TLRPC.TL_chat();
+                }
                 chat.id = longId;
                 chat.access_hash = longId;
-                chat.title = "";
-                chat.photo = new TLRPC.TL_chatPhotoEmpty();
+                chat.title = cached != null && cached.title != null
+                        ? cached.title : "";
+                chat.photo = cached != null && cached.photo != null
+                        ? cached.photo
+                        : new TLRPC.TL_chatPhotoEmpty();
+                chat.participants_count = cached == null ? 0
+                        : cached.participants_count;
+                chat.username = cached == null ? null : cached.username;
                 chat.admin_rights = adminRights(false);
                 chat.banned_rights = bannedRights(false);
                 chat.default_banned_rights = bannedRights(false);
                 chat.flags |= 1 << 14;
                 chat.flags |= 1 << 18;
+                if (chat instanceof TLRPC.TL_channel) {
+                    chat.flags |= 1 << 13;
+                    chat.flags |= 1 << 17;
+                }
+                // min: original putChat merges instead of replacing
+                // known identity with this empty shell.
+                chat.min = true;
                 result.add(chat);
+                healChatIdentity(id);
             }
         }
     }
@@ -8664,6 +9393,23 @@ public final class FlashBridge {
     static void loadChats(ArrayList<String> ids, ChatsCallback callback) {
         ArrayList<TLRPC.Chat> result = new ArrayList<>();
         if (ids == null || ids.isEmpty()) { callback.onChats(result); return; }
+        // Authoritative identity (real type/title/photo/count/role)
+        // first; the plain chats select below is the pre-v58 /
+        // not-visible fallback and never downgrades a known chat
+        // (preserveCachedChatIdentity + ensureChats cached-first).
+        loadChatsIdentity(ids, identity -> {
+            if (!identity.isEmpty()) {
+                ensureChats(identity, ids);
+                callback.onChats(identity);
+                return;
+            }
+            loadChatsLegacy(ids, callback);
+        });
+    }
+
+    private static void loadChatsLegacy(ArrayList<String> ids,
+            ChatsCallback callback) {
+        ArrayList<TLRPC.Chat> result = new ArrayList<>();
         client().select("chats",
                 "id=in.(" + String.join(",", ids) + ")&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
@@ -9686,6 +10432,211 @@ public final class FlashBridge {
                 });
     }
 
+
+    // ---------- rich message / rich quote serialization ----------
+    // Original TL payloads ride base64 in messages.media jsonb
+    // (media.rich / media.quote.rich): no schema change, forward
+    // copies media verbatim, edit replaces it, history/realtime/
+    // search all funnel through toMessage. Flat text is stored
+    // alongside for dialog preview, search and quote fallback.
+
+    static String tlToBase64(TLObject object) {
+        if (object == null) return null;
+        SerializedData data = null;
+        try {
+            data = new SerializedData(object.getObjectSize());
+            object.serializeToStream(data);
+            return android.util.Base64.encodeToString(
+                    data.toByteArray(), android.util.Base64.NO_WRAP);
+        } catch (Exception e) {
+            FileLog.e(e);
+            return null;
+        } finally {
+            if (data != null) data.cleanup();
+        }
+    }
+
+    private static SerializedData base64ToTl(String encoded) {
+        if (encoded == null || encoded.isEmpty()) return null;
+        try {
+            byte[] bytes = android.util.Base64.decode(
+                    encoded, android.util.Base64.NO_WRAP);
+            // Sanity cap: a rich payload is blocks + references, never
+            // megabytes of inline media.
+            if (bytes.length == 0 || bytes.length > 2_000_000) return null;
+            return new SerializedData(bytes);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Flat text of a rich body (table cells, headings, checklist
+     *  items in document order), for preview/search/quote. */
+    static String richFlatText(TL_iv.TL_inputRichMessage input) {
+        if (input == null) return "";
+        TL_iv.RichMessage rich = new TL_iv.RichMessage();
+        rich.rtl = input.rtl;
+        rich.blocks = input.blocks;
+        return richFlatText(rich);
+    }
+
+    static String richFlatText(TL_iv.RichMessage rich) {
+        if (rich == null) return "";
+        try {
+            String flat = org.telegram.messenger.RichQuote.flatText(
+                    org.telegram.messenger.RichQuote.collectNodes(rich),
+                    null);
+            return flat == null ? "" : flat;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    static JSONObject richJson(TL_iv.TL_inputRichMessage input) {
+        if (input == null) return null;
+        String encoded = tlToBase64(input);
+        if (encoded == null) return null;
+        try {
+            return new JSONObject()
+                    .put("v", 1)
+                    .put("tl", encoded)
+                    .put("flat", richFlatText(input));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static TL_iv.RichMessage richFromJson(JSONObject rich) {
+        if (rich == null) return null;
+        SerializedData data = base64ToTl(rich.optString("tl", null));
+        if (data == null) return null;
+        try {
+            int constructor = data.readInt32(false);
+            if (constructor == TL_iv.RichMessage.constructor) {
+                return TL_iv.RichMessage.TLdeserialize(
+                        data, constructor, false);
+            }
+            TL_iv.TL_inputRichMessage input =
+                    TL_iv.TL_inputRichMessage.TLdeserialize(
+                            data, constructor, false);
+            if (input == null) return null;
+            TL_iv.RichMessage result = new TL_iv.RichMessage();
+            result.rtl = input.rtl;
+            result.blocks = input.blocks == null
+                    ? new ArrayList<>() : input.blocks;
+            // Input photo/document references become the photo/
+            // document objects the original rich layout looks up by
+            // id in blocks (pageBlockPhoto.photo_id etc.).
+            if (input.photos != null) {
+                for (TLRPC.InputPhoto photo : input.photos) {
+                    if (photo == null) continue;
+                    TLRPC.TL_photo converted = new TLRPC.TL_photo();
+                    converted.id = photo.id;
+                    converted.access_hash = photo.access_hash;
+                    converted.file_reference = photo.file_reference;
+                    converted.date = (int) (System.currentTimeMillis()
+                            / 1000);
+                    result.photos.add(converted);
+                }
+            }
+            if (input.documents != null) {
+                for (TLRPC.InputDocument document : input.documents) {
+                    if (document == null) continue;
+                    TLRPC.TL_document converted =
+                            new TLRPC.TL_document();
+                    converted.id = document.id;
+                    converted.access_hash = document.access_hash;
+                    converted.file_reference = document.file_reference;
+                    converted.mime_type = "";
+                    converted.file_name = "";
+                    result.documents.add(converted);
+                }
+            }
+            return result;
+        } catch (Exception e) {
+            FileLog.e(e);
+            return null;
+        } finally {
+            data.cleanup();
+        }
+    }
+
+    private static JSONArray quoteRichJson(
+            ArrayList<TL_iv.RichText> fragments) {
+        if (fragments == null || fragments.isEmpty()) return null;
+        JSONArray result = new JSONArray();
+        for (TL_iv.RichText fragment : fragments) {
+            String encoded = tlToBase64(fragment);
+            if (encoded != null) result.put(encoded);
+        }
+        return result.length() == 0 ? null : result;
+    }
+
+    private static ArrayList<TL_iv.RichText> quoteRichFromJson(
+            JSONObject quote) {
+        JSONArray encoded = quote == null ? null
+                : quote.optJSONArray("rich");
+        if (encoded == null || encoded.length() == 0) return null;
+        ArrayList<TL_iv.RichText> result = new ArrayList<>();
+        for (int i = 0; i < encoded.length(); i++) {
+            SerializedData data = base64ToTl(encoded.optString(i, null));
+            if (data == null) continue;
+            try {
+                TL_iv.RichText fragment = TL_iv.RichText.TLdeserialize(
+                        data, data.readInt32(false), false);
+                if (fragment != null) result.add(fragment);
+            } catch (Exception ignored) {
+            } finally {
+                data.cleanup();
+            }
+        }
+        return result.isEmpty() ? null : result;
+    }
+
+    private static TLRPC.Peer peerForDialogId(long dialogId) {
+        if (dialogId > 0) {
+            TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
+            peer.user_id = dialogId;
+            return peer;
+        }
+        if (dialogId < 0) {
+            try {
+                TLRPC.Chat chat = MessagesController.getInstance(
+                        UserConfig.selectedAccount).getChat(-dialogId);
+                if (chat != null && (chat.megagroup || chat.broadcast
+                        || chat.forum)) {
+                    TLRPC.TL_peerChannel peer =
+                            new TLRPC.TL_peerChannel();
+                    peer.channel_id = -dialogId;
+                    return peer;
+                }
+            } catch (Exception ignored) {}
+            TLRPC.TL_peerChat peer = new TLRPC.TL_peerChat();
+            peer.chat_id = -dialogId;
+            return peer;
+        }
+        return null;
+    }
+
+    private static long dialogIdOfInputPeer(TLRPC.InputPeer input) {
+        if (input instanceof TLRPC.TL_inputPeerUser) {
+            return ((TLRPC.TL_inputPeerUser) input).user_id;
+        }
+        if (input instanceof TLRPC.TL_inputPeerChat) {
+            return -((TLRPC.TL_inputPeerChat) input).chat_id;
+        }
+        if (input instanceof TLRPC.TL_inputPeerChannel) {
+            return -((TLRPC.TL_inputPeerChannel) input).channel_id;
+        }
+        if (input instanceof TLRPC.TL_inputPeerSelf) {
+            try {
+                return UserConfig.getInstance(UserConfig.selectedAccount)
+                        .getClientUserId();
+            } catch (Exception ignored) {}
+        }
+        return 0;
+    }
+
     static void sendMessageFull(TLRPC.InputPeer input, String text,
                                 TLRPC.InputReplyTo replyTo,
                                 ArrayList<TLRPC.MessageEntity> entities,
@@ -9712,16 +10663,48 @@ public final class FlashBridge {
                                 long randomId, long effect,
                                 boolean noWebpage, boolean invertMedia,
                                 RequestDelegate cb) {
+        sendMessageFull(input, text, replyTo, entities, silent,
+                scheduleDate, randomId, effect, noWebpage, invertMedia,
+                null, cb);
+    }
+
+    static void sendMessageFull(TLRPC.InputPeer input, String text,
+                                TLRPC.InputReplyTo replyTo,
+                                ArrayList<TLRPC.MessageEntity> entities,
+                                boolean silent, int scheduleDate,
+                                long randomId, long effect,
+                                boolean noWebpage, boolean invertMedia,
+                                TL_iv.TL_inputRichMessage richMessage,
+                                RequestDelegate cb) {
         resolveChat(input, new ChatResolver() {
             @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
                 JSONObject media = new JSONObject();
+                String bodyText = text;
                 try {
                     if (invertMedia) media.put("invert_media", true);
-                    media.put("kind", "text");
+                    if (richMessage != null) {
+                        // Rich body (table etc.): req.message is ""
+                        // and the whole payload is rich_message, which
+                        // was dropped here -- the server row was empty
+                        // text, the recipient/history bubble collapsed,
+                        // and quoting it had nothing to quote.
+                        JSONObject rich = richJson(richMessage);
+                        if (rich != null) {
+                            media.put("kind", "rich");
+                            media.put("rich", rich);
+                            bodyText = rich.optString("flat", "");
+                        } else {
+                            media.put("kind", "text");
+                        }
+                    } else {
+                        media.put("kind", "text");
+                    }
                 } catch (Exception ignored) {}
-                String url = noWebpage ? null : firstUrl(text, entities);
+                final String sendText = bodyText;
+                String url = richMessage != null || noWebpage ? null
+                        : firstUrl(text, entities);
                 if (url == null) {
-                    sendToChat(chatUuid, peer, text, "text", media,
+                    sendToChat(chatUuid, peer, sendText, "text", media,
                             replyTo, entities, silent, scheduleDate, null,
                             randomId, effect, cb);
                     return;
@@ -9734,7 +10717,7 @@ public final class FlashBridge {
                         try { media.put("webpage", webpage); }
                         catch (Exception ignored) {}
                     }
-                    sendToChat(chatUuid, peer, text, "text", media,
+                    sendToChat(chatUuid, peer, sendText, "text", media,
                             replyTo, entities, silent, scheduleDate, null,
                             randomId, effect, cb);
                 });
@@ -9756,6 +10739,45 @@ public final class FlashBridge {
                            ArrayList<TLRPC.MessageEntity> entities, boolean silent,
                            int scheduleDate, String groupedId, long randomId,
                            long effect, RequestDelegate cb) {
+        // Unmapped reply/topic seq (history not loaded on this
+        // device, quote from search/notification): resolve seq ->
+        // uuid from the server instead of silently sending without
+        // the reply (pending bubble showed the quote, ack lost it).
+        int unresolvedSeq = 0;
+        if (replyTo != null
+                && !(replyTo instanceof TLRPC.TL_inputReplyToStory)
+                && replyTo.story_id == 0) {
+            if (replyTo.reply_to_msg_id != 0
+                    && uuidForInt(replyTo.reply_to_msg_id) == null) {
+                unresolvedSeq = replyTo.reply_to_msg_id;
+            } else if (replyTo.top_msg_id != 0
+                    && uuidForInt(replyTo.top_msg_id) == null) {
+                unresolvedSeq = replyTo.top_msg_id;
+            }
+        }
+        if (unresolvedSeq != 0) {
+            final int seqToResolve = unresolvedSeq;
+            client().select("messages",
+                    "seq=eq." + seqToResolve + "&select=id,seq,chat_id",
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    JSONObject row = rows.length() > 0
+                            ? rows.optJSONObject(0) : null;
+                    if (row == null) {
+                        err(cb, 400, "REPLY_MESSAGE_ID_INVALID");
+                        return;
+                    }
+                    registerMessageRow(row);
+                    sendToChat(chatUuid, peer, text, kind, media,
+                            replyTo, entities, silent, scheduleDate,
+                            groupedId, randomId, effect, cb);
+                }
+                @Override public void onError(int code, String msg) {
+                    err(cb, 500, "FLASH_ERROR");
+                }
+            });
+            return;
+        }
         sendToChatAttempt(chatUuid, peer, text, kind, media, replyTo,
                 entities, silent, scheduleDate, groupedId, randomId,
                 effect, true, cb);
@@ -9796,11 +10818,33 @@ public final class FlashBridge {
                 mediaJson.put("effect", effect);
             }
             if (!mediaJson.has("kind")) mediaJson.put("kind", kind);
-            if (replyTo != null && replyTo.quote_text != null
-                    && !replyTo.quote_text.isEmpty()) {
+            if (replyTo != null && (replyTo.quote_text != null
+                    && !replyTo.quote_text.isEmpty()
+                    || replyTo.quote_rich != null
+                    && !replyTo.quote_rich.isEmpty()
+                    || replyTo.todo_item_id != 0
+                    || replyTo.poll_option != null)) {
+                // Rich quote (reply to a table/rich message): the
+                // original InputReplyTo carries quote_rich fragments
+                // and NO quote_text, so the old quote_text-only gate
+                // dropped the quote entirely. Checklist/poll quotes
+                // likewise have no quote_text and lost their item.
                 JSONObject quote = new JSONObject()
-                        .put("text", replyTo.quote_text)
                         .put("offset", replyTo.quote_offset);
+                String quoteText = replyTo.quote_text;
+                JSONArray quoteRich = quoteRichJson(replyTo.quote_rich);
+                if (quoteRich != null) {
+                    quote.put("rich", quoteRich);
+                    if (quoteText == null || quoteText.isEmpty()) {
+                        try {
+                            quoteText = org.telegram.messenger.RichQuote
+                                    .flatText(replyTo.quote_rich, null);
+                        } catch (Exception ignored) {}
+                    }
+                }
+                if (quoteText != null && !quoteText.isEmpty()) {
+                    quote.put("text", quoteText);
+                }
                 if (replyTo.quote_entities != null
                         && !replyTo.quote_entities.isEmpty()) {
                     quote.put("entities",
@@ -9808,6 +10852,19 @@ public final class FlashBridge {
                 }
                 if (replyTo.todo_item_id != 0) {
                     quote.put("todo_item_id", replyTo.todo_item_id);
+                }
+                if (replyTo.poll_option != null) {
+                    quote.put("poll_option", android.util.Base64
+                            .encodeToString(replyTo.poll_option,
+                                    android.util.Base64.NO_WRAP));
+                }
+                if (replyTo.reply_to_msg_id != 0) {
+                    quote.put("reply_msg_id", replyTo.reply_to_msg_id);
+                }
+                long quotePeerDialog =
+                        dialogIdOfInputPeer(replyTo.reply_to_peer_id);
+                if (quotePeerDialog != 0) {
+                    quote.put("reply_peer_dialog", quotePeerDialog);
                 }
                 mediaJson.put("quote", quote);
             }
@@ -9912,6 +10969,12 @@ public final class FlashBridge {
                             }
                             seenMessageIds.add(msg.optString("id"));
                             registerMessageRow(msg);
+                            // A cached-first history page from before
+                            // this send must never repaint over it on
+                            // re-entry (messages disappeared, then
+                            // reappeared after the next refresh).
+                            historyPrefetch.remove(chatUuid);
+                            historyPrefetchAt.remove(chatUuid);
                             // Bot/auto-reply rows are inserted by server
                             // triggers inside the send transaction, so
                             // they already exist now. Fetch anything
@@ -10036,35 +11099,85 @@ public final class FlashBridge {
                                     }));
                         }
                         @Override public void onError(int code, String msg) {
-                            if (extended) {
+                            String m = msg == null ? "" : msg;
+                            if (extended && (code == 404
+                                    || m.contains("PGRST202")
+                                    || m.contains("messages_kind_check")
+                                    || m.contains("does not exist")
+                                    || m.contains("schema cache"))) {
                                 // Pre-v43 server (unknown RPC args) or
-                                // pre-v43 kind check (todo/dice/custom
-                                // emoji/game/...): retry once with the
-                                // legacy argument/kind shape. Same
+                                // pre-v43 kind check: retry once with
+                                // the legacy argument/kind shape. Same
                                 // client_msg_id, so no duplicate row.
+                                // ONLY for shape errors: retrying a
+                                // real refusal (closed topic, slowmode,
+                                // restricted) in legacy shape dropped
+                                // entities/scheduled/forward params
+                                // and still failed generic.
                                 sendToChatAttempt(chatUuid, peer, text, kind,
                                         media, replyTo, entities, silent,
                                         scheduleDate, groupedId, randomId,
                                         effect, false, cb);
                                 return;
                             }
-                            // Specific error only on a true refusal;
-                            // network/server failures must not read as
-                            // "you cannot write here".
-                            String m = msg == null ? "" : msg;
+                            // Specific original error for every server
+                            // refusal the guards raise, so the pending
+                            // bubble's retry/banner says why; generic
+                            // only for network/unknown failures.
                             if (m.contains("account_frozen")
                                     || m.contains("chat_frozen")
                                     || m.contains("bot_frozen")
                                     || m.contains("economy_frozen")) {
                                 err(cb, 403, freezeErrorText(m,
                                         "CHAT_WRITE_FORBIDDEN"));
+                            } else if (m.contains("SLOWMODE_WAIT")) {
+                                java.util.regex.Matcher wait =
+                                        java.util.regex.Pattern.compile(
+                                                "SLOWMODE_WAIT_(\\d+)")
+                                                .matcher(m);
+                                err(cb, 420, wait.find()
+                                        ? "SLOWMODE_WAIT_" + wait.group(1)
+                                        : "SLOWMODE_WAIT_60");
+                            } else if (m.contains("TOPIC_CLOSED")) {
+                                err(cb, 403, "TOPIC_CLOSED");
+                            } else if (m.contains(
+                                    "CHAT_SEND_MEDIA_FORBIDDEN")) {
+                                err(cb, 403, "CHAT_SEND_MEDIA_FORBIDDEN");
+                            } else if (m.contains(
+                                    "CHAT_SEND_STICKERS_FORBIDDEN")) {
+                                err(cb, 403,
+                                        "CHAT_SEND_STICKERS_FORBIDDEN");
+                            } else if (m.contains(
+                                    "CHAT_SEND_POLLS_FORBIDDEN")) {
+                                err(cb, 403, "CHAT_SEND_POLLS_FORBIDDEN");
+                            } else if (m.contains(
+                                    "CHAT_FORWARDS_RESTRICTED")) {
+                                err(cb, 403, "CHAT_FORWARDS_RESTRICTED");
+                            } else if (m.contains("USER_BANNED_IN_CHANNEL")) {
+                                err(cb, 403, "USER_BANNED_IN_CHANNEL");
+                            } else if (m.contains("user_restricted")) {
+                                err(cb, 403, "USER_RESTRICTED");
+                            } else if (m.contains("caption_too_long")) {
+                                err(cb, 400, "MEDIA_CAPTION_TOO_LONG");
+                            } else if (m.contains("story_not_visible")) {
+                                err(cb, 400, "STORY_ID_INVALID");
+                            } else if (m.contains("chat_closed")) {
+                                err(cb, 403, "CHAT_WRITE_FORBIDDEN");
+                            } else if (m.contains("not authenticated")
+                                    || code == 401) {
+                                err(cb, 401, "AUTH_KEY_UNREGISTERED");
                             } else if (m.contains("not a member")
                                     || m.contains("only channel admins")
+                                    || m.contains("channel admins only")
+                                    || m.contains("CHAT_WRITE_FORBIDDEN")
+                                    || m.contains("CHAT_ADMIN_REQUIRED")
                                     || m.contains("banned")) {
                                 err(cb, 403, "CHAT_WRITE_FORBIDDEN");
                             } else if (m.contains("chat not found")) {
                                 err(cb, 400, "PEER_ID_INVALID");
                             } else {
+                                FileLog.e("FlashBridge send failed http="
+                                        + code + " " + m);
                                 err(cb, 500, "FLASH_ERROR");
                             }
                         }
@@ -10911,6 +12024,20 @@ public final class FlashBridge {
             if (media == null) media = new JSONObject();
             media = new JSONObject(media.toString());
             boolean mediaChanged = false;
+            if (req.rich_message != null) {
+                // Rich edit (table cell, checklist toggle): replace
+                // the stored TL payload + flat text, keep quote/
+                // forward/effect. Was dropped, so the edit reverted
+                // on re-entry / never reached the other account.
+                JSONObject rich = richJson(req.rich_message);
+                if (rich != null) {
+                    media.put("kind", "rich");
+                    media.put("rich", rich);
+                    patch.put("text", rich.optString("flat", ""));
+                    patch.put("entities", new JSONArray());
+                    mediaChanged = true;
+                }
+            }
             if (newMedia != null) {
                 if ("poll".equals(newKind)) {
                     for (String key : new String[]{"question",
@@ -10958,7 +12085,7 @@ public final class FlashBridge {
                     mediaChanged = true;
                 } else {
                     JSONObject merged = newMedia;
-                    for (String key : new String[]{"quote", "forward",
+                    for (String key : new String[]{"quote", "forward", "rich",
                             "effect", "webpage", "invert_media"}) {
                         if (media.has(key) && !merged.has(key)) {
                             merged.put(key, media.get(key));
@@ -11296,6 +12423,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

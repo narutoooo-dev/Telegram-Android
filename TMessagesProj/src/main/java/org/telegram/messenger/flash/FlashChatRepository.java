@@ -217,10 +217,41 @@ public final class FlashChatRepository {
     }
 
     public void searchUsers(String query, FlashSupabaseClient.Callback<JSONArray> cb) {
-        client.select("profiles", "or=(username.ilike.*" + enc(query)
-                + "*,display_name.ilike.*" + enc(query)
-                + "*,first_name.ilike.*" + enc(query)
-                + "*)" + "&select=" + FlashBridge.PROFILE_SELECT + "&limit=30", cb);
+        // Additional active usernames resolve in search/mentions too:
+        // find their owners first, then include those profiles.
+        String q = query == null ? "" : query.replace("@", "").trim();
+        client.select("premium_usernames",
+                "status=eq.owned&is_active=eq.true&username.ilike.*"
+                        + enc(q) + "*&select=owner_id&limit=30",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        StringBuilder ids = new StringBuilder();
+                        for (int i = 0; i < rows.length(); i++) {
+                            JSONObject r = rows.optJSONObject(i);
+                            String id = r == null ? ""
+                                    : r.optString("owner_id", "");
+                            if (id.isEmpty() || "null".equals(id)) continue;
+                            if (ids.length() > 0) ids.append(",");
+                            ids.append(id);
+                        }
+                        String extra = ids.length() == 0 ? ""
+                                : ",id.in.(" + ids + ")";
+                        client.select("profiles", "or=(username.ilike.*"
+                                + enc(query) + "*,display_name.ilike.*"
+                                + enc(query) + "*,first_name.ilike.*"
+                                + enc(query) + "*" + extra + ")"
+                                + "&select=" + FlashBridge.PROFILE_SELECT
+                                + "&limit=30", cb);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        client.select("profiles", "or=(username.ilike.*"
+                                + enc(query) + "*,display_name.ilike.*"
+                                + enc(query) + "*,first_name.ilike.*"
+                                + enc(query) + "*)" + "&select="
+                                + FlashBridge.PROFILE_SELECT
+                                + "&limit=30", cb);
+                    }
+                });
     }
 
     public void searchPublicChats(String query, FlashSupabaseClient.Callback<JSONArray> cb) {
@@ -233,4 +264,5 @@ public final class FlashChatRepository {
         catch (Exception e) { return s; }
     }
 }
+
 
