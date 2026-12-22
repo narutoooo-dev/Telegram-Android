@@ -362,7 +362,7 @@ public class ApplicationLoader extends Application {
             } catch (Throwable e) {
                 FileLog.e(e);
             }
-        }, 1500);
+        }, 9000); // after stable: heavy warm-up must not kill cold start
         applicationInited = true;
         FlashCrashDiag.stage("post_init_done");
         // HTML widgets: the isolated engine's process up front, after the app's own start, so that a widget's first
@@ -370,7 +370,7 @@ public class ApplicationLoader extends Application {
         AndroidUtilities.runOnUIThread(() -> Utilities.globalQueue.postRunnable(() -> {
             org.telegram.utils.twidget.WidgetSandboxSession.prewarmEngine(applicationContext);
             org.telegram.ui.Dictation.DictationLid.ensureOnStartup(applicationContext);
-        }), 3000);
+        }), 10000);
     }
 
     public ApplicationLoader() {
@@ -891,6 +891,7 @@ public class ApplicationLoader extends Application {
         return null;
     }
 }
+
 
 
 

@@ -7338,12 +7338,21 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             Theme.checkAutoNightThemeConditions();
         }
         LocationController.onAppResumed();
-        checkWasMutedByAdmin(true);
+        try { checkWasMutedByAdmin(true); }
+        catch (Throwable e) { if (e instanceof VirtualMachineError) throw (VirtualMachineError) e; FileLog.e(e); }
         //FileLog.d("UI resume time = " + (SystemClock.elapsedRealtime() - ApplicationLoader.startTime));
         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.startAllHeavyOperations, 4096);
-        MediaController.getInstance().setFeedbackView(feedbackView = actionBarLayout.getView(), true);
+        try {
+            MediaController.getInstance().setFeedbackView(feedbackView = actionBarLayout.getView(), true);
+        } catch (Throwable e) { if (e instanceof VirtualMachineError) throw (VirtualMachineError) e; FileLog.e(e); }
         ApplicationLoader.mainInterfacePaused = false;
-        MessagesController.getInstance(currentAccount).sortDialogs(null);
+        try {
+            MessagesController.getInstance(currentAccount).sortDialogs(null);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+            FlashCrashDiag.stage("sort_dialogs_failed: " + e);
+        }
         // Re-entry from Recents/process death: cached dialogs are
         // already on screen; resync token/Realtime/dialogs behind
         // them so the header leaves Connecting on real evidence.
@@ -9666,6 +9675,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 }
+
 
 
 

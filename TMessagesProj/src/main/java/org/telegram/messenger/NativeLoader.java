@@ -148,6 +148,20 @@ public class NativeLoader {
             destDir.mkdirs();
 
             File destLocalFile = new File(destDir, LOCALE_LIB_SO_NAME);
+            // Stale extracted lib from a previous in-place update:
+            // LIB_VERSION never changes across fork builds, so an
+            // old .so is indistinguishable and survives every update
+            // (only uninstall removed it). If the APK is newer than
+            // the extracted copy, drop it and re-extract fresh.
+            try {
+                long apkUpdated = context.getPackageManager()
+                        .getPackageInfo(context.getPackageName(), 0).lastUpdateTime;
+                if (destLocalFile.exists()
+                        && destLocalFile.lastModified() < apkUpdated) {
+                    destLocalFile.delete();
+                }
+            } catch (Throwable ignore) {
+            }
             if (destLocalFile.exists()) {
                 try {
                     if (BuildVars.LOGS_ENABLED) {
@@ -224,3 +238,4 @@ public class NativeLoader {
     }
     //public static native void crash();
 }
+

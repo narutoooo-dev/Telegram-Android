@@ -8,6 +8,8 @@
 
 package org.telegram.messenger;
 
+import org.telegram.messenger.flash.FlashCrashDiag;
+
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
@@ -84,13 +86,30 @@ public class DispatchQueue extends Thread {
         return postRunnable(runnable, 0);
     }
 
+    // A throwing queue runnable (poisoned cached row, bootstrap
+    // merge Error) must not kill the whole process at splash with
+    // no visible error: log full stack to crash diagnostics and
+    // keep the queue alive. VirtualMachineError still propagates.
+    private Runnable guarded(Runnable runnable) {
+        if (runnable == null) return null;
+        return () -> {
+            try {
+                runnable.run();
+            } catch (Throwable e) {
+                if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+                FileLog.e(e);
+                FlashCrashDiag.stage("queue_runnable_failed: " + e);
+            }
+        };
+    }
+
     public boolean postToFrontRunnable(Runnable runnable) {
         try {
             syncLatch.await();
         } catch (Exception e) {
             FileLog.e(e, false);
         }
-        return handler.postAtFrontOfQueue(runnable);
+        return handler.postAtFrontOfQueue(guarded(runnable));
     }
 
     public boolean postRunnable(Runnable runnable, long delay) {
@@ -100,9 +119,9 @@ public class DispatchQueue extends Thread {
             FileLog.e(e, false);
         }
         if (delay <= 0) {
-            return handler.post(runnable);
+            return handler.post(guarded(runnable));
         } else {
-            return handler.postDelayed(runnable, delay);
+            return handler.postDelayed(guarded(runnable), delay);
         }
     }
 
@@ -149,3 +168,4 @@ public class DispatchQueue extends Thread {
         return handler;
     }
 }
+
