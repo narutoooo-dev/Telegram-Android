@@ -700,10 +700,15 @@ public final class FlashFiles {
         result.type = new TLRPC.TL_storage_filePartial();
         result.mtime = (int) (System.currentTimeMillis() / 1000);
         result.dc_id = 1;
-        NativeByteBuffer buffer = new NativeByteBuffer(bytes.length);
-        buffer.writeBytes(bytes);
-        buffer.buffer.position(0);
-        result.bytes = buffer;
+        try {
+            NativeByteBuffer buffer = new NativeByteBuffer(bytes.length);
+            buffer.writeBytes(bytes);
+            buffer.buffer.position(0);
+            result.bytes = buffer;
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+            return;
+        }
         FlashBridge.ok(cb, result);
     }
 
@@ -819,4 +824,5 @@ public final class FlashFiles {
         });
     }
 }
+
 
