@@ -123,6 +123,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import org.telegram.PhoneFormat.PhoneFormat;
 import org.telegram.messenger.AccountInstance;
+import org.telegram.messenger.flash.FlashBridge;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.AuthTokensHelper;
@@ -3187,7 +3188,15 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                             continue;
                         }
                         String userPhone = userConfig.getCurrentUser().phone;
-                        if (PhoneNumberUtils.compare(phone, userPhone) && ConnectionsManager.getInstance(a).isTestBackend() == testBackend) {
+                        // Flash fork: the already-logged-in/Switch
+                        // dialog only when a LIVE Flash session backs
+                        // this account. A saved account whose session
+                        // is gone must verify again into the same slot
+                        // (chats/data preserved); blocking it here left
+                        // Welcome -> phone -> dialog with no way back in
+                        // (2026-12-23 06:01).
+                        if (PhoneNumberUtils.compare(phone, userPhone) && ConnectionsManager.getInstance(a).isTestBackend() == testBackend
+                                && FlashBridge.hasLiveSessionFor(userConfig.getCurrentUser().id)) {
                             final int num = a;
                             AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity());
                             builder.setTitle(getString(R.string.AppName));
@@ -3202,6 +3211,14 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                             showDialog(builder.create());
                             needHideProgress(false);
                             return;
+                        } else if (PhoneNumberUtils.compare(phone, userPhone)
+                                && ConnectionsManager.getInstance(a).isTestBackend() == testBackend) {
+                            // Saved account, dead session: verify again
+                            // INTO ITS OWN slot so its chats/cache stay
+                            // attached instead of orphaning them in a
+                            // different account slot.
+                            currentAccount = a;
+                            UserConfig.selectedAccount = a;
                         }
                     }
                 }
@@ -10794,5 +10811,6 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
         parentLayout = null;
     }
 }
+
 
 

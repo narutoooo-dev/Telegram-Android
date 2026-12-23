@@ -150,6 +150,16 @@ public final class FlashSupabaseClient {
     // the very rate limit that is failing them). A user-initiated
     // idempotent send may still force one refresh attempt.
     private volatile long refreshBackoffUntilMs;
+    // Last refresh token the server definitively rejected and when.
+    // The session is KEPT (see refreshOnce): already_used/invalid_grant
+    // is what a rotation race or a process death between server-side
+    // rotation and the synchronous save looks like, and wiping the
+    // session for it logged the owner out to Welcome with his account
+    // blob still on device (2026-12-23 06:01). Re-presenting the same
+    // rejected token in a loop can also trip reuse detection, so
+    // probes of the same token are spaced out instead.
+    private volatile String rejectedRefreshToken;
+    private volatile long rejectedRefreshAtMs;
     private final FlashSessionStore store;
     private volatile String accessToken;
     private volatile String refreshToken;
@@ -193,19 +203,66 @@ public final class FlashSupabaseClient {
     /** A valid refresh token alone is a live session: the access token
      *  is re-minted automatically, expiry never means "log in again". */
     public boolean isLoggedIn() {
+        reloadStoredSessionIfNeeded();
         return (accessToken != null || refreshToken != null) && userId != null;
     }
     public String getUserId() { return userId; }
     public String getAccessToken() { return accessToken; }
     /** True while any session token exists (access may be expired). */
     public boolean hasSessionTokens() {
+        reloadStoredSessionIfNeeded();
         return accessToken != null || refreshToken != null;
+    }
+
+    /** True if a session is stored on disk even when it cannot be
+     *  decrypted/read right now. Never a logout signal by itself. */
+    public boolean hasStoredSession() {
+        return hasSessionTokens()
+                || store.hasRaw("access_token", "refresh_token", "user_id");
+    }
+
+    /**
+     * The constructor reads the store exactly once; a keystore/decrypt
+     * hiccup at cold start therefore used to strand a live stored
+     * session as "logged out" for the whole process (Welcome routing,
+     * anonymous sends) although nothing was ever wiped. Re-read and
+     * adopt whenever memory is missing pieces the store still holds.
+     * A genuinely cleared store adopts nothing.
+     */
+    public synchronized void reloadStoredSessionIfNeeded() {
+        if (accessToken != null && refreshToken != null && userId != null) {
+            return;
+        }
+        String storedAccess = store.get("access_token");
+        String storedRefresh = store.get("refresh_token");
+        String storedUser = store.get("user_id");
+        if (storedRefresh != null && !storedRefresh.equals(refreshToken)) {
+            // Newer/different stored pair wins as a whole.
+            accessToken = storedAccess;
+            refreshToken = storedRefresh;
+            userId = storedUser != null ? storedUser
+                    : FlashSessionStore.jwtSubject(storedAccess);
+            return;
+        }
+        if (accessToken == null && storedAccess != null) {
+            accessToken = storedAccess;
+        }
+        if (refreshToken == null && storedRefresh != null) {
+            refreshToken = storedRefresh;
+        }
+        if (userId == null) {
+            userId = storedUser != null ? storedUser
+                    : FlashSessionStore.jwtSubject(accessToken);
+        }
     }
 
     // Synchronized with refreshOnce: its store re-read/adopt must
     // never interleave with a login saving a fresh pair.
     synchronized void saveSession(String access, String refresh, String uid) {
         accessToken = access; refreshToken = refresh; userId = uid;
+        rejectedRefreshToken = null;
+        rejectedRefreshAtMs = 0;
+        refreshBackoffUntilMs = 0;
         java.util.Map<String, String> session = new java.util.LinkedHashMap<>();
         session.put("access_token", access);
         session.put("refresh_token", refresh);
@@ -217,6 +274,9 @@ public final class FlashSupabaseClient {
 
     public synchronized void clearSession() {
         accessToken = refreshToken = userId = null;
+        rejectedRefreshToken = null;
+        rejectedRefreshAtMs = 0;
+        refreshBackoffUntilMs = 0;
         store.clear("access_token", "refresh_token", "user_id");
     }
 
@@ -227,6 +287,7 @@ public final class FlashSupabaseClient {
      * the next 401 retries the refresh once.
      */
     public void ensureFreshSession() {
+        reloadStoredSessionIfNeeded();
         if (refreshToken == null) return;
         if (accessToken != null
                 && FlashSessionStore.jwtSecondsLeft(accessToken) > 60) return;
@@ -614,6 +675,15 @@ public final class FlashSupabaseClient {
         if (!force && System.currentTimeMillis() < refreshBackoffUntilMs) {
             return false; // recent 429/5xx: do not hammer auth
         }
+        if (refreshToken.equals(rejectedRefreshToken)
+                && System.currentTimeMillis() - rejectedRefreshAtMs
+                        < (force ? 60_000 : 300_000)) {
+            // Same token already rejected: probing it again seconds
+            // later cannot succeed and may trip reuse detection.
+            // A newer stored pair (adopted above) or a fresh login
+            // replaces the token and clears this immediately.
+            return false;
+        }
         final String usedRefreshToken = refreshToken;
         try {
             JSONObject body = new JSONObject().put("refresh_token", usedRefreshToken);
@@ -642,15 +712,14 @@ public final class FlashSupabaseClient {
             // Only a definitive grant rejection ends the session. A bare
             // 400 (proxy/shape/rate-limit) or a rejection of a token that
             // a newer login already replaced must not wipe a live session.
-            boolean rejected = msg.contains("invalid_grant")
+            boolean banned = e.code == 403 && msg.contains("banned");
+            boolean rejected = banned
+                    || msg.contains("invalid_grant")
                     || msg.contains("refresh_token_not_found")
-                    || msg.contains("refresh_token_already_used")
-                    || (e.code == 403 && msg.contains("banned"));
+                    || msg.contains("refresh_token_already_used");
             if (rejected && usedRefreshToken.equals(refreshToken)) {
-                // Before wiping: a newer session may have been saved
-                // to the store while this refresh was in flight.
-                // Adopt it; only a rejection of THAT token (on a
-                // later attempt) may end the session.
+                // A newer session may have been saved to the store
+                // while this refresh was in flight: adopt it.
                 String newerRefresh = store.get("refresh_token");
                 if (newerRefresh != null
                         && !newerRefresh.equals(usedRefreshToken)) {
@@ -668,7 +737,28 @@ public final class FlashSupabaseClient {
                             + "session instead of clearing");
                     return accessToken != null;
                 }
-                clearSession();
+                if (banned) {
+                    // Definitive server ban: the one refresh outcome
+                    // that still ends the session, besides explicit
+                    // logout.
+                    clearSession();
+                    return false;
+                }
+                // already_used/invalid_grant/not_found: rotation race,
+                // process death mid-rotation, or a revoked family --
+                // indistinguishable here, and wiping for it threw the
+                // owner to Welcome while his account/chats were still
+                // on device and sends failed anonymous (2026-12-23).
+                // Keep the session and cached account; space out
+                // probes of this token; a fresh login (phone screen,
+                // same account slot, no data loss) or a newer stored
+                // pair replaces it. Never Welcome for this alone.
+                rejectedRefreshToken = usedRefreshToken;
+                rejectedRefreshAtMs = System.currentTimeMillis();
+                refreshBackoffUntilMs =
+                        System.currentTimeMillis() + 300_000;
+                FileLog.e("FlashSupabaseClient refresh rejected; session"
+                        + " kept (no logout), probes spaced out");
             }
             return false;
         } catch (Exception e) {

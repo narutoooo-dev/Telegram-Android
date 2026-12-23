@@ -2050,7 +2050,29 @@ public final class FlashBridge {
      *  the stored values are left untouched for a later retry/relogin. */
     public static boolean hasSession() {
         try {
-            return client().isLoggedIn();
+            // Tokens alone are a live session even while userId is
+            // still being recovered (partial store read): refresh
+            // mints access+userId behind the cached chat list.
+            // Requiring userId here routed a stored session to
+            // Welcome (2026-12-23 06:01).
+            return client().isLoggedIn() || client().hasSessionTokens();
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    /** True when the stored Flash session belongs to this TL user id.
+     *  LoginActivity uses it for the original already-logged-in /
+     *  Switch dialog: only a LIVE session for that account may block
+     *  re-login; an account blob whose session is gone must be able
+     *  to verify again into the same slot (no data loss). */
+    public static boolean hasLiveSessionFor(long tlUserId) {
+        try {
+            String me = client().getUserId();
+            return tlUserId != 0 && me != null && hasSession()
+                    && longId(me) == tlUserId;
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
@@ -2084,8 +2106,25 @@ public final class FlashBridge {
      */
     public static boolean restoreSessionOnColdStart() {
         try {
-            UserConfig config = UserConfig.getInstance(UserConfig.selectedAccount);
             if (!hasSession()) return false;
+            UserConfig config = UserConfig.getInstance(UserConfig.selectedAccount);
+            if (config.getCurrentUser() == null
+                    && client().getUserId() == null) {
+                // Session tokens exist but identity is still being
+                // recovered and the selected slot has no saved user:
+                // adopt the slot that DOES hold the account instead
+                // of landing on Welcome beside it. LaunchActivity
+                // re-reads selectedAccount after restore.
+                for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                    UserConfig slot = UserConfig.getInstance(a);
+                    if (slot.getCurrentUser() != null) {
+                        UserConfig.selectedAccount = a;
+                        UserConfig.getInstance(0).saveConfig(false);
+                        config = slot;
+                        break;
+                    }
+                }
+            }
             if (config.getCurrentUser() == null) {
                 JSONObject cached = cachedSelfProfile();
                 TLRPC.TL_user self = toUser(cached, true);

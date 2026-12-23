@@ -124,6 +124,20 @@ public final class FlashSessionStore {
         return putAll(one);
     }
 
+    /** True if any named key is present at all, even if its value
+     *  currently fails to decrypt (keystore hiccup). Routing uses this
+     *  to tell "session stored but unreadable right now" apart from
+     *  "genuinely logged out" -- the former must never read as a
+     *  logout/Welcome while the account blob still exists. */
+    public synchronized boolean hasRaw(String... keys) {
+        try {
+            for (String k : keys) if (prefs.contains(k)) return true;
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+        }
+        return false;
+    }
+
     /** True if any named key still holds legacy plaintext (migration due). */
     public synchronized boolean hasLegacyPlaintext(String... keys) {
         try {
@@ -204,4 +218,5 @@ public final class FlashSessionStore {
         }
     }
 }
+
 

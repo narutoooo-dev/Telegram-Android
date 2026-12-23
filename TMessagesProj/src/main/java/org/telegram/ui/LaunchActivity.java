@@ -1200,6 +1200,11 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     private boolean flashSignedIn() {
         try {
             boolean restored = FlashBridge.restoreSessionOnColdStart();
+            // Restore may have adopted the account slot that actually
+            // holds the saved user; route on that slot, not the stale
+            // one read before restore (Welcome beside a live account).
+            currentAccount = UserConfig.clampAccount(UserConfig.selectedAccount);
+            UserConfig.selectedAccount = currentAccount;
             return restored
                     && UserConfig.getInstance(currentAccount).isClientActivated();
         } catch (Throwable e) {
@@ -9713,6 +9718,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 }
+
 
 
 
