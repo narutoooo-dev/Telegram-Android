@@ -1355,7 +1355,10 @@ final class FlashExtra {
                             TLRPC.TL_users_userFull res = new TLRPC.TL_users_userFull();
                             TLRPC.TL_userFull full = new TLRPC.TL_userFull();
                             full.id = FlashBridge.longId(userId);
-                            full.about = profile.optString("bio", "");
+                            full.about = FlashBridge.scamAbout(
+                                    profile.optBoolean("is_scam", false),
+                                    profile.optBoolean("is_fake", false),
+                                    profile.optString("bio", ""));
                             full.common_chats_count =
                                     profile.optInt("_common_chats", 0);
                             boolean callsAllowed = self
@@ -1649,7 +1652,10 @@ final class FlashExtra {
                         if (about.isEmpty() || "null".equals(about)) {
                             about = bot.optString("description", "");
                         }
-                        full.about = "null".equals(about) ? "" : about;
+                        full.about = FlashBridge.scamAbout(
+                                bot.optBoolean("is_scam", false),
+                                bot.optBoolean("is_fake", false),
+                                "null".equals(about) ? "" : about);
                         if (!full.about.isEmpty()) full.flags |= 1 << 1;
                         full.common_chats_count = 0;
                         full.phone_calls_available = false;
@@ -3036,6 +3042,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 

@@ -704,7 +704,10 @@ final class FlashCommunities {
                 full.id = FlashBridge.longId(communityId);
                 String about = FlashBridge.cleanText(
                         community.optString("description", null));
-                full.about = about == null ? "" : about;
+                full.about = FlashBridge.scamAbout(
+                        community.optBoolean("is_scam", false),
+                        community.optBoolean("is_fake", false),
+                        about == null ? "" : about);
                 String avatar = FlashBridge.cleanText(
                         community.optString("avatar_url", null));
                 full.chat_photo = avatar == null
@@ -975,3 +978,4 @@ final class FlashCommunities {
         }
     }
 }
+

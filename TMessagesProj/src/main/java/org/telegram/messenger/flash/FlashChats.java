@@ -1600,7 +1600,12 @@ final class FlashChats {
                             || changeInfo;
             full.can_set_username = isOwner;
             full.can_set_stickers = changeInfo;
-            full.can_set_location = changeInfo;
+            // Location row only for a group that actually has a
+            // location (original location groups); changeInfo alone
+            // made every ordinary megagroup show Location /
+            // "Unknown address" in Edit.
+            full.can_set_location = changeInfo
+                    && chat.optJSONObject("location") != null;
             full.can_delete_channel = isOwner;
             full.hidden_prehistory =
                     chat.optBoolean("history_hidden", false);
@@ -1739,6 +1744,9 @@ final class FlashChats {
                     }
                 } catch (Exception ignored) {}
             }
+            full.about = FlashBridge.scamAbout(
+                    chat.optBoolean("is_scam", false),
+                    chat.optBoolean("is_fake", false), full.about);
             String avatar = FlashBridge.cleanText(
                     chat.optString("avatar_url", null));
             if (avatar != null) {
@@ -3566,8 +3574,12 @@ final class FlashChats {
                             TLRPC.TL_chatInvite res = new TLRPC.TL_chatInvite();
                             res.title = chat.optString("title", "");
                             String about = chat.optString("description", "");
-                            res.about = about == null || "null".equals(about)
-                                    ? "" : about;
+                            res.scam = chat.optBoolean("is_scam", false);
+                            res.fake = chat.optBoolean("is_fake", false);
+                            res.about = FlashBridge.scamAbout(res.scam,
+                                    res.fake,
+                                    about == null || "null".equals(about)
+                                            ? "" : about);
                             String type = chat.optString("type", "group");
                             res.channel = !"group".equals(type)
                                     && !"direct".equals(type);
@@ -7328,5 +7340,6 @@ final class FlashChats {
                 });
     }
 }
+
 
 

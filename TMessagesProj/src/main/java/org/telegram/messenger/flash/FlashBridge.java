@@ -61,6 +61,24 @@ public final class FlashBridge {
         return longId(OFFICIAL_ICON_UUID);
     }
 
+    // Original Telegram profile warning for SCAM/FAKE peers
+    // (PeerInfo.ScamWarning): the server bio of a flagged account,
+    // bot, group or channel is this text, shown in the original
+    // profile about row. The badge beside the name stays the
+    // separate SCAM/FAKE drawable; this is only the bio text.
+    static final String SCAM_WARNING =
+            "\u26a0\ufe0f Warning: Many users reported this account "
+                    + "as a scam or a fake account. Please be careful, "
+                    + "especially if it asks you for money.";
+
+    static String scamAbout(boolean scam, boolean fake, String about) {
+        if (scam || fake) return SCAM_WARNING;
+        // A cached warning from before the flag was removed must not
+        // survive as the bio once Admin clears SCAM/FAKE.
+        if (SCAM_WARNING.equals(about)) return "";
+        return about == null ? "" : about;
+    }
+
     static TL_bots.BotVerification officialVerification(String noun) {
         TL_bots.BotVerification value = new TL_bots.BotVerification();
         value.bot_id = 0;
@@ -13077,6 +13095,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 
