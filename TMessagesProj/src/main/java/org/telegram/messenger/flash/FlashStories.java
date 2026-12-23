@@ -380,6 +380,10 @@ public final class FlashStories {
         return "select=*&order=created_at.desc&limit=500";
     }
 
+    // Last good stories page: a failed refresh (dead session/offline)
+    // must not blank the stories bar that was already showing.
+    private static volatile JSONArray cachedStoryRows;
+
     private static void loadAll(RequestDelegate cb) {
         String now = Instant.now().toString();
         String me = FlashBridge.client().getUserId();
@@ -429,11 +433,14 @@ public final class FlashStories {
                 "or=(expires_at.gt." + now + ",is_pinned.eq.true)&" + select(),
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
+                        cachedStoryRows = rows;
                         rowsHolder[0] = rows;
                         join.run();
                     }
                     @Override public void onError(int code, String msg) {
-                        rowsHolder[0] = new JSONArray();
+                        JSONArray cached = cachedStoryRows;
+                        rowsHolder[0] = cached != null
+                                ? cached : new JSONArray();
                         join.run();
                     }
                 });
@@ -1620,5 +1627,6 @@ public final class FlashStories {
         }
     }
 }
+
 
 
