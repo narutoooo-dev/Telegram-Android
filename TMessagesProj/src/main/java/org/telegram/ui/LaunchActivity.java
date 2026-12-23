@@ -7405,6 +7405,29 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
         }
+        // Dead-session recovery: startupSync probes the refresh token
+        // asynchronously. If the server definitively rejects it and no
+        // access token remains, return to the ORIGINAL login screen in
+        // the same account slot (cached chats/messages kept) instead
+        // of leaving a signed-in shell where sends/history/stories
+        // fail silently. Checked after the probe has had time to land.
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                if (!isResumed || actionBarLayout == null
+                        || !FlashBridge.sessionDead()) {
+                    return;
+                }
+                BaseFragment last = actionBarLayout.getLastFragment();
+                if (last instanceof LoginActivity
+                        || last instanceof IntroActivity) {
+                    return;
+                }
+                presentFragment(new LoginActivity());
+            } catch (Throwable e) {
+                if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+                FileLog.e(e);
+            }
+        }, 4000);
         // Crash-loop breaker: only a start that reaches the original
         // screens AND stays alive a few seconds counts as healthy.
         // A poisoned cached row crashes during first render, before
@@ -9718,6 +9741,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 }
+
 
 
 
