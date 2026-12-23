@@ -38,6 +38,7 @@ import org.telegram.SQLite.SQLiteException;
 import org.telegram.SQLite.SQLitePreparedStatement;
 import org.telegram.messenger.support.LongSparseIntArray;
 import org.telegram.messenger.utils.EphemeralMessagesHelper;
+import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
@@ -147,6 +148,19 @@ public class MessagesStorage extends BaseController {
             }
         }
         return localInstance;
+    }
+
+    /** Server-corrected time if ConnectionsManager already exists,
+     *  device time otherwise. Storage-queue code must never
+     *  construct ConnectionsManager just to read the clock: that
+     *  takes the ConnectionsManager class monitor from the storage
+     *  queue while another thread can hold it and wait on storage
+     *  (first-open-after-update deadlock). The values fed by this
+     *  (mute expiry, bot-cache expiry) tolerate device-clock skew. */
+    private int currentTimeSeconds() {
+        ConnectionsManager existing = ConnectionsManager.peekInstance(currentAccount);
+        return existing != null ? existing.getCurrentTime()
+                : (int) (System.currentTimeMillis() / 1000);
     }
 
     private void ensureOpened() {
@@ -823,10 +837,10 @@ public class MessagesStorage extends BaseController {
     }
 
     // Indexes that need a full pass over the messages or media tables. On a large, long-used database one pass takes
-    // tens of seconds, so they are not part of the migration steps. A database under 1 GB gets them at the end of the
-    // blocking migration (buildDeferredIndexesDuringMigration); a larger one gets them later, while the app is in the
-    // background and nothing else needs the database (buildDeferredIndexes). A new database has them from
-    // createTables. Every statement must work, and be no slower than before, without them.
+    // tens of seconds, so they are not part of the migration steps and never run on the first-open path: the
+    // background builder (buildDeferredIndexes, scheduled by checkDeferredIndexes when the database opens) builds
+    // them later, while the app is in the background and nothing else needs the database. A new database has them
+    // from createTables. Every statement must work, and be no slower than before, without them.
     //
     // Each entry: a name, then the statements that build it (run in order, in one transaction, on one connection).
     private static final String[][] DEFERRED_INDEXES = {
@@ -873,39 +887,6 @@ public class MessagesStorage extends BaseController {
             unreadIndexedBy = " INDEXED BY unread_idx_messages_v2";
         } else if ("unread_idx_messages_topics".equals(name)) {
             unreadTopicsIndexedBy = " INDEXED BY unread_idx_messages_topics";
-        }
-    }
-
-    // A database below this size gets the slow indexes during the blocking migration, with the "Optimizing" screen up:
-    // there a pass takes seconds at most. Larger ones are left to the background builder.
-    private static final long DEFERRED_INDEX_INLINE_MAX_SIZE = 1024L * 1024L * 1024L;
-
-    // Storage queue, at the end of the blocking migration, on the app's own connection (nothing else uses it yet).
-    private void buildDeferredIndexesDuringMigration() {
-        try {
-            final long size = cacheFile != null ? cacheFile.length() : Long.MAX_VALUE;
-            if (size >= DEFERRED_INDEX_INLINE_MAX_SIZE) {
-                return;
-            }
-            // The kill switch as last received; MessagesController may not exist yet at this point.
-            if (!MessagesController.getMainSettings(currentAccount).getBoolean("databaseMigrationEnabled", true)) {
-                return;
-            }
-            for (int i = 0; i < DEFERRED_INDEXES.length; i++) {
-                final String name = DEFERRED_INDEXES[i][0];
-                if (indexExists(name)) {
-                    continue;
-                }
-                final long start = SystemClock.elapsedRealtime();
-                for (int a = 1; a < DEFERRED_INDEXES[i].length; a++) {
-                    database.executeFast(DEFERRED_INDEXES[i][a]).stepThis().dispose();
-                }
-                FileLog.d("deferred index " + name + " built during migration in " + (SystemClock.elapsedRealtime() - start) + "ms, db size " + size);
-            }
-        } catch (Throwable e) {
-            // Must not reach the caller: there a failed migration step makes the app recreate the database. Whatever
-            // is still missing is picked up by the background builder.
-            FileLog.e(e);
         }
     }
 
@@ -1245,7 +1226,14 @@ public class MessagesStorage extends BaseController {
         final long migrationStart = System.currentTimeMillis();
         FileLog.d("MessagesStorage start db migration from " + version + " to " + LAST_DB_VERSION + ", db size " + (cacheFile != null ? cacheFile.length() : -1));
         version = DatabaseMigrationHelper.migrate(MessagesStorage.this, version);
-        buildDeferredIndexesDuringMigration();
+        // Deferred indexes are NOT built here: this is the blocking
+        // first-open-after-update migration, and a full pass over
+        // messages/media (plus constructing MessagesController just
+        // to read its kill switch, as the old inline builder did)
+        // is exactly what made that first open hang. checkDeferredIndexes()
+        // runs right after openDatabase and schedules the background
+        // builder, which only works while paused/idle and can be
+        // interrupted; queries are correct without the indexes.
 
         FileLog.d("MessagesStorage db migration finished to varsion " + version + " in " + (System.currentTimeMillis() - migrationStart) + "ms");
         AndroidUtilities.runOnUIThread(() -> {
@@ -2249,6 +2237,16 @@ public class MessagesStorage extends BaseController {
 
     public void flashQuarantineRebuildableCache(Runnable onDone, boolean escalate) {
         storageQueue.postRunnable(() -> {
+            if (database == null) {
+                // Explicit, not silent: every DELETE below would
+                // NPE into the per-table catch and look like success,
+                // and onDone would reset the heal counter for a
+                // quarantine that never happened. Withhold onDone so
+                // the caller keeps its loop evidence and retries on
+                // the next cold start.
+                FileLog.e("flashQuarantineRebuildableCache: database is null, quarantine NOT done");
+                return;
+            }
             try {
                 String[] tables = {
                         "messages_v2", "messages_topics", "dialogs",
@@ -2325,6 +2323,13 @@ public class MessagesStorage extends BaseController {
 
     public void flashResetMessageIdentityCache(Runnable onDone) {
         storageQueue.postRunnable(() -> {
+            if (database == null) {
+                // Same rule as the quarantine: onDone commits the
+                // caller's one-time flag, so it must only run once
+                // the deletes actually happened.
+                FileLog.e("flashResetMessageIdentityCache: database is null, reset NOT done");
+                return;
+            }
             try {
                 String[] tables = {
                         "messages_v2", "messages_topics", "dialogs",
@@ -4781,7 +4786,7 @@ public class MessagesStorage extends BaseController {
                 LongSparseArray<Integer> pushDialogs = new LongSparseArray<>();
                 cursor = database.queryFinalized("SELECT d.did, d.unread_count, s.flags FROM dialogs as d LEFT JOIN dialog_settings as s ON d.did = s.did WHERE d.unread_count > 0");
                 StringBuilder ids = new StringBuilder();
-                int currentTime = getConnectionsManager().getCurrentTime();
+                int currentTime = currentTimeSeconds();
                 while (cursor.next()) {
                     long flags = cursor.longValue(2);
                     boolean muted = (flags & 1) != 0;
@@ -8252,7 +8257,7 @@ public class MessagesStorage extends BaseController {
         storageQueue.postRunnable(() -> {
             SQLitePreparedStatement state = null;
             try {
-                int currentDate = getConnectionsManager().getCurrentTime();
+                int currentDate = currentTimeSeconds();
                 if (result instanceof TLRPC.TL_messages_botCallbackAnswer) {
                     currentDate += ((TLRPC.TL_messages_botCallbackAnswer) result).cache_time;
                 } else if (result instanceof TLRPC.TL_messages_botResults) {
@@ -8282,7 +8287,7 @@ public class MessagesStorage extends BaseController {
         if (key == null || requestDelegate == null) {
             return;
         }
-        int currentDate = getConnectionsManager().getCurrentTime();
+        int currentDate = currentTimeSeconds();
         storageQueue.postRunnable(() -> {
             TLObject result = null;
             SQLiteCursor cursor = null;

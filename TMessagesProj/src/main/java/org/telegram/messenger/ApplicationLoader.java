@@ -54,6 +54,7 @@ import org.telegram.ui.LauncherIconController;
 
 import java.io.File;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ApplicationLoader extends Application {
 
@@ -66,6 +67,7 @@ public class ApplicationLoader extends Application {
 
     private static ConnectivityManager connectivityManager;
     private static volatile boolean applicationInited = false;
+    private static final AtomicBoolean postInitInProgress = new AtomicBoolean(false);
     private static volatile boolean applicationInitStarted = false;
     private static volatile  ConnectivityManager.NetworkCallback networkCallback;
     private static long lastNetworkCheckTypeTime;
@@ -243,6 +245,27 @@ public class ApplicationLoader extends Application {
         if (applicationInited || applicationContext == null) {
             return;
         }
+        // Exactly one thread runs post-init. Entry points race on
+        // first open (LaunchActivity, push, widget/provider): the
+        // old check-then-act let two of them register receivers and
+        // construct controllers in parallel, contending on the same
+        // singleton monitors. The loser returns at once instead of
+        // queueing behind the winner (no ANR wait); everything it
+        // might touch constructs lazily anyway. The guard is
+        // released in finally, so a gated/unverified pass (which
+        // leaves applicationInited false) can still be retried by
+        // the next entry point.
+        if (!postInitInProgress.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            postInitApplicationInternal();
+        } finally {
+            postInitInProgress.set(false);
+        }
+    }
+
+    private static void postInitApplicationInternal() {
         // NOT applicationInited=true up front: if any subsystem below
         // threw, the flag stayed set for a half-initialised process and
         // a later LaunchActivity (Recents reopen in the same process)
@@ -290,7 +313,15 @@ public class ApplicationLoader extends Application {
 
                     boolean isSlow = isConnectionSlow();
                     for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                        ConnectionsManager.getInstance(a).checkConnection();
+                        // Only accounts that already started: a
+                        // connectivity broadcast must not construct
+                        // ConnectionsManager/FileLoader for all four
+                        // slots (deadlock/ANR surface on first open).
+                        ConnectionsManager existing = ConnectionsManager.peekInstance(a);
+                        if (existing == null) {
+                            continue;
+                        }
+                        existing.checkConnection();
                         FileLoader.getInstance(a).onNetworkChanged(isSlow);
                     }
                 }
@@ -634,7 +665,11 @@ public class ApplicationLoader extends Application {
     public static void startPushService() {
         boolean enabled;
         try {
-            SharedPreferences preferences = MessagesController.getGlobalNotificationsSettings();
+            // Direct prefs read, same files as MessagesController:
+            // checking the push service must not construct
+            // MessagesController/MessagesStorage on the UI thread.
+            SharedPreferences preferences = applicationContext
+                    .getSharedPreferences("Notifications", Activity.MODE_PRIVATE);
             if (preferences.contains("pushService")) {
                 try {
                     enabled = preferences.getBoolean("pushService", true);
@@ -645,8 +680,10 @@ public class ApplicationLoader extends Application {
                 }
             } else {
                 try {
-                    enabled = MessagesController.getMainSettings(
-                            UserConfig.clampAccount(UserConfig.selectedAccount))
+                    int selected = UserConfig.clampAccount(UserConfig.selectedAccount);
+                    enabled = applicationContext.getSharedPreferences(
+                            selected == 0 ? "mainconfig" : "mainconfig" + selected,
+                            Activity.MODE_PRIVATE)
                             .getBoolean("keepAliveService", false);
                 } catch (Exception e) {
                     FileLog.e(e);

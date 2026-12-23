@@ -109,7 +109,13 @@ public final class FlashStartupHeal {
             SharedPreferences.Editor editor = p.edit()
                     .putInt("heal_version", HEAL_VERSION)
                     .putBoolean("startup_in_progress", true)
-                    .putInt("incomplete_starts", loop ? 0 : incomplete)
+                    // NOT reset here on a loop: the counter is the
+                    // evidence that a quarantine is owed. It is
+                    // cleared only from the quarantine's onDone,
+                    // after the deletes actually ran -- resetting
+                    // up front silently dropped the quarantine if
+                    // posting it threw or the database was not open.
+                    .putInt("incomplete_starts", incomplete)
                     .putLong("last_start_at", System.currentTimeMillis());
             if (loop) {
                 editor.putInt("quarantines",
@@ -135,7 +141,27 @@ public final class FlashStartupHeal {
                     boolean escalate = intPref(p, "quarantines", 0) >= 2;
                     MessagesStorage.getInstance(UserConfig.clampAccount(
                             UserConfig.selectedAccount))
-                            .flashQuarantineRebuildableCache(null, escalate);
+                            .flashQuarantineRebuildableCache(() -> {
+                                // Runs on the storage queue after the
+                                // deletes, in queue order behind
+                                // openDatabase and ahead of the
+                                // cached-dialogs read posted later in
+                                // this start. Only now is the loop
+                                // evidence cleared; if this never
+                                // runs, the next cold start retries.
+                                try {
+                                    SharedPreferences hp = prefs();
+                                    if (hp != null) {
+                                        hp.edit()
+                                                .putInt("incomplete_starts", 0)
+                                                .putLong("quarantine_done_at",
+                                                        System.currentTimeMillis())
+                                                .commit();
+                                    }
+                                } catch (Throwable e) {
+                                    FileLog.e(e);
+                                }
+                            }, escalate);
                 } catch (Throwable e) {
                     if (e instanceof VirtualMachineError) {
                         throw (VirtualMachineError) e;

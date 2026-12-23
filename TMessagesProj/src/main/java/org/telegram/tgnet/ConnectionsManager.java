@@ -200,7 +200,23 @@ public class ConnectionsManager extends BaseController {
 
     private static int lastClassGuid = 1;
     
-    private static final ConnectionsManager[] Instance = new ConnectionsManager[UserConfig.MAX_ACCOUNT_COUNT];
+    private static volatile ConnectionsManager[] Instance = new ConnectionsManager[UserConfig.MAX_ACCOUNT_COUNT];
+
+    /** Existing instance only, never constructs one. Startup paths
+     *  (storage queue, UI callbacks, network receiver) must use this:
+     *  constructing here takes the ConnectionsManager class monitor
+     *  and, via the constructor, can reach MessagesController /
+     *  MessagesStorage locks in the opposite order to the thread
+     *  already holding them -- the first-open-after-update deadlock.
+     *  A null result means that account simply has not started yet;
+     *  its constructor reads the live native state when it does. */
+    public static ConnectionsManager peekInstance(int num) {
+        if (num < 0 || num >= Instance.length) {
+            return null;
+        }
+        return Instance[num];
+    }
+
     public static ConnectionsManager getInstance(int num) {
         ConnectionsManager localInstance = Instance[num];
         if (localInstance == null) {
@@ -295,11 +311,26 @@ public class ConnectionsManager extends BaseController {
     }
 
     public boolean isPushConnectionEnabled() {
-        SharedPreferences preferences = MessagesController.getGlobalNotificationsSettings();
+        // Read the same SharedPreferences files MessagesController
+        // would return, directly. getGlobalNotificationsSettings() /
+        // getMainSettings() construct MessagesController (which opens
+        // MessagesStorage) -- and this runs inside the
+        // ConnectionsManager constructor, i.e. under the
+        // ConnectionsManager class monitor, while the storage queue
+        // can be waiting for that same monitor. That lock-order
+        // inversion is the first-open deadlock; a prefs read is not.
+        Context context = ApplicationLoader.applicationContext;
+        if (context == null) {
+            return true;
+        }
+        SharedPreferences preferences = context.getSharedPreferences("Notifications", Activity.MODE_PRIVATE);
         if (preferences.contains("pushConnection")) {
             return preferences.getBoolean("pushConnection", true);
         } else {
-            return MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("backgroundConnection", false);
+            int selected = UserConfig.selectedAccount;
+            String mainConfig = selected == 0 ? "mainconfig" : "mainconfig" + selected;
+            return context.getSharedPreferences(mainConfig, Activity.MODE_PRIVATE)
+                    .getBoolean("backgroundConnection", false);
         }
     }
 
@@ -763,7 +794,9 @@ public class ConnectionsManager extends BaseController {
         }
         if (TextUtils.isEmpty(pushString)) {
             String tag = type == PushListenerController.PUSH_TYPE_FIREBASE ? "FIREBASE" : "HUAWEI";
-            pushString = SharedConfig.pushStringStatus = "__" + tag + "_GENERATING_SINCE_" + getInstance(0).getCurrentTime() + "__";
+            ConnectionsManager existing = peekInstance(0);
+            int now = existing != null ? existing.getCurrentTime() : (int) (System.currentTimeMillis() / 1000);
+            pushString = SharedConfig.pushStringStatus = "__" + tag + "_GENERATING_SINCE_" + now + "__";
         }
         for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
             native_setRegId(a, pushString);
@@ -909,7 +942,13 @@ public class ConnectionsManager extends BaseController {
 
     public static void onConnectionStateChanged(final int state, final int currentAccount) {
         AndroidUtilities.runOnUIThread(() -> {
-            getInstance(currentAccount).connectionState = state;
+            // Never construct ConnectionsManager from a UI callback:
+            // if the account has not started, there is nothing to
+            // update -- its constructor reads native_getConnectionState.
+            ConnectionsManager existing = peekInstance(currentAccount);
+            if (existing != null) {
+                existing.connectionState = state;
+            }
             FeedReports.connectionChanged(currentAccount, state); // reads in flight at a drop (O7)
             AccountInstance.getInstance(currentAccount).getNotificationCenter().postNotificationName(NotificationCenter.didUpdateConnectionState);
         });

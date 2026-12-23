@@ -34,6 +34,63 @@ public class NativeLoader {
     private static volatile boolean nativeLoaded = false;
     private static volatile boolean nativeVerified = false;
 
+    // CRC results cached for this process, keyed by the APK's
+    // lastUpdateTime: an in-place update changes that key, so a
+    // stale result can never bless a new library, while repeat
+    // initNativeLibs calls in one process (attachBaseContext,
+    // onCreate, post-init, retries) stop re-reading the whole .so
+    // and re-opening the APK zip on the startup path.
+    private static volatile long crcCacheUpdateTime = -1;
+    private static volatile String crcCacheFolder;
+    private static volatile long crcCacheApkCrc = -2;
+    private static volatile String crcCacheFilePath;
+    private static volatile long crcCacheFileModified = -1;
+    private static volatile long crcCacheFileLength = -1;
+    private static volatile long crcCacheFileCrc = -2;
+
+    private static long lastUpdateTime(Context context) {
+        try {
+            return context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), 0).lastUpdateTime;
+        } catch (Throwable ignore) {
+            return -1;
+        }
+    }
+
+    private static long apkLibEntryCrcCached(Context context, String folder, long updateTime) {
+        if (updateTime >= 0 && updateTime == crcCacheUpdateTime
+                && folder != null && folder.equals(crcCacheFolder)) {
+            return crcCacheApkCrc;
+        }
+        long crc = apkLibEntryCrc(context, folder);
+        if (updateTime >= 0) {
+            crcCacheUpdateTime = updateTime;
+            crcCacheFolder = folder;
+            crcCacheApkCrc = crc;
+        }
+        return crc;
+    }
+
+    private static long fileCrcCached(File file, long updateTime) {
+        String path = file.getAbsolutePath();
+        long modified = file.lastModified();
+        long length = file.length();
+        if (updateTime >= 0 && updateTime == crcCacheUpdateTime
+                && path.equals(crcCacheFilePath)
+                && modified == crcCacheFileModified
+                && length == crcCacheFileLength) {
+            return crcCacheFileCrc;
+        }
+        long crc = fileCrc(file);
+        if (updateTime >= 0) {
+            crcCacheFilePath = path;
+            crcCacheFileModified = modified;
+            crcCacheFileLength = length;
+            crcCacheFileCrc = crc;
+        }
+        return crc;
+    }
+
     /** Symbol proof: loading a stale/wrong .so succeeds silently
      *  until the first native call. native_isTestBackend is the
      *  exact symbol whose absence crashed LaunchActivity via
@@ -196,10 +253,34 @@ public class NativeLoader {
     }
 
     @SuppressLint("UnsafeDynamicallyLoadedCode")
-    public static synchronized void initNativeLibs(Context context) {
-        if (nativeLoaded) {
+    public static void initNativeLibs(Context context) {
+        // Fast path outside the monitor: after a verified load this
+        // is called again from attachBaseContext/onCreate/post-init
+        // and must never queue behind a thread doing CRC/extraction.
+        if (nativeLoaded && nativeVerified) {
             return;
         }
+        synchronized (NativeLoader.class) {
+            initNativeLibsLocked(context);
+        }
+    }
+
+    private static void initNativeLibsLocked(Context context) {
+        if (nativeLoaded) {
+            if (!nativeVerified) {
+                // Loaded but symbol verification failed: a mapped
+                // library cannot be unloaded and re-running the
+                // extract path here would only repeat the same
+                // failure expensively on the startup thread (the
+                // force_extract_next restart is already armed by
+                // the first pass). Retry only the cheap symbol
+                // check, in case the first failure was transient;
+                // fail-closed behaviour is unchanged.
+                verifyNativeSymbols();
+            }
+            return;
+        }
+        final long updateTime = lastUpdateTime(context);
 
         boolean forceExtract = false;
         try {
@@ -213,9 +294,9 @@ public class NativeLoader {
             try {
                 File sysDir = getNativeLibraryDir(context);
                 File sysLib = sysDir != null ? new File(sysDir, LIB_SO_NAME) : null;
-                long crc = apkLibEntryCrc(context, getAbiFolder());
+                long crc = apkLibEntryCrcCached(context, getAbiFolder(), updateTime);
                 if (sysLib != null && sysLib.exists() && crc >= 0
-                        && fileCrc(sysLib) != crc) {
+                        && fileCrcCached(sysLib, updateTime) != crc) {
                     FileLog.e("System native library CRC mismatch vs APK, forcing extract");
                     forceExtract = true;
                 }
@@ -274,8 +355,9 @@ public class NativeLoader {
             // (only uninstall removed it). If the APK is newer than
             // the extracted copy, drop it and re-extract fresh.
             try {
-                long apkUpdated = context.getPackageManager()
-                        .getPackageInfo(context.getPackageName(), 0).lastUpdateTime;
+                long apkUpdated = updateTime >= 0 ? updateTime
+                        : context.getPackageManager()
+                                .getPackageInfo(context.getPackageName(), 0).lastUpdateTime;
                 if (destLocalFile.exists()
                         && destLocalFile.lastModified() < apkUpdated) {
                     destLocalFile.delete();
@@ -289,9 +371,9 @@ public class NativeLoader {
                         + " != APK " + apkLibSize + ", re-extracting");
                 destLocalFile.delete();
             }
-            long apkLibCrc = apkLibEntryCrc(context, folder);
+            long apkLibCrc = apkLibEntryCrcCached(context, folder, updateTime);
             if (destLocalFile.exists() && apkLibCrc >= 0
-                    && fileCrc(destLocalFile) != apkLibCrc) {
+                    && fileCrcCached(destLocalFile, updateTime) != apkLibCrc) {
                 FileLog.e("Local native library CRC mismatch vs APK, re-extracting");
                 destLocalFile.delete();
             }
