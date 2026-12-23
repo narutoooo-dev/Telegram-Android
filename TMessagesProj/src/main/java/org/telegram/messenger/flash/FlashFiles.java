@@ -373,6 +373,10 @@ public final class FlashFiles {
             if (width <= 0) width = 320;
             if (height <= 0) height = 240;
         }
+        if ("wallpaper".equals(kind)) {
+            if (width <= 0) width = 720;
+            if (height <= 0) height = 1280;
+        }
         TLRPC.TL_document document = new TLRPC.TL_document();
         document.id = stableId(bucket + "/" + path);
         document.access_hash = document.id;
@@ -465,6 +469,20 @@ public final class FlashFiles {
             thumb.location = location(reference(bucket, path,
                     "image/webp", size, thumb.w, thumb.h, 0,
                     "sticker-thumb.webp"),
+                    stableId("thumb/" + bucket + "/" + path));
+            document.thumbs.add(thumb);
+            document.flags |= 1;
+        }
+        if (document.thumbs.isEmpty() && "wallpaper".equals(kind)
+                && mime.startsWith("image/")) {
+            TLRPC.TL_photoSize thumb = new TLRPC.TL_photoSize();
+            thumb.type = "m";
+            thumb.w = Math.max(1, width);
+            thumb.h = Math.max(1, height);
+            thumb.size = (int) Math.min(Integer.MAX_VALUE,
+                    Math.max(1, size));
+            thumb.location = location(reference(bucket, path, mime, size,
+                    thumb.w, thumb.h, 0, name),
                     stableId("thumb/" + bucket + "/" + path));
             document.thumbs.add(thumb);
             document.flags |= 1;
@@ -824,5 +842,6 @@ public final class FlashFiles {
         });
     }
 }
+
 
 

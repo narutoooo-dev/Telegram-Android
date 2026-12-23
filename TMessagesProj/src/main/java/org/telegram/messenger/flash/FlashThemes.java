@@ -69,7 +69,7 @@ final class FlashThemes {
     // NotModified, everyone else (incl. the broken empty caches) gets
     // the full list.
     private static final long CHAT_THEMES_HASH = 2026122201L;
-    private static final long WALLPAPERS_HASH = 2026122104L;
+    private static final long WALLPAPERS_HASH = 2026122301L;
     private static final int PEER_COLORS_HASH = 2026122103;
     private static final int PROFILE_COLORS_HASH = 2026122104;
 
@@ -252,14 +252,18 @@ final class FlashThemes {
             return true;
         }
         if (request instanceof TL_account.getMultiWallPapers) {
-            org.telegram.tgnet.Vector<TLRPC.WallPaper> res =
-                    new org.telegram.tgnet.Vector<>(TLRPC.WallPaper::TLdeserialize);
-            for (TLRPC.InputWallPaper input :
-                    ((TL_account.getMultiWallPapers) request).wallpapers) {
-                TLRPC.WallPaper wallpaper = findWallpaper(input);
-                if (wallpaper != null) res.objects.add(wallpaper);
-            }
-            FlashBridge.ok(cb, res);
+            getSettings(settings -> {
+                org.telegram.tgnet.Vector<TLRPC.WallPaper> res =
+                        new org.telegram.tgnet.Vector<>(
+                                TLRPC.WallPaper::TLdeserialize);
+                for (TLRPC.InputWallPaper input :
+                        ((TL_account.getMultiWallPapers) request).wallpapers) {
+                    TLRPC.WallPaper wallpaper =
+                            resolveWallpaper(input, settings);
+                    if (wallpaper != null) res.objects.add(wallpaper);
+                }
+                FlashBridge.ok(cb, res);
+            });
             return true;
         }
         if (request instanceof TL_account.uploadWallPaper) {
@@ -268,13 +272,15 @@ final class FlashThemes {
         }
         if (request instanceof TL_account.saveWallPaper) {
             TL_account.saveWallPaper req = (TL_account.saveWallPaper) request;
-            TLRPC.WallPaper wallpaper = findWallpaper(req.wallpaper);
             mutateSettings(settings -> {
                 try {
+                    TLRPC.WallPaper wallpaper =
+                            resolveWallpaper(req.wallpaper, settings, req.settings);
                     JSONArray saved = settings.optJSONArray("saved_wallpapers");
                     if (saved == null) saved = new JSONArray();
                     JSONArray next = new JSONArray();
-                    String slug = wallpaperSlug(req.wallpaper);
+                    String slug = wallpaper != null ? wallpaper.slug
+                            : wallpaperSlug(req.wallpaper);
                     for (int i = 0; i < saved.length(); i++) {
                         JSONObject row = saved.optJSONObject(i);
                         if (row != null && !row.optString("slug").equals(slug)) next.put(row);
@@ -291,7 +297,15 @@ final class FlashThemes {
             TL_account.installWallPaper req = (TL_account.installWallPaper) request;
             mutateSettings(settings -> {
                 try {
-                    settings.put("installed_wallpaper", wallpaperSlug(req.wallpaper));
+                    TLRPC.WallPaper wallpaper =
+                            resolveWallpaper(req.wallpaper, settings);
+                    String slug = wallpaper != null ? wallpaper.slug
+                            : wallpaperSlug(req.wallpaper);
+                    if (slug == null || slug.isEmpty()) {
+                        settings.remove("installed_wallpaper");
+                    } else {
+                        settings.put("installed_wallpaper", slug);
+                    }
                 } catch (Exception ignored) {}
             }, () -> FlashBridge.ok(cb, new TLRPC.TL_boolTrue()), cb);
             return true;
@@ -1110,7 +1124,8 @@ final class FlashThemes {
                 JSONObject stored = wallpapers == null ? null
                         : wallpapers.optJSONObject(key);
                 if (stored != null) {
-                    full.wallpaper = wallpaperFromJson(stored);
+                    full.wallpaper = wallpaperFromJson(
+                            healWallpaperJson(stored, settings));
                     // TL_userFull wallpaper is flags FLAG_24 and is not
                     // auto-set from wallpaper != null in serialize.
                     full.flags |= 1 << 24;
@@ -1168,7 +1183,8 @@ final class FlashThemes {
                 JSONObject stored = wallpapers == null ? null
                         : wallpapers.optJSONObject(key);
                 if (stored != null && channel) {
-                    full.wallpaper = wallpaperFromJson(stored);
+                    full.wallpaper = wallpaperFromJson(
+                            healWallpaperJson(stored, settings));
                     full.flags2 |= 1 << 7;
                 }
             } catch (Exception ignored) {}
@@ -1863,17 +1879,16 @@ final class FlashThemes {
 
     private static void setChatWallPaper(TLRPC.TL_messages_setChatWallPaper req,
                                          RequestDelegate cb) {
-        TLRPC.WallPaper wallpaper = req.revert ? null : findWallpaper(req.wallpaper);
-        if (wallpaper == null && !req.revert && req.wallpaper != null) {
-            // Uploaded/custom wallpaper (not in the catalog): rebuild it
-            // from the input instead of treating it as "clear".
-            wallpaper = wallpaperFromInput(req.wallpaper, req.settings);
-        }
-        JSONObject json = wallpaper == null ? null
-                : wallpaperToJson(wallpaper, req.settings);
-        final TLRPC.WallPaper wallpaperFinal = wallpaper;
+        final TLRPC.WallPaper[] resolved = new TLRPC.WallPaper[1];
+        final JSONObject[] jsonHolder = new JSONObject[1];
         mutateSettings(settings -> {
             try {
+                TLRPC.WallPaper wallpaper = req.revert ? null
+                        : resolveWallpaper(req.wallpaper, settings, req.settings);
+                resolved[0] = wallpaper;
+                JSONObject json = wallpaper == null ? null
+                        : wallpaperToJson(wallpaper, req.settings);
+                jsonHolder[0] = json;
                 JSONObject wallpapers = settings.optJSONObject("chat_wallpapers");
                 if (wallpapers == null) wallpapers = new JSONObject();
                 if (json == null) wallpapers.remove(peerKey(req.peer));
@@ -1881,6 +1896,8 @@ final class FlashThemes {
                 settings.put("chat_wallpapers", wallpapers);
             } catch (Exception ignored) {}
         }, () -> {
+            final TLRPC.WallPaper wallpaperFinal = resolved[0];
+            final JSONObject json = jsonHolder[0];
             TLRPC.TL_updates updates = new TLRPC.TL_updates();
             TL_update.TL_updatePeerWallpaper update =
                     new TL_update.TL_updatePeerWallpaper();
@@ -2472,7 +2489,10 @@ final class FlashThemes {
                 json.optInt("second_background_color", 0x6BA587),
                 json.optInt("third_background_color", 0xD5D88D),
                 json.optInt("fourth_background_color", 0x88B884)};
-        wallpaper.settings = wallpaperSettings(colors,
+        boolean photoNoColors = media != null && colors[0] == 0
+                && colors[1] == 0 && colors[2] == 0 && colors[3] == 0;
+        wallpaper.settings = wallpaperSettings(
+                photoNoColors ? null : colors,
                 json.optInt("rotation", 45), json.optString("emoticon", null));
         wallpaper.settings.intensity = json.optInt("intensity", 0);
         if (wallpaper.settings.intensity != 0) wallpaper.settings.flags |= 1 << 3;
@@ -2484,25 +2504,79 @@ final class FlashThemes {
         return wallpaper;
     }
 
+    private static JSONObject findSavedWallpaperRow(JSONObject settings,
+            String slug, long id) {
+        JSONArray saved = settings == null ? null
+                : settings.optJSONArray("saved_wallpapers");
+        if (saved == null) return null;
+        long slugId = 0;
+        if (slug != null && slug.startsWith("flash_wp_upload_")) {
+            slugId = parseLong(slug.substring("flash_wp_upload_".length()));
+        }
+        for (int i = 0; i < saved.length(); i++) {
+            JSONObject row = saved.optJSONObject(i);
+            if (row == null) continue;
+            if (slug != null && !slug.isEmpty()
+                    && slug.equals(row.optString("slug"))) return row;
+            if (id != 0 && id == row.optLong("id")) return row;
+            if (slugId != 0 && slugId == row.optLong("id")) return row;
+        }
+        return null;
+    }
+
     private static TLRPC.WallPaper findSavedWallpaper(JSONObject settings,
             TLRPC.InputWallPaper input) {
-        JSONArray saved = settings.optJSONArray("saved_wallpapers");
-        if (saved == null) return null;
         String slug = input instanceof TLRPC.TL_inputWallPaperSlug
                 ? ((TLRPC.TL_inputWallPaperSlug) input).slug : null;
         long id = input instanceof TLRPC.TL_inputWallPaper
                 ? ((TLRPC.TL_inputWallPaper) input).id
                 : input instanceof TLRPC.TL_inputWallPaperNoFile
                 ? ((TLRPC.TL_inputWallPaperNoFile) input).id : 0;
-        for (int i = 0; i < saved.length(); i++) {
-            JSONObject row = saved.optJSONObject(i);
-            if (row == null) continue;
-            if (slug != null && slug.equals(row.optString("slug"))) {
-                return wallpaperFromJson(row);
+        JSONObject row = findSavedWallpaperRow(settings, slug, id);
+        return row == null ? null : wallpaperFromJson(row);
+    }
+
+    // Catalog first, then the user's saved uploads (with their
+    // document), and only then a settings-only rebuild for an input
+    // we truly have no file for.
+    private static TLRPC.WallPaper resolveWallpaper(
+            TLRPC.InputWallPaper input, JSONObject settings) {
+        return resolveWallpaper(input, settings, null);
+    }
+
+    private static TLRPC.WallPaper resolveWallpaper(
+            TLRPC.InputWallPaper input, JSONObject settings,
+            TLRPC.WallPaperSettings fallbackSettings) {
+        if (input == null) return null;
+        TLRPC.WallPaper wallpaper = findWallpaper(input);
+        if (wallpaper != null) return wallpaper;
+        wallpaper = findSavedWallpaper(settings, input);
+        if (wallpaper != null) return wallpaper;
+        return wallpaperFromInput(input, fallbackSettings);
+    }
+
+    // Rows written before the setChatWallPaper fix lost their media
+    // and kept only the slug; reattach the saved upload's media on
+    // read so the already-applied background heals without the user
+    // re-picking it.
+    private static JSONObject healWallpaperJson(JSONObject stored,
+            JSONObject settings) {
+        try {
+            if (stored == null || stored.optJSONObject("media") != null) {
+                return stored;
             }
-            if (id != 0 && id == row.optLong("id")) return wallpaperFromJson(row);
+            JSONObject row = findSavedWallpaperRow(settings,
+                    stored.optString("slug", ""), stored.optLong("id", 0));
+            if (row == null || row.optJSONObject("media") == null) {
+                return stored;
+            }
+            JSONObject healed = new JSONObject(stored.toString());
+            healed.put("media", row.optJSONObject("media"));
+            healed.put("id", row.optLong("id", stored.optLong("id", 0)));
+            return healed;
+        } catch (Exception e) {
+            return stored;
         }
-        return null;
     }
 
     private static void uploadWallPaper(TL_account.uploadWallPaper req,
@@ -2519,8 +2593,9 @@ final class FlashThemes {
         String path = FlashFiles.newPath(me + "/wallpapers", name, mime);
         FlashFiles.upload("media", path, bytes, mime, () -> {
             FlashFiles.forget(req.file);
+            int[] size = imageSize(bytes);
             JSONObject media = FlashFiles.mediaJson("media", path, mime,
-                    0, 0, 0, bytes.length,
+                    size[0], size[1], 0, bytes.length,
                     name == null ? "wallpaper.jpg" : name, "wallpaper");
             TLRPC.TL_wallPaper wallpaper = new TLRPC.TL_wallPaper();
             wallpaper.document = FlashFiles.document(media);
@@ -2540,6 +2615,20 @@ final class FlashThemes {
                 } catch (Exception ignored) {}
             }, () -> FlashBridge.ok(cb, wallpaper), cb);
         }, () -> FlashBridge.err(cb, 500, "FLASH_ERROR"));
+    }
+
+    private static int[] imageSize(byte[] bytes) {
+        try {
+            android.graphics.BitmapFactory.Options options =
+                    new android.graphics.BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeByteArray(
+                    bytes, 0, bytes.length, options);
+            if (options.outWidth > 0 && options.outHeight > 0) {
+                return new int[]{options.outWidth, options.outHeight};
+            }
+        } catch (Exception ignored) {}
+        return new int[]{0, 0};
     }
 
     private static int parseInt(String value) {
@@ -4264,6 +4353,7 @@ final class FlashThemes {
         });
     }
 }
+
 
 
 
