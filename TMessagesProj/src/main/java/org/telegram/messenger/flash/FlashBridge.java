@@ -2066,6 +2066,16 @@ public final class FlashBridge {
     /** True when a Flash session exists in its own store. Never throws:
      *  a decrypt/keystore hiccup reads as "no session" for routing only,
      *  the stored values are left untouched for a later retry/relogin. */
+    /** Definitively dead refresh token (see FlashSupabaseClient). */
+    public static boolean sessionDead() {
+        try {
+            return client().isSessionDead();
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            return false;
+        }
+    }
+
     public static boolean hasSession() {
         try {
             // Tokens alone are a live session even while userId is
@@ -7163,13 +7173,32 @@ public final class FlashBridge {
                     buildEmbeddedHistory(chatUuid, peer, result, cb);
                 }
                 @Override public void onError(int code, String msg) {
+                    if (offsetId == 0 && buildCachedHistory(chatUuid, peer, cb)) {
+                        return;
+                    }
                     windowHistory(chatUuid, peer, limit, offsetId,
                             0, 0, 0, cb);
                 }
             });
         } catch (Exception e) {
+            if (offsetId == 0 && buildCachedHistory(chatUuid, peer, cb)) {
+                return;
+            }
             windowHistory(chatUuid, peer, limit, offsetId, 0, 0, 0, cb);
         }
+    }
+
+    /** Serve the last good history page when the server request fails
+     *  (dead session/offline) instead of painting a truncated chat. */
+    private static boolean buildCachedHistory(String chatUuid,
+                                              TLRPC.Peer peer,
+                                              RequestDelegate cb) {
+        JSONObject cached = historyPrefetch.get(chatUuid);
+        JSONArray msgs = cached == null ? null
+                : cached.optJSONArray("messages");
+        if (msgs == null || msgs.length() == 0) return false;
+        buildEmbeddedHistory(chatUuid, peer, cached, cb);
+        return true;
     }
 
     private static void windowHistory(String chatUuid, TLRPC.Peer peer,
@@ -13095,6 +13124,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 
