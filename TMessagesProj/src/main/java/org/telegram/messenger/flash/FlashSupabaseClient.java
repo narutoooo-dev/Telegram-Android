@@ -160,6 +160,13 @@ public final class FlashSupabaseClient {
     // probes of the same token are spaced out instead.
     private volatile String rejectedRefreshToken;
     private volatile long rejectedRefreshAtMs;
+    // Fingerprint (SHA-256, never the token) of a refresh token the
+    // server definitively rejected while the access token was already
+    // expired. Persisted so cold start routes to the ORIGINAL login
+    // screen in the same account slot instead of opening a signed-in
+    // shell whose sends/history/stories all fail silently
+    // (2026-12-23 22:10). A fresh login replaces the pair and clears it.
+    private volatile String sessionDeadFingerprint;
     private final FlashSessionStore store;
     private volatile String accessToken;
     private volatile String refreshToken;
@@ -170,6 +177,7 @@ public final class FlashSupabaseClient {
         accessToken = store.get("access_token");
         refreshToken = store.get("refresh_token");
         userId = store.get("user_id");
+        sessionDeadFingerprint = store.get("session_dead_fingerprint");
         if (userId == null && accessToken != null) {
             // Partial read (one value undecryptable): recover identity
             // from the access token instead of demanding a fresh login
@@ -204,19 +212,51 @@ public final class FlashSupabaseClient {
      *  is re-minted automatically, expiry never means "log in again". */
     public boolean isLoggedIn() {
         reloadStoredSessionIfNeeded();
-        return (accessToken != null || refreshToken != null) && userId != null;
+        return !isSessionDead()
+                && (accessToken != null || refreshToken != null)
+                && userId != null;
+    }
+
+    /** True only for a definitively rejected refresh token with no
+     *  usable access token left. Transient/network failures never set
+     *  this; the account blob and cached data stay untouched. */
+    public boolean isSessionDead() {
+        String dead = sessionDeadFingerprint;
+        if (dead == null) return false;
+        if (accessToken != null
+                && FlashSessionStore.jwtSecondsLeft(accessToken) > 0) {
+            return false;
+        }
+        return refreshToken == null
+                || dead.equals(fingerprint(refreshToken));
+    }
+
+    private static String fingerprint(String token) {
+        if (token == null) return null;
+        try {
+            byte[] digest = java.security.MessageDigest
+                    .getInstance("SHA-256").digest(
+                            token.getBytes(StandardCharsets.UTF_8));
+            StringBuilder out = new StringBuilder(digest.length * 2);
+            for (byte b : digest) out.append(String.format("%02x", b));
+            return out.toString();
+        } catch (Exception e) {
+            return null;
+        }
     }
     public String getUserId() { return userId; }
     public String getAccessToken() { return accessToken; }
     /** True while any session token exists (access may be expired). */
     public boolean hasSessionTokens() {
         reloadStoredSessionIfNeeded();
-        return accessToken != null || refreshToken != null;
+        return !isSessionDead()
+                && (accessToken != null || refreshToken != null);
     }
 
     /** True if a session is stored on disk even when it cannot be
      *  decrypted/read right now. Never a logout signal by itself. */
     public boolean hasStoredSession() {
+        if (isSessionDead()) return false;
         return hasSessionTokens()
                 || store.hasRaw("access_token", "refresh_token", "user_id");
     }
@@ -240,6 +280,10 @@ public final class FlashSupabaseClient {
             // Newer/different stored pair wins as a whole.
             accessToken = storedAccess;
             refreshToken = storedRefresh;
+            String storedDead = store.get("session_dead_fingerprint");
+            sessionDeadFingerprint = storedDead != null
+                    && storedDead.equals(fingerprint(storedRefresh))
+                    ? storedDead : null;
             userId = storedUser != null ? storedUser
                     : FlashSessionStore.jwtSubject(storedAccess);
             return;
@@ -263,13 +307,27 @@ public final class FlashSupabaseClient {
         rejectedRefreshToken = null;
         rejectedRefreshAtMs = 0;
         refreshBackoffUntilMs = 0;
+        sessionDeadFingerprint = null;
         java.util.Map<String, String> session = new java.util.LinkedHashMap<>();
         session.put("access_token", access);
         session.put("refresh_token", refresh);
         session.put("user_id", uid);
-        // Synchronous commit: rotation revokes the old refresh token
-        // server-side, so the new pair must be on disk before use.
-        store.putAll(session);
+        session.put("session_dead_fingerprint", null);
+        // Synchronous commit + read-back verify: rotation revokes the
+        // old refresh token server-side, so the new pair must be on
+        // disk before use. A silent commit/encrypt failure used to
+        // leave the previous (dead) pair behind after process death.
+        boolean saved = store.putAll(session)
+                && refresh != null && refresh.equals(store.get("refresh_token"))
+                && access != null && access.equals(store.get("access_token"));
+        if (!saved) {
+            saved = store.putAll(session)
+                    && refresh != null
+                    && refresh.equals(store.get("refresh_token"));
+            FileLog.e("FlashSupabaseClient session save verify "
+                    + (saved ? "recovered on retry" : "FAILED; "
+                    + "in-memory session kept, will retry on refresh"));
+        }
     }
 
     public synchronized void clearSession() {
@@ -277,7 +335,9 @@ public final class FlashSupabaseClient {
         rejectedRefreshToken = null;
         rejectedRefreshAtMs = 0;
         refreshBackoffUntilMs = 0;
-        store.clear("access_token", "refresh_token", "user_id");
+        sessionDeadFingerprint = null;
+        store.clear("access_token", "refresh_token", "user_id",
+                "session_dead_fingerprint");
     }
 
     /**
@@ -288,7 +348,7 @@ public final class FlashSupabaseClient {
      */
     public void ensureFreshSession() {
         reloadStoredSessionIfNeeded();
-        if (refreshToken == null) return;
+        if (refreshToken == null || isSessionDead()) return;
         if (accessToken != null
                 && FlashSessionStore.jwtSecondsLeft(accessToken) > 60) return;
         final String stale = accessToken;
@@ -658,6 +718,10 @@ public final class FlashSupabaseClient {
             }
             accessToken = storedAccess;
             refreshToken = storedRefresh;
+            String storedDead = store.get("session_dead_fingerprint");
+            sessionDeadFingerprint = storedDead != null
+                    && storedDead.equals(fingerprint(storedRefresh))
+                    ? storedDead : null;
             if (storedUser != null) userId = storedUser;
             FileLog.e("FlashSupabaseClient adopted newer stored session");
             if (accessToken != null
@@ -666,7 +730,7 @@ public final class FlashSupabaseClient {
                 return true;
             }
         }
-        if (refreshToken == null) return false;
+        if (refreshToken == null || isSessionDead()) return false;
         if (staleAccessToken != null && !staleAccessToken.equals(accessToken)
                 && accessToken != null
                 && FlashSessionStore.jwtSecondsLeft(accessToken) > 0) {
@@ -716,7 +780,14 @@ public final class FlashSupabaseClient {
             boolean rejected = banned
                     || msg.contains("invalid_grant")
                     || msg.contains("refresh_token_not_found")
-                    || msg.contains("refresh_token_already_used");
+                    || msg.contains("refresh_token_already_used")
+                    // Current GoTrue shape for a dead/rotated token:
+                    // {"error_code":"validation_failed",
+                    //  "msg":"Refresh token is not valid"} -- missing
+                    // this left the app in a dead signed-in shell.
+                    || msg.contains("Refresh token is not valid")
+                    || (msg.contains("validation_failed")
+                        && msg.contains("refresh"));
             if (rejected && usedRefreshToken.equals(refreshToken)) {
                 // A newer session may have been saved to the store
                 // while this refresh was in flight: adopt it.
@@ -730,6 +801,10 @@ public final class FlashSupabaseClient {
                     }
                     accessToken = newerAccess;
                     refreshToken = newerRefresh;
+                    String newerDead = store.get("session_dead_fingerprint");
+                    sessionDeadFingerprint = newerDead != null
+                            && newerDead.equals(fingerprint(newerRefresh))
+                            ? newerDead : null;
                     if (newerUser != null) userId = newerUser;
                     refreshBackoffUntilMs = 0;
                     FileLog.e("FlashSupabaseClient refresh rejected for "
@@ -757,8 +832,23 @@ public final class FlashSupabaseClient {
                 rejectedRefreshAtMs = System.currentTimeMillis();
                 refreshBackoffUntilMs =
                         System.currentTimeMillis() + 300_000;
-                FileLog.e("FlashSupabaseClient refresh rejected; session"
-                        + " kept (no logout), probes spaced out");
+                if (accessToken == null
+                        || FlashSessionStore.jwtSecondsLeft(accessToken) <= 0) {
+                    // No usable access token and the refresh token is
+                    // definitively dead: mark it so routing returns to
+                    // the original login in the SAME account slot.
+                    // Cached chats/messages are not wiped.
+                    sessionDeadFingerprint = fingerprint(usedRefreshToken);
+                    if (sessionDeadFingerprint != null) {
+                        store.put("session_dead_fingerprint",
+                                sessionDeadFingerprint);
+                    }
+                    FileLog.e("FlashSupabaseClient session dead; "
+                            + "original re-login required, data kept");
+                } else {
+                    FileLog.e("FlashSupabaseClient refresh rejected; "
+                            + "access token still valid, session kept");
+                }
             }
             return false;
         } catch (Exception e) {
@@ -966,6 +1056,7 @@ public final class FlashSupabaseClient {
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, false, callback);
     }
 }
+
 
 
 
