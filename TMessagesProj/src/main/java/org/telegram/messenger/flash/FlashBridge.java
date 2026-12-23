@@ -388,6 +388,14 @@ public final class FlashBridge {
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final Map<String, String> chatTypeCache =
             new java.util.concurrent.ConcurrentHashMap<>();
+    // Direct chat uuid per (me, other) pair. resolveChat used to pay a
+    // create_direct_chat/bot_open_chat RPC before EVERY private/bot
+    // send/history open, so that RPC was a per-send failure point the
+    // channel path never had. Keyed by my own uuid too, so an account
+    // switch in the same process can never reuse the old pair's chat.
+    // Invalidated when send_message answers 'chat not found'.
+    private static final Map<String, String> directChatCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private static final Set<String> seenMessageIds =
             java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     // Last truthful read markers seen per chat (dialogs/history/realtime),
@@ -6697,6 +6705,33 @@ public final class FlashBridge {
     interface ChatResolver {
         void onChat(String chatUuid, TLRPC.Peer peer);
         void onError();
+        // Send paths override this to surface the real failure
+        // (401 -> AUTH_KEY_UNREGISTERED, 429 -> FLOOD_WAIT) instead of
+        // every resolve failure reading as PEER_ID_INVALID. Other
+        // callers keep the old onError() behaviour unchanged.
+        default void onError(int code, String msg) { onError(); }
+    }
+
+    // Send-path observability: HTTP code + truncated server body for
+    // every resolve/send failure branch (previously only the generic
+    // FLASH_ERROR branch logged, so the likeliest failures -- 401 and
+    // PEER_ID_INVALID -- left no trace). Bodies are server error text,
+    // never tokens; truncated to 300 chars.
+    static void logSendError(String where, int code, String msg) {
+        String m = msg == null ? "" : msg;
+        if (m.length() > 300) m = m.substring(0, 300);
+        FileLog.e("FlashBridge " + where + " failed http=" + code + " " + m);
+    }
+
+    static void errResolve(RequestDelegate cb, int code, String msg) {
+        String m = msg == null ? "" : msg;
+        if (code == 401 || m.contains("not authenticated")) {
+            err(cb, 401, "AUTH_KEY_UNREGISTERED");
+        } else if (code == 429) {
+            err(cb, 420, "FLOOD_WAIT_60");
+        } else {
+            err(cb, 400, "PEER_ID_INVALID");
+        }
     }
 
     static void resolveChat(TLRPC.InputPeer input, ChatResolver resolver) {
@@ -6717,11 +6752,19 @@ public final class FlashBridge {
                         && me.equals(uuidForLong(input.user_id)));
         if (selfPeer) {
             if (me == null) {
-                resolver.onError();
+                logSendError("resolveChat self (no session user)", 401,
+                        "not authenticated");
+                resolver.onError(401, "not authenticated");
                 return;
             }
             TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
             peer.user_id = longId(me);
+            String selfCached = directChatCache.get(me + ":" + me);
+            if (selfCached != null) {
+                cachePeer(selfCached, "direct", peer);
+                resolver.onChat(selfCached, peer);
+                return;
+            }
             try {
                 client().rpc("create_direct_chat", new JSONObject().put("p_other", me),
                         new FlashSupabaseClient.Callback<JSONArray>() {
@@ -6730,18 +6773,26 @@ public final class FlashBridge {
                                         ? String.valueOf(rows.opt(0)).replace("\"", "") : null;
                                 if (chatUuid == null || chatUuid.isEmpty()
                                         || "null".equals(chatUuid)) {
+                                    logSendError("resolveChat self empty",
+                                            500, "empty chat uuid");
                                     resolver.onError();
                                 } else {
                                     longId(chatUuid);
+                                    directChatCache.put(me + ":" + me,
+                                            chatUuid);
                                     cachePeer(chatUuid, "direct", peer);
                                     resolver.onChat(chatUuid, peer);
                                 }
                             }
                             @Override public void onError(int code, String msg) {
-                                resolver.onError();
+                                logSendError("resolveChat create_direct_chat"
+                                        + " (self)", code, msg);
+                                resolver.onError(code, msg);
                             }
                         });
             } catch (Exception e) {
+                logSendError("resolveChat create_direct_chat (self)", -1,
+                        String.valueOf(e.getMessage()));
                 resolver.onError();
             }
             return;
@@ -6753,14 +6804,24 @@ public final class FlashBridge {
         if (input.user_id != 0) {
             String other = uuidForLong(input.user_id);
             if (other == null) {
+                logSendError("resolveChat user (no uuid mapping)", 400,
+                        "PEER_ID_INVALID user_id=" + input.user_id);
                 resolver.onError();
                 return;
             }
             TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
             peer.user_id = input.user_id;
+            String directKey = me == null ? null : me + ":" + other;
+            String directCached = directKey == null ? null
+                    : directChatCache.get(directKey);
+            if (directCached != null) {
+                cachePeer(directCached, "direct", peer);
+                resolver.onChat(directCached, peer);
+                return;
+            }
             String botUsername = botUsernameForLong(input.user_id);
             if (botUsername != null && !botUsername.isEmpty()) {
-                openBotChat(botUsername, peer, resolver);
+                openBotChat(botUsername, peer, directKey, resolver);
                 return;
             }
             try {
@@ -6772,14 +6833,32 @@ public final class FlashBridge {
                                         ? String.valueOf(rows.opt(0)).replace("\"", "") : null;
                                 if (chatUuid == null || chatUuid.isEmpty()
                                         || "null".equals(chatUuid)) {
+                                    logSendError("resolveChat direct empty",
+                                            500, "empty chat uuid");
                                     resolver.onError();
                                 } else {
                                     longId(chatUuid);
+                                    if (directKey != null) {
+                                        directChatCache.put(directKey,
+                                                chatUuid);
+                                    }
                                     cachePeer(chatUuid, "direct", peer);
                                     resolver.onChat(chatUuid, peer);
                                 }
                             }
                             @Override public void onError(int code, String msg) {
+                                logSendError("resolveChat create_direct_chat",
+                                        code, msg);
+                                if (code == 401 || code == 429
+                                        || code == -1) {
+                                    // Auth/rate/transport failure is not
+                                    // "this peer is a bot": surface it
+                                    // (retries already ran in the client)
+                                    // instead of masking it behind the
+                                    // bots lookup + PEER_ID_INVALID.
+                                    resolver.onError(code, msg);
+                                    return;
+                                }
                                 // Not a profile: may be a bot peer seen
                                 // before the username cache existed.
                                 client().select("bots",
@@ -6790,33 +6869,45 @@ public final class FlashBridge {
                                                         ? bots.optJSONObject(0) : null;
                                                 String name = bot == null ? ""
                                                         : bot.optString("username", "");
-                                                if (name.isEmpty()) resolver.onError();
-                                                else {
+                                                if (name.isEmpty()) {
+                                                    resolver.onError(code, msg);
+                                                } else {
                                                     rememberBot(other, name);
-                                                    openBotChat(name, peer, resolver);
+                                                    openBotChat(name, peer,
+                                                            directKey, resolver);
                                                 }
                                             }
                                             @Override public void onError(int c, String m) {
-                                                resolver.onError();
+                                                logSendError("resolveChat"
+                                                        + " select bots", c, m);
+                                                resolver.onError(c, m);
                                             }
                                         });
                             }
                         });
             } catch (Exception e) {
+                logSendError("resolveChat create_direct_chat", -1,
+                        String.valueOf(e.getMessage()));
                 resolver.onError();
             }
         } else if (input.chat_id != 0) {
             String chatUuid = uuidForLong(input.chat_id);
             TLRPC.TL_peerChat peer = new TLRPC.TL_peerChat();
             peer.chat_id = input.chat_id;
-            if (chatUuid == null) resolver.onError();
-            else resolveGroupPeer(chatUuid, peer, "group", resolver);
+            if (chatUuid == null) {
+                logSendError("resolveChat group (no uuid mapping)", 400,
+                        "PEER_ID_INVALID chat_id=" + input.chat_id);
+                resolver.onError();
+            } else resolveGroupPeer(chatUuid, peer, "group", resolver);
         } else if (input.channel_id != 0) {
             String chatUuid = uuidForLong(input.channel_id);
             TLRPC.TL_peerChannel peer = new TLRPC.TL_peerChannel();
             peer.channel_id = input.channel_id;
-            if (chatUuid == null) resolver.onError();
-            else resolveGroupPeer(chatUuid, peer, "channel", resolver);
+            if (chatUuid == null) {
+                logSendError("resolveChat channel (no uuid mapping)", 400,
+                        "PEER_ID_INVALID channel_id=" + input.channel_id);
+                resolver.onError();
+            } else resolveGroupPeer(chatUuid, peer, "channel", resolver);
         } else {
             resolver.onError();
         }
@@ -6854,6 +6945,8 @@ public final class FlashBridge {
                         resolver.onChat(chatUuid, peer);
                     }
                     @Override public void onError(int code, String msg) {
+                        logSendError("resolveGroupPeer select chats", code,
+                                msg);
                         cachePeer(chatUuid, fallbackType, peer);
                         resolver.onChat(chatUuid, peer);
                     }
@@ -6861,7 +6954,7 @@ public final class FlashBridge {
     }
 
     private static void openBotChat(String botUsername, TLRPC.TL_peerUser peer,
-                                    ChatResolver resolver) {
+                                    String directKey, ChatResolver resolver) {
         try {
             client().rpc("bot_open_chat",
                     new JSONObject().put("p_bot_username", botUsername),
@@ -6872,18 +6965,27 @@ public final class FlashBridge {
                             String chatUuid = row == null ? ""
                                     : row.optString("chat_id", "");
                             if (chatUuid.isEmpty()) {
+                                logSendError("resolveChat bot empty", 500,
+                                        "empty chat uuid");
                                 resolver.onError();
                             } else {
                                 longId(chatUuid);
+                                if (directKey != null) {
+                                    directChatCache.put(directKey, chatUuid);
+                                }
                                 cachePeer(chatUuid, "direct", peer);
                                 resolver.onChat(chatUuid, peer);
                             }
                         }
                         @Override public void onError(int code, String msg) {
-                            resolver.onError();
+                            logSendError("resolveChat bot_open_chat", code,
+                                    msg);
+                            resolver.onError(code, msg);
                         }
                     });
         } catch (Exception e) {
+            logSendError("resolveChat bot_open_chat", -1,
+                    String.valueOf(e.getMessage()));
             resolver.onError();
         }
     }
@@ -11178,6 +11280,9 @@ public final class FlashBridge {
                 });
             }
             @Override public void onError() { err(cb, 400, "PEER_ID_INVALID"); }
+            @Override public void onError(int code, String msg) {
+                errResolve(cb, code, msg);
+            }
         });
     }
 
@@ -11228,6 +11333,7 @@ public final class FlashBridge {
                             groupedId, randomId, effect, cb);
                 }
                 @Override public void onError(int code, String msg) {
+                    logSendError("sendToChat reply resolve", code, msg);
                     err(cb, 500, "FLASH_ERROR");
                 }
             });
@@ -11577,6 +11683,9 @@ public final class FlashBridge {
                         }
                         @Override public void onError(int code, String msg) {
                             String m = msg == null ? "" : msg;
+                            // Every branch logs now, not only generic:
+                            // a red send error must say why in FileLog.
+                            logSendError("send_message", code, m);
                             if (extended && (code == 404
                                     || m.contains("PGRST202")
                                     || m.contains("messages_kind_check")
@@ -11654,15 +11763,25 @@ public final class FlashBridge {
                                     || m.contains("banned")) {
                                 err(cb, 403, "CHAT_WRITE_FORBIDDEN");
                             } else if (m.contains("chat not found")) {
+                                // Stale cached direct chat: drop it so
+                                // the user's retry re-resolves fresh.
+                                directChatCache.values().removeAll(
+                                        java.util.Collections.singleton(
+                                                chatUuid));
                                 err(cb, 400, "PEER_ID_INVALID");
+                            } else if (code == 429) {
+                                // Rate limited after client retries:
+                                // original FLOOD_WAIT surface, not a
+                                // generic error.
+                                err(cb, 420, "FLOOD_WAIT_60");
                             } else {
-                                FileLog.e("FlashBridge send failed http="
-                                        + code + " " + m);
                                 err(cb, 500, "FLASH_ERROR");
                             }
                         }
                     });
         } catch (Exception e) {
+            logSendError("send_message build", -1,
+                    String.valueOf(e.getMessage()));
             err(cb, 500, "FLASH_ERROR");
         }
     }
@@ -12919,6 +13038,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

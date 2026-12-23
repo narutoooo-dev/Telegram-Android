@@ -4776,6 +4776,9 @@ final class FlashChats {
             @Override public void onError() {
                 FlashBridge.err(cb, 400, "PEER_ID_INVALID");
             }
+            @Override public void onError(int code, String msg) {
+                FlashBridge.errResolve(cb, code, msg);
+            }
         });
     }
 
@@ -7325,4 +7328,5 @@ final class FlashChats {
                 });
     }
 }
+
 
