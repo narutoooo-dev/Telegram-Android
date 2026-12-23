@@ -4760,6 +4760,9 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                             imageView.drawable.setColorFilter(premiumStarColorFilter);
                         } else {
                             imageReceiver = imageView.imageReceiver;
+                            if (imageReceiver == null) {
+                                continue;
+                            }
                             imageReceiver.setAlpha(alpha);
                         }
                         if (imageReceiver == null) {
@@ -6532,3 +6535,4 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
         return UserConfig.getInstance(currentAccount).getClientUserId();
     }
 }
+

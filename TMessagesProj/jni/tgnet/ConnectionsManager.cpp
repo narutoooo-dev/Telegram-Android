@@ -3224,7 +3224,10 @@ void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t 
 
 Datacenter *ConnectionsManager::getDatacenterWithId(uint32_t datacenterId) {
     if (datacenterId == DEFAULT_DATACENTER_ID) {
-        return datacenters[currentDatacenterId];
+        // Flash server: no Telegram datacenters are registered, so the current
+        // id may be absent. Never use operator[] here: it would insert a null
+        // Datacenter* that later network loops dereference (SIGSEGV).
+        datacenterId = currentDatacenterId;
     }
     auto iter = datacenters.find(datacenterId);
     return iter != datacenters.end() ? iter->second : nullptr;
@@ -4162,3 +4165,4 @@ void ConnectionsManager::reconnect(int32_t dcId, int32_t connectionType) {
 }
 
 #endif
+

@@ -1264,7 +1264,10 @@ public class ReactionsLayoutInBubble {
 
         private void drawImage(Canvas canvas, Rect bounds, float alpha) {
             ImageReceiver imageReceiver = animatedEmojiDrawable != null && animatedEmojiDrawable.getImageReceiver() != null ? animatedEmojiDrawable.getImageReceiver() : this.imageReceiver;
-            if (imageReceiver != null && bounds != null) {
+            if (imageReceiver == null) {
+                return;
+            }
+            if (bounds != null) {
                 imageReceiver.setImageCoords(bounds);
             }
             if (animatedEmojiDrawable != null && animatedEmojiDrawableColor != lastDrawnTextColor) {
@@ -1905,3 +1908,4 @@ public class ReactionsLayoutInBubble {
         path.close();
     }
 }
+

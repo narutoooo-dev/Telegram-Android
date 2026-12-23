@@ -176,18 +176,25 @@ public class RLottieImageView extends ImageView {
                     getBounds().centerX() + AndroidUtilities.dp(w) / 2,
                     getBounds().centerY() + AndroidUtilities.dp(h) / 2
                 );
+                if (imageReceiver == null) {
+                    return;
+                }
                 imageReceiver.setImageCoords(AndroidUtilities.rectTmp2);
                 imageReceiver.draw(canvas);
             }
 
             @Override
             public void setAlpha(int alpha) {
-                imageReceiver.setAlpha(alpha / 255f);
+                if (imageReceiver != null) {
+                    imageReceiver.setAlpha(alpha / 255f);
+                }
             }
 
             @Override
             public void setColorFilter(@Nullable ColorFilter colorFilter) {
-                imageReceiver.setColorFilter(colorFilter);
+                if (imageReceiver != null) {
+                    imageReceiver.setColorFilter(colorFilter);
+                }
             }
 
             @Override
@@ -309,3 +316,4 @@ public class RLottieImageView extends ImageView {
         return drawable;
     }
 }
+
