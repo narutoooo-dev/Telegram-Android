@@ -2491,8 +2491,14 @@ final class FlashThemes {
                 json.optInt("fourth_background_color", 0x88B884)};
         boolean photoNoColors = media != null && colors[0] == 0
                 && colors[1] == 0 && colors[2] == 0 && colors[3] == 0;
+        if (photoNoColors) {
+            // Uploaded photo with no captured colors: fall back to the
+            // default gradient, never explicit black, when the document
+            // download fails (offline/dead session).
+            colors = new int[]{0xDBDDBB, 0x6BA587, 0xD5D88D, 0x88B884};
+        }
         wallpaper.settings = wallpaperSettings(
-                photoNoColors ? null : colors,
+                colors,
                 json.optInt("rotation", 45), json.optString("emoticon", null));
         wallpaper.settings.intensity = json.optInt("intensity", 0);
         if (wallpaper.settings.intensity != 0) wallpaper.settings.flags |= 1 << 3;
@@ -4353,6 +4359,7 @@ final class FlashThemes {
         });
     }
 }
+
 
 
 
