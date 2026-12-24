@@ -1,5 +1,8 @@
 package org.telegram.messenger.flash;
 
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -38,6 +41,7 @@ public final class FlashConnection {
     private static volatile boolean realtimeOpen;
     private static volatile int publishedState = -1;
     private static volatile boolean timerStarted;
+    private static volatile boolean networkCallbackRegistered;
 
     private FlashConnection() {}
 
@@ -67,6 +71,7 @@ public final class FlashConnection {
     public static void refresh() {
         try {
             ensureTimer();
+            ensureNetworkCallback();
             publish();
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
@@ -107,6 +112,55 @@ public final class FlashConnection {
         }
     }
 
+    // React the moment Android says a network appeared/disappeared:
+    // publish the truthful header immediately and, on return, kick
+    // the throttled foreground resync (realtime reconnect + dialogs)
+    // instead of waiting for the 15 s timer or a manual re-entry
+    // ("مش راضي يتعرف ان في نت", 2026-12-24).
+    private static void ensureNetworkCallback() {
+        if (networkCallbackRegistered) return;
+        networkCallbackRegistered = true;
+        try {
+            Context context = ApplicationLoader.applicationContext;
+            if (context == null) {
+                networkCallbackRegistered = false;
+                return;
+            }
+            ConnectivityManager cm = (ConnectivityManager)
+                    context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                networkCallbackRegistered = false;
+                return;
+            }
+            cm.registerDefaultNetworkCallback(
+                    new ConnectivityManager.NetworkCallback() {
+                        @Override public void onAvailable(Network network) {
+                            publish();
+                            try {
+                                FlashBridge.startupSync();
+                            } catch (Throwable e) {
+                                if (e instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) e;
+                                }
+                            }
+                        }
+                        @Override public void onLost(Network network) {
+                            publish();
+                        }
+                        @Override public void onCapabilitiesChanged(
+                                Network network,
+                                android.net.NetworkCapabilities caps) {
+                            publish();
+                        }
+                    });
+        } catch (Throwable e) {
+            networkCallbackRegistered = false;
+            if (e instanceof VirtualMachineError) {
+                throw (VirtualMachineError) e;
+            }
+        }
+    }
+
     // Staleness (Connected -> Connecting when Realtime is down and HTTP
     // goes quiet, WaitingForNetwork on network loss) needs a clock, not
     // just request events: re-evaluate every 15 s. publish() is a no-op
@@ -123,4 +177,5 @@ public final class FlashConnection {
         }, 15_000);
     }
 }
+
 

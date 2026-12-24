@@ -794,9 +794,46 @@ public final class FlashFiles {
                         + (publicBucket ? "/object/public/"
                                         : "/object/authenticated/")
                         + bucket + "/" + path;
-                byte[] bytes = FlashBridge.client().rawBytes("GET", url, null, null,
-                        !external && !publicBucket,
-                        external ? null : "bytes=" + offset + "-" + end);
+                byte[] bytes;
+                if (!external && limit >= 262144
+                        && FlashBridge.viewerIsPremium()) {
+                    // Premium double: two parallel sub-range
+                    // connections for the same chunk. Free keeps
+                    // the single full-speed range below; nothing
+                    // is throttled for anyone.
+                    long mid = offset + limit / 2;
+                    final byte[][] halves = new byte[2][];
+                    final Exception[] failure = new Exception[1];
+                    Thread second = new Thread(() -> {
+                        try {
+                            halves[1] = FlashBridge.client().rawBytes(
+                                    "GET", url, null, null,
+                                    !publicBucket,
+                                    "bytes=" + mid + "-" + end);
+                        } catch (Exception e) {
+                            failure[0] = e;
+                        }
+                    }, "flash-premium-download");
+                    second.start();
+                    halves[0] = FlashBridge.client().rawBytes(
+                            "GET", url, null, null, !publicBucket,
+                            "bytes=" + offset + "-" + (mid - 1));
+                    second.join();
+                    if (failure[0] != null) throw failure[0];
+                    if (halves[0] == null || halves[1] == null) {
+                        throw new java.io.IOException(
+                                "premium parallel download incomplete");
+                    }
+                    bytes = new byte[halves[0].length + halves[1].length];
+                    System.arraycopy(halves[0], 0, bytes, 0,
+                            halves[0].length);
+                    System.arraycopy(halves[1], 0, bytes,
+                            halves[0].length, halves[1].length);
+                } else {
+                    bytes = FlashBridge.client().rawBytes("GET", url, null, null,
+                            !external && !publicBucket,
+                            external ? null : "bytes=" + offset + "-" + end);
+                }
                 if (external && offset > 0) {
                     // External GIF host may ignore Range; slice locally so
                     // upload.getFile offsets stay truthful.
@@ -842,6 +879,7 @@ public final class FlashFiles {
         });
     }
 }
+
 
 
 

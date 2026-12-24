@@ -595,6 +595,19 @@ public final class FlashSupabaseClient {
                         || FlashSessionStore.jwtSecondsLeft(accessToken) <= 60)) {
                     boolean stillValid = accessToken != null
                             && FlashSessionStore.jwtSecondsLeft(accessToken) > 0;
+                    boolean readRpc = "flash_bootstrap".equals(label)
+                            || "get_dialogs_full".equals(label)
+                            || "flash_chat_history".equals(label)
+                            || "flash_history_page".equals(label);
+                    if (stillValid && readRpc) {
+                        // Paint first: a still-valid token serves
+                        // this read now; renewal runs in parallel
+                        // instead of serialising cold start behind
+                        // a refresh round trip (slow Connecting /
+                        // skeleton on reopen, 2026-12-24). A 401
+                        // still refreshes and retries once below.
+                        ensureFreshSession();
+                    } else {
                     refreshOnce(accessToken, !stillValid);
                     if (accessToken == null && refreshToken == null) {
                         safeError(effectiveCallback, 401,
@@ -615,6 +628,7 @@ public final class FlashSupabaseClient {
                                     "not authenticated");
                         }
                         return;
+                    }
                     }
                 }
             }

@@ -280,6 +280,29 @@ public final class FlashBridge {
         return viewerIsOwner;
     }
 
+    /** Server-verified Premium (or owner) for download parallelism:
+     *  free downloads run at full normal speed, Premium fetches each
+     *  range with two parallel connections (double). Cached per uid
+     *  so cold start keeps it; refreshed from every self profile. */
+    static boolean viewerIsPremium() {
+        if (viewerIsOwner()) return true;
+        String me = client().getUserId();
+        if (me == null) return false;
+        JSONObject profile = selfProfile;
+        if (profile != null && me.equals(profile.optString("id"))
+                && profile.has("is_premium")) {
+            boolean premium = profile.optBoolean("is_premium", false);
+            String until = profile.optString("premium_until", "");
+            if (premium && until != null && !until.isEmpty()
+                    && !"null".equals(until)) {
+                premium = epochSeconds(until)
+                        > System.currentTimeMillis() / 1000;
+            }
+            return premium;
+        }
+        return idMapBool("premium_" + me, false);
+    }
+
     static void rememberViewerRole(JSONObject profile) {
         if (profile == null) return;
         String me = client().getUserId();
@@ -310,6 +333,16 @@ public final class FlashBridge {
         try {
             SharedPreferences.Editor editor = idMap().edit()
                     .putBoolean("role_owner_" + me, viewerIsOwner);
+            if (profile.has("is_premium")) {
+                boolean premium = profile.optBoolean("is_premium", false);
+                String until = profile.optString("premium_until", "");
+                if (premium && until != null && !until.isEmpty()
+                        && !"null".equals(until)) {
+                    premium = epochSeconds(until)
+                            > System.currentTimeMillis() / 1000;
+                }
+                editor.putBoolean("premium_" + me, premium);
+            }
             // Durable identity cache for cold start / in-place
             // update: the full safe profile row, keyed by uid so an
             // account switch can never inherit it.

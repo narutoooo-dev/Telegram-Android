@@ -650,12 +650,13 @@ public final class FlashCrashDiag {
     private static boolean isSystemChurn(
             android.app.ApplicationExitInfo e) {
         if (Build.VERSION.SDK_INT < 30) return false;
-        Context c = ctx();
-        String proc = e.getProcessName();
-        if (c != null && proc != null
-                && proc.equals(c.getPackageName())) {
-            return false;
-        }
+        // LOW_MEMORY and SIGKILL are the system reclaiming a
+        // process, main process included (device report
+        // 2026-12-24: LOW_MEMORY, prev stage stable, shown as a
+        // crash dialog). That is normal Android behaviour on
+        // low-RAM devices, not a user crash: log only, never a
+        // dialog/upload. CRASH / CRASH_NATIVE / ANR /
+        // INITIALIZATION_FAILURE are never churn and still show.
         int reason = e.getReason();
         return reason == android.app.ApplicationExitInfo.REASON_LOW_MEMORY
                 || (reason == android.app.ApplicationExitInfo.REASON_SIGNALED
