@@ -955,14 +955,16 @@ final class FlashChats {
         if (request instanceof TLRPC.TL_messages_search) {
             TLRPC.TL_messages_search req = (TLRPC.TL_messages_search) request;
             searchMessages(req.peer, req.q, req.limit, req.top_msg_id,
-                    req.filter, req.offset_id, cb);
+                    req.filter, req.offset_id, req.add_offset,
+                    req.max_id, req.min_id, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_messages_searchGlobal) {
             TLRPC.TL_messages_searchGlobal req =
                     (TLRPC.TL_messages_searchGlobal) request;
             searchMessages(null, req.q, req.limit, 0, req.filter,
-                    req.offset_id, cb);
+                    req.offset_id, req.add_offset, req.max_id,
+                    req.min_id, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getMessages) {
@@ -4861,7 +4863,9 @@ final class FlashChats {
     private static void searchMessages(TLRPC.InputPeer peer, String query,
                                        int limit, int topMsgId,
                                        TLRPC.MessagesFilter filter,
-                                       int offsetId, RequestDelegate cb) {
+                                       int offsetId, int addOffset,
+                                       int maxId, int minId,
+                                       RequestDelegate cb) {
         String q = query == null ? "" : query.trim();
         boolean filtered = filter != null
                 && !(filter instanceof TLRPC.TL_inputMessagesFilterEmpty);
@@ -4884,7 +4888,7 @@ final class FlashChats {
                 @Override public void onChat(String chatId,
                                              TLRPC.Peer peerTl) {
                     searchMessagesIn(chatId, q, limit, topMsgId, filter,
-                            offsetId, cb);
+                            offsetId, addOffset, maxId, minId, cb);
                 }
                 @Override public void onError() {
                     FlashBridge.ok(cb, new TLRPC.TL_messages_messages());
@@ -4892,7 +4896,8 @@ final class FlashChats {
             });
             return;
         }
-        searchMessagesIn(null, q, limit, 0, filter, offsetId, cb);
+        searchMessagesIn(null, q, limit, 0, filter, offsetId,
+                addOffset, maxId, minId, cb);
     }
 
     /**
@@ -5026,7 +5031,9 @@ final class FlashChats {
     private static void searchMessagesIn(String chatId, String q, int limit,
                                          int topMsgId,
                                          TLRPC.MessagesFilter filter,
-                                         int offsetId, RequestDelegate cb) {
+                                         int offsetId, int addOffset,
+                                         int maxId, int minId,
+                                         RequestDelegate cb) {
         if (filter instanceof TLRPC.TL_inputMessagesFilterPinned) {
             searchPinnedMessages(chatId, limit, offsetId, cb);
             return;
@@ -5055,14 +5062,21 @@ final class FlashChats {
         } else {
             textFilter = "text=ilike.*" + FlashExtra.encode(like) + "*&";
         }
+        boolean newerSide = offsetId > 0 && addOffset < 0;
         String base = textFilter
                 + (chatId == null ? "" : "chat_id=eq." + chatId + "&")
                 + (topMsgId == 0 ? "" : "topic_seq=eq." + topMsgId + "&")
-                + (offsetId > 0 ? "seq=lt." + offsetId + "&" : "")
+                + (offsetId > 0
+                        ? (newerSide ? "seq=gt." : "seq=lt.")
+                                + offsetId + "&" : "")
+                + (maxId > 0 ? "seq=lte." + maxId + "&" : "")
+                + (minId > 0 ? "seq=gte." + minId + "&" : "")
                 + "deleted_at=is.null"
                 + searchKindFilter(filter)
                 + "&select=*&limit="
-                + (limit > 0 ? Math.min(limit, 100) : 50);
+                + (limit > 0 ? Math.min(limit, 100) : 50)
+                + (!newerSide && addOffset > 0
+                        ? "&offset=" + addOffset : "");
         // Media total in parallel with the page (was chained).
         String countKey = mediaCountKey(filter);
         final boolean wantTotal = chatId != null && q.isEmpty()
@@ -5090,7 +5104,8 @@ final class FlashChats {
                 join.run();
             });
         }
-        FlashBridge.client().select("messages", base + "&order=seq.desc",
+        FlashBridge.client().select("messages",
+                base + (newerSide ? "&order=seq.asc" : "&order=seq.desc"),
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         rowsHolder[0] = rows;
@@ -7340,6 +7355,7 @@ final class FlashChats {
                 });
     }
 }
+
 
 
 
