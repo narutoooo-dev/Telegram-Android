@@ -1670,31 +1670,9 @@ final class FlashBusiness {
                 json.put("birthday_suggestions", suggestions);
             }, () -> FlashBridge.ok(cb, new TLRPC.TL_updates()), cb);
         }
-        if (request instanceof TLRPC.TL_account_saveMusic) {
-            Object id = field(request, "id");
-            Object unsave = field(request, "unsave");
-            long docId = 0;
-            if (id instanceof Number) docId = ((Number) id).longValue();
-            else if (id != null) {
-                Object doc = field(id, "id");
-                if (doc instanceof Number) docId = ((Number) doc).longValue();
-            }
-            final long finalDocId = docId;
-            final boolean remove = Boolean.TRUE.equals(unsave);
-            return jsonSetting("settings", json -> {
-                JSONArray saved = json.optJSONArray("saved_music_ids");
-                JSONArray next = new JSONArray();
-                if (saved != null) {
-                    for (int i = 0; i < saved.length(); i++) {
-                        if (saved.optLong(i) != finalDocId) {
-                            next.put(saved.optLong(i));
-                        }
-                    }
-                }
-                if (!remove && finalDocId != 0) next.put(finalDocId);
-                json.put("saved_music_ids", next);
-            }, () -> FlashBridge.ok(cb, new TLRPC.TL_updates()), cb);
-        }
+        // TL_account_saveMusic is handled by FlashChats against the
+        // saved_music table (profile music). An ids-only JSON branch
+        // here intercepted it first, so profile music never saved.
         if (request instanceof TL_account.getSavedMusicIds) {
             FlashExtra.getSettings("settings", json -> {
                 TL_account.TL_savedMusicIds res =
@@ -1880,6 +1858,7 @@ final class FlashBusiness {
         return lang;
     }
 }
+
 
 
 

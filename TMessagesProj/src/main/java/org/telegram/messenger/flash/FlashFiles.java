@@ -834,6 +834,20 @@ public final class FlashFiles {
                             !external && !publicBucket,
                             external ? null : "bytes=" + offset + "-" + end);
                 }
+                if (!external && bytes.length > Math.max(1, limit)) {
+                    // A 200 full-file answer to a Range request must
+                    // never be handed to FileLoader as if it were
+                    // the requested chunk: it writes at offset and
+                    // corrupts playback (position jumps randomly).
+                    int lim = Math.max(1, limit);
+                    if (bytes.length >= offset + lim) {
+                        bytes = java.util.Arrays.copyOfRange(bytes,
+                                (int) offset, (int) offset + lim);
+                    } else {
+                        bytes = java.util.Arrays.copyOfRange(bytes,
+                                0, Math.min(lim, bytes.length));
+                    }
+                }
                 if (external && offset > 0) {
                     // External GIF host may ignore Range; slice locally so
                     // upload.getFile offsets stay truthful.
