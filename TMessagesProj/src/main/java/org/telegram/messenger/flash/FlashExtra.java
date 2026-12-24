@@ -2210,6 +2210,128 @@ final class FlashExtra {
             FlashBridge.err(cb, 400, "USERNAME_NOT_OCCUPIED");
             return;
         }
+        // Server resolve first: it covers primary + additional +
+        // 3-character premium usernames, channels/groups and bots
+        // in one answer. The old client chain only matched
+        // profiles.username, so @flash/@official (additional) and
+        // short premium names said "no account with this username"
+        // even though the link preview was correct (2026-12-24).
+        try {
+            FlashBridge.client().rpc("resolve_username",
+                    new JSONObject().put("p_username", name),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject r = null;
+                            try {
+                                Object v = rows.length() > 0
+                                        ? rows.opt(0) : null;
+                                if (v instanceof JSONObject) {
+                                    r = (JSONObject) v;
+                                } else if (v instanceof String) {
+                                    r = new JSONObject((String) v);
+                                }
+                            } catch (Exception ignored) {}
+                            String type = r == null ? null
+                                    : r.optString("type", null);
+                            String id = r == null ? null
+                                    : r.optString("id", null);
+                            if (type == null || id == null
+                                    || id.isEmpty() || "null".equals(id)) {
+                                resolveUsernameLegacy(name, cb);
+                                return;
+                            }
+                            if ("chat".equals(type)) {
+                                FlashBridge.client().select("chats",
+                                        "id=eq." + encode(id)
+                                                + "&select=*",
+                                        new FlashSupabaseClient
+                                                .Callback<JSONArray>() {
+                                            @Override public void onSuccess(
+                                                    JSONArray chats) {
+                                                JSONObject chat =
+                                                        chats.length() > 0
+                                                        ? chats.optJSONObject(0)
+                                                        : null;
+                                                if (chat == null) {
+                                                    resolveUsernameLegacy(
+                                                            name, cb);
+                                                    return;
+                                                }
+                                                TLRPC.TL_contacts_resolvedPeer
+                                                        res = new TLRPC
+                                                        .TL_contacts_resolvedPeer();
+                                                res.peer = FlashBridge.peerFor(
+                                                        chat.optString(
+                                                                "type",
+                                                                "group"),
+                                                        chat.optString("id"),
+                                                        null);
+                                                res.chats.add(
+                                                        FlashBridge.toChat(
+                                                                chat, 0));
+                                                FlashBridge.ok(cb, res);
+                                            }
+                                            @Override public void onError(
+                                                    int code, String msg) {
+                                                resolveUsernameLegacy(
+                                                        name, cb);
+                                            }
+                                        });
+                                return;
+                            }
+                            // user (incl. bots stored as profiles)
+                            FlashBridge.client().select("profiles",
+                                    "id=eq." + encode(id) + "&select="
+                                            + FlashBridge.PROFILE_SELECT,
+                                    new FlashSupabaseClient
+                                            .Callback<JSONArray>() {
+                                        @Override public void onSuccess(
+                                                JSONArray rows2) {
+                                            JSONObject profile =
+                                                    rows2.length() > 0
+                                                    ? rows2.optJSONObject(0)
+                                                    : null;
+                                            if (profile == null) {
+                                                resolveUsernameLegacy(
+                                                        name, cb);
+                                                return;
+                                            }
+                                            TLRPC.TL_contacts_resolvedPeer
+                                                    res = new TLRPC
+                                                    .TL_contacts_resolvedPeer();
+                                            TLRPC.TL_peerUser peer =
+                                                    new TLRPC.TL_peerUser();
+                                            peer.user_id = FlashBridge
+                                                    .longId(profile
+                                                            .optString("id"));
+                                            res.peer = peer;
+                                            res.users.add(FlashBridge.toUser(
+                                                    profile,
+                                                    profile.optString("id")
+                                                            .equals(FlashBridge
+                                                                    .client()
+                                                                    .getUserId())));
+                                            FlashBridge.ok(cb, res);
+                                        }
+                                        @Override public void onError(
+                                                int code, String msg) {
+                                            resolveUsernameLegacy(name, cb);
+                                        }
+                                    });
+                        }
+                        @Override public void onError(int code, String msg) {
+                            resolveUsernameLegacy(name, cb);
+                        }
+                    });
+            return;
+        } catch (Exception e) {
+            // fall through to the legacy chain
+        }
+        resolveUsernameLegacy(name, cb);
+    }
+
+    private static void resolveUsernameLegacy(String name,
+            RequestDelegate cb) {
         FlashBridge.client().select("profiles",
                 "username=eq." + encode(name) + "&select=" + FlashBridge.PROFILE_SELECT,
                 new FlashSupabaseClient.Callback<JSONArray>() {
