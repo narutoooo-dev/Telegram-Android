@@ -2000,6 +2000,126 @@ public final class FlashBridge {
         return uuid;
     }
 
+
+    /**
+     * Saved Messages Tags, exactly the original surface
+     * (2026-12-24): the original screens render the tag bar, the
+     * preset emoji list with Premium locks, filtering by tag and
+     * tag naming; they only need messages.getSavedReactionTags /
+     * messages.updateSavedReactionTag answered from Naruto's
+     * server. Tags ARE the emoji reactions on Saved Messages
+     * (counts come from message_reactions in the self chat);
+     * naming a tag is Premium in the original and is enforced
+     * server-side in flash_update_saved_tag, so a free account
+     * keeps the preset tags and sees the locks, while Premium /
+     * the owner can name and use them all. Reflection keeps this
+     * compiling against the generated TL classes without a
+     * hand-copied schema. No new screens, no substitute emoji.
+     */
+    private static boolean handleSavedTags(TLObject object,
+                                           RequestDelegate cb) {
+        String name = object.getClass().getSimpleName();
+        if ("TL_messages_getSavedReactionTags".equals(name)) {
+            client().rpc("flash_saved_tags", new JSONObject(),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    try {
+                        JSONArray tags = rows != null && rows.length() > 0
+                                && rows.optJSONArray(0) != null
+                                ? rows.optJSONArray(0) : new JSONArray();
+                        Class<?> resCls = Class.forName(
+                                "org.telegram.tgnet.TLRPC$"
+                                + "TL_messages_savedReactionTags");
+                        TLObject res = (TLObject) resCls
+                                .getDeclaredConstructor().newInstance();
+                        @SuppressWarnings("unchecked")
+                        java.util.ArrayList<Object> list =
+                                (java.util.ArrayList<Object>) resCls
+                                        .getField("tags").get(res);
+                        Class<?> tagCls = Class.forName(
+                                "org.telegram.tgnet.TLRPC$"
+                                + "TL_messages_savedReactionTag");
+                        long hash = 0;
+                        for (int i = 0; i < tags.length(); i++) {
+                            JSONObject row = tags.optJSONObject(i);
+                            if (row == null) continue;
+                            Object tag = tagCls.getDeclaredConstructor()
+                                    .newInstance();
+                            tagCls.getField("reaction").set(tag,
+                                    reactionOf(row.optString("emoji", "")));
+                            String title = cleanText(
+                                    row.optString("title", null));
+                            if (title != null) {
+                                try {
+                                    tagCls.getField("title").set(tag, title);
+                                } catch (NoSuchFieldException ignored) {}
+                                try {
+                                    java.lang.reflect.Field flags =
+                                            tagCls.getField("flags");
+                                    flags.setInt(tag, flags.getInt(tag) | 1);
+                                } catch (NoSuchFieldException ignored) {}
+                            }
+                            tagCls.getField("count").setInt(tag,
+                                    row.optInt("count", 0));
+                            list.add(tag);
+                            hash = hash * 31 + row.optString("emoji", "")
+                                    .hashCode() + row.optInt("count", 0);
+                        }
+                        try {
+                            resCls.getField("hash").setLong(res, hash);
+                        } catch (NoSuchFieldException ignored) {}
+                        ok(cb, res);
+                    } catch (Throwable e) {
+                        if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+                        FileLog.e(e);
+                        errSilent(cb, "FLASH_ERROR");
+                    }
+                }
+                @Override public void onError(int code, String msg) {
+                    errSilent(cb, "FLASH_ERROR");
+                }
+            });
+            return true;
+        }
+        if ("TL_messages_updateSavedReactionTag".equals(name)) {
+            try {
+                Object reaction = object.getClass()
+                        .getField("reaction").get(object);
+                String emoji = reaction instanceof TLRPC.Reaction
+                        ? storedKeyOf((TLRPC.Reaction) reaction) : "";
+                String title = null;
+                try {
+                    Object t = object.getClass().getField("title")
+                            .get(object);
+                    title = t == null ? null : String.valueOf(t);
+                } catch (NoSuchFieldException ignored) {}
+                JSONObject args = new JSONObject()
+                        .put("p_emoji", emoji)
+                        .put("p_title", title == null
+                                ? JSONObject.NULL : title);
+                client().rpc("flash_update_saved_tag", args,
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        ok(cb, new TLRPC.TL_boolTrue());
+                    }
+                    @Override public void onError(int code, String msg) {
+                        if (msg != null && msg.contains("PREMIUM_REQUIRED")) {
+                            err(cb, 403, "PREMIUM_REQUIRED");
+                        } else {
+                            errSilent(cb, "FLASH_ERROR");
+                        }
+                    }
+                });
+            } catch (Throwable e) {
+                if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+                FileLog.e(e);
+                errSilent(cb, "FLASH_ERROR");
+            }
+            return true;
+        }
+        return false;
+    }
+
     static void ok(RequestDelegate cb, TLObject res) {
         if (cb == null) return;
         sanitizeIdentityResult(res);
@@ -2722,6 +2842,8 @@ public final class FlashBridge {
             } else if (FlashUnwired.handle(object, cb)) {
                 // audit-wired reachable controls (drafts/folders/
                 // blocks/support/post-link/inactive/top-peers)
+            } else if (handleSavedTags(object, cb)) {
+                // Saved Messages tags (original bar/filter/naming)
             } else if (FlashStories.handle(object, cb)) {
                 // original Stories UI
             } else if (FlashCommunities.handle(object, cb)) {
