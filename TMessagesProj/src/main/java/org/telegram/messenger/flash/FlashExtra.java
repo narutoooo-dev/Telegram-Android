@@ -1355,7 +1355,14 @@ final class FlashExtra {
                             TLRPC.TL_users_userFull res = new TLRPC.TL_users_userFull();
                             TLRPC.TL_userFull full = new TLRPC.TL_userFull();
                             full.id = FlashBridge.longId(userId);
-                            full.about = FlashBridge.scamAbout(
+                            // Frozen account (original appearance):
+                            // the bio line is exactly the original
+                            // frozen notice, whatever the stored
+                            // bio says; it returns on unfreeze.
+                            full.about = !self
+                                    && profile.optBoolean("is_frozen", false)
+                                    ? "\u2744 The account was frozen"
+                                    : FlashBridge.scamAbout(
                                     profile.optBoolean("is_scam", false),
                                     profile.optBoolean("is_fake", false),
                                     profile.optString("bio", ""));
@@ -3042,6 +3049,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 
