@@ -6193,13 +6193,19 @@ public final class FlashBridge {
 
     private static void onDialogsLoadError(RequestDelegate cb) {
         if (cb == null) {
-            // Cached list stays on screen; retry the resync a few
-            // times instead of sitting on the Connecting skeleton.
+            // Cached list stays on screen. Keep retrying with
+            // capped backoff for as long as a session exists: the
+            // old stop-after-3 left an empty/quarantined cache on
+            // the skeleton forever when the first cold-start
+            // attempts raced a dead/refreshing session or a
+            // network blip. A definitively dead session stops
+            // here; LaunchActivity routes to the original login.
             finishDialogsLoad();
-            if (hasSession() && dialogsLoadRetries < 3) {
+            if (hasSession() && !sessionDead()) {
                 dialogsLoadRetries++;
-                FlashGuard.delayed("dialogs-retry",
-                        5_000L * dialogsLoadRetries,
+                long delay = Math.min(60_000L,
+                        5_000L * dialogsLoadRetries);
+                FlashGuard.delayed("dialogs-retry", delay,
                         () -> loadDialogs(null));
             }
         }
@@ -6217,6 +6223,11 @@ public final class FlashBridge {
                         if (cb == null) {
                             dialogsLoadRetries = 0;
                             finishDialogsLoad();
+                            // Server dialogs landed: this start is
+                            // healthy even if the user backgrounds
+                            // before the 8 s stable timer, so heal
+                            // evidence must not count it incomplete.
+                            FlashStartupHeal.markStable();
                         }
                         try {
                             JSONArray dialogs = rows;
@@ -13124,6 +13135,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 
