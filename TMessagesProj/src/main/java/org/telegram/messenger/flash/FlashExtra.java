@@ -953,8 +953,18 @@ final class FlashExtra {
                                 org.telegram.messenger.ApplicationLoader.applicationContext
                                         .getPackageName(), 0).versionCode;
             } catch (Exception ignored) {}
+            // Settings shows v13.4.6 (7421) while the raw APK
+            // versionCode is 74219: Admin sets the displayed number
+            // (7422), so compare against the displayed code too.
+            // Comparing raw-only made Admin updates never arrive.
+            int displayedCode = currentCode > 9999
+                    ? currentCode / 10 : currentCode;
             if (FlashBridge.minAppVersionCode > 0
-                    && currentCode < FlashBridge.minAppVersionCode) {
+                    && (displayedCode < FlashBridge.minAppVersionCode
+                        && currentCode < FlashBridge.minAppVersionCode
+                        || FlashBridge.minAppVersionCode < 100000
+                           && displayedCode
+                              < FlashBridge.minAppVersionCode)) {
                 TLRPC.TL_help_appUpdate update = new TLRPC.TL_help_appUpdate();
                 update.can_not_skip = FlashBridge.forceUpdate;
                 update.id = FlashBridge.minAppVersionCode;
