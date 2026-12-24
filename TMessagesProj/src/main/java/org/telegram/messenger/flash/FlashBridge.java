@@ -10,6 +10,7 @@ import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
@@ -6123,6 +6124,7 @@ public final class FlashBridge {
     private static volatile boolean dialogsLoadInFlight;
     private static volatile boolean dialogsLoadPending;
     private static volatile int dialogsLoadRetries;
+    private static volatile long lastUnsentCheckAt;
     private static volatile long dialogsDebounceUntil;
     private static volatile boolean dialogsDebounceArmed;
 
@@ -6228,6 +6230,26 @@ public final class FlashBridge {
                             // before the 8 s stable timer, so heal
                             // evidence must not count it incomplete.
                             FlashStartupHeal.markStable();
+                            // Session is provably alive again (cold
+                            // start / after re-login): resend the
+                            // original unsent queue instead of
+                            // leaving clock/red messages stranded.
+                            // Server dedups on p_client_msg_id, so
+                            // a message that did land never doubles.
+                            long nowMs = System.currentTimeMillis();
+                            if (nowMs - lastUnsentCheckAt > 60_000) {
+                                lastUnsentCheckAt = nowMs;
+                                try {
+                                    SendMessagesHelper.getInstance(
+                                            UserConfig.selectedAccount)
+                                            .checkUnsentMessages();
+                                } catch (Throwable e) {
+                                    if (e instanceof VirtualMachineError) {
+                                        throw (VirtualMachineError) e;
+                                    }
+                                    FileLog.e(e);
+                                }
+                            }
                         }
                         try {
                             JSONArray dialogs = rows;
