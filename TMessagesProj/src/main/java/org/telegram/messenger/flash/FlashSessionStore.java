@@ -167,7 +167,7 @@ public final class FlashSessionStore {
                     StandardCharsets.UTF_8);
             java.util.regex.Matcher m = java.util.regex.Pattern.compile(
                     "<string name=\"" + java.util.regex.Pattern.quote(key)
-                            + "\">([\s\S]*?)</string>").matcher(xml);
+                            + "\">([\\s\\S]*?)</string>").matcher(xml);
             if (!m.find()) return null;
             String raw = m.group(1)
                     .replace("&lt;", "<").replace("&gt;", ">")
