@@ -100,6 +100,14 @@ public final class FlashStartupHeal {
                     && ctx0.getPackageName().endsWith(".admin")) {
                 return false;
             }
+            // Only a main-process start can reach the chat list and
+            // markStable(). Background/widget/push starts of other
+            // processes must not set or consume loop evidence:
+            // counting them quarantined a healthy dialogs cache
+            // and left the list on Saved Messages + skeleton.
+            if (!FlashCrashDiag.isMainProcess()) {
+                return false;
+            }
             SharedPreferences p = prefs();
             if (p == null) return false;
             boolean previousDied = boolPref(p, "startup_in_progress");
@@ -226,3 +234,4 @@ public final class FlashStartupHeal {
         }
     }
 }
+
