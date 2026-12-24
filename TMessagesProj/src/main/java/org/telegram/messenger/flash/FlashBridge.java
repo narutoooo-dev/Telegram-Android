@@ -6898,6 +6898,12 @@ public final class FlashBridge {
                                 TLRPC.Peer peer = peerFor(type, chat.optString("id"),
                                         other == null && "direct".equals(type) ? me : other);
                                 cachePeer(chat.optString("id"), type, peer);
+                                if ("direct".equals(type) && me != null
+                                        && other != null
+                                        && chatUuid != null) {
+                                    directChatCache.put(
+                                            me + ":" + other, chatUuid);
+                                }
                                 // A community is not a chat dialog
                                 // upstream: TL_dialogCommunity is what
                                 // the collapsed grouping, sheet entry
@@ -7216,6 +7222,16 @@ public final class FlashBridge {
                                         res.dialogs.removeIf(
                                                 d -> d.folder_id != req.folder_id);
                                     }
+                                    if (req.offset_id > 0
+                                            && req.offset_date > 0) {
+                                        res.dialogs.removeIf(
+                                                d -> d.last_message_date
+                                                        > req.offset_date
+                                                || (d.last_message_date
+                                                        == req.offset_date
+                                                    && d.top_message
+                                                        >= req.offset_id));
+                                    }
                                     if (req.limit > 0
                                             && res.dialogs.size() > req.limit) {
                                         res.dialogs.subList(req.limit,
@@ -7264,7 +7280,7 @@ public final class FlashBridge {
                                                             UserConfig.selectedAccount);
                                             controller.processLoadedDialogs(
                                                     res, null, null, 0, 0,
-                                                    Math.max(1, res.dialogs.size()),
+                                                    res.dialogs.size() + 1,
                                                     0, false, false, false);
                                             NotificationCenter.getInstance(
                                                     UserConfig.selectedAccount)
