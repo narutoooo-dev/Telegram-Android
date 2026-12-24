@@ -127,6 +127,12 @@ public class MainActivity extends Activity {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             org.telegram.messenger.FileLog.e(e);
         }
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher
+                            .PRIORITY_DEFAULT,
+                    () -> onBackPressed());
+        }
         store = new FlashSessionStore(this, "flash_admin");
         token = store.get("token");
         refreshToken = store.get("refresh");
@@ -234,9 +240,23 @@ public class MainActivity extends Activity {
 
     // ---------- original-component screen scaffolding ----------
     private ActionBar currentActionBar;
+    private boolean atHomeScreen = true;
+
+    // System back / swipe-back returns to the previous Admin
+    // screen; only the home screen exits the app, like the
+    // original. Without this, back finished the activity from
+    // every inner screen.
+    @Override public void onBackPressed() {
+        if (!atHomeScreen) {
+            verifyAdmin();
+        } else {
+            super.onBackPressed();
+        }
+    }
 
     private LinearLayout screen(String title, boolean back) {
         reportsGen++;
+        atHomeScreen = !back;
         FrameLayout frame = new FrameLayout(this);
         frame.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         frame.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
