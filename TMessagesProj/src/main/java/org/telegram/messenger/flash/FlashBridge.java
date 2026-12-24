@@ -397,7 +397,31 @@ public final class FlashBridge {
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         if (rows.length() > 0) {
-                            rememberViewerRole(rows.optJSONObject(0));
+                            JSONObject profile = rows.optJSONObject(0);
+                            rememberViewerRole(profile);
+                            // Apply to the current user object too:
+                            // caching alone left the original
+                            // Username/profile screens showing the
+                            // stale single username after an Admin
+                            // grant until a full restart.
+                            try {
+                                TLRPC.TL_user self = toUser(profile, true);
+                                if (self.id != 0) {
+                                    UserConfig config = UserConfig
+                                            .getInstance(
+                                                    UserConfig.selectedAccount);
+                                    config.setCurrentUser(self);
+                                    config.saveConfig(true);
+                                    MessagesController.getInstance(
+                                            UserConfig.selectedAccount)
+                                            .putUser(self, true);
+                                }
+                            } catch (Throwable e) {
+                                if (e instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) e;
+                                }
+                                FileLog.e(e);
+                            }
                         }
                         if (done != null) done.run();
                     }
@@ -1619,12 +1643,19 @@ public final class FlashBridge {
                 // so gated surfaces move without an app restart.
                 loadAppConfig();
                 loadDialogs(null);
+            } else if ("premium_usernames".equals(table)) {
+                // Admin grant/revoke/transfer/reorder of additional
+                // usernames: refetch + apply the self profile now so
+                // Usernames order/profile/search update realtime,
+                // no relogin or manual action.
+                lastSelfProfileFetchAt = 0;
+                ensureSelfProfile(null);
+                loadDialogs(null);
             } else if ("reports".equals(table)
                     || "user_settings".equals(table)
                     || "sticker_packs".equals(table)
                     || "sticker_items".equals(table)
                     || "installed_sticker_packs".equals(table)
-                    || "premium_usernames".equals(table)
                     || "username_auctions".equals(table)
                     || "username_bids".equals(table)
                     || "feed_hidden_channels".equals(table)
