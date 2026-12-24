@@ -3230,7 +3230,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("premium_usernames", "select=username,kind,status,price_stars,created_at,owner_id,is_active,is_editable,display_order&order=display_order.asc,created_at.desc&limit=100",
+        select("premium_usernames", "select=username,kind,status,price_stars,created_at,acquired_at,updated_at,owner_id,is_active,is_editable,display_order,profiles!premium_usernames_owner_id_fkey(username,display_name)&order=updated_at.desc&limit=100",
                 (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -3246,9 +3246,21 @@ public class MainActivity extends Activity {
                         TextDetailSettingsCell cell = new TextDetailSettingsCell(this);
                         cell.setBackgroundColor(
                                 Theme.getColor(Theme.key_windowBackgroundWhite));
+                        JSONObject ownerProfile =
+                                item.optJSONObject("profiles");
+                        String ownerLabel = ownerProfile == null ? ""
+                                : " • @" + ownerProfile.optString("username");
+                        String when = item.optString("acquired_at", "");
+                        if (when.isEmpty() || "null".equals(when)) {
+                            when = item.optString("created_at", "");
+                        }
+                        if (when.length() > 16) when = when.substring(0, 16);
                         cell.setTextAndValue("@" + item.optString("username"),
                                 item.optString("status") + " — "
-                                        + item.optLong("price_stars") + " نجمة",
+                                        + item.optLong("price_stars") + " نجمة"
+                                        + ownerLabel
+                                        + (when.isEmpty() ? ""
+                                                : " • " + when),
                                 i < rows.length() - 1);
                         boolean owned = "owned".equals(item.optString("status"))
                                 && !item.optString("owner_id", "").isEmpty()
