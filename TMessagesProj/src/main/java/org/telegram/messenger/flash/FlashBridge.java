@@ -2121,15 +2121,69 @@ public final class FlashBridge {
     }
 
 
-    /** Beta variants only (Before/After gate): package-name based,
-     *  so Release/Admin/Standalone/Huawei/Debug never show it. */
-    static boolean isBetaVariant() {
+    // Before/After feature flags (2026-12-24): the code ships in
+    // EVERY variant including Release; the server flag decides.
+    // before_after_beta (default on, 100%) gates Beta variants,
+    // before_after_release / before_after_debug (default off, 0%)
+    // gate Release/Debug. Admin flips is_enabled + rollout_percent
+    // in مفاتيح الميزات and it applies on next foreground sync,
+    // no new APK, no logout. Rollout 0% = nobody even when
+    // enabled; 100% + enabled = everyone in that variant.
+    // Old messages always render (grouped photos fallback) even
+    // when sending is off.
+    private static volatile boolean beforeAfterEnabled;
+    private static volatile long beforeAfterFlagAt;
+
+    static String variantFlagKey() {
         try {
             String pkg = org.telegram.messenger.ApplicationLoader
                     .applicationContext.getPackageName();
-            return pkg != null && pkg.contains("beta");
+            if (pkg != null && pkg.contains("beta")) {
+                return "before_after_beta";
+            }
+            if (pkg != null && pkg.contains("debug")) {
+                return "before_after_debug";
+            }
+            return "before_after_release";
         } catch (Throwable e) {
-            return false;
+            return "before_after_release";
+        }
+    }
+
+    static boolean beforeAfterActive() {
+        refreshBeforeAfterFlag();
+        return beforeAfterEnabled;
+    }
+
+    static void refreshBeforeAfterFlag() {
+        long now = System.currentTimeMillis();
+        if (now - beforeAfterFlagAt < 30_000) return;
+        beforeAfterFlagAt = now;
+        try {
+            client().select("feature_flags",
+                    "key=eq." + variantFlagKey()
+                            + "&select=is_enabled,rollout_percent",
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    JSONObject row = rows != null && rows.length() > 0
+                            ? rows.optJSONObject(0) : null;
+                    if (row == null) {
+                        beforeAfterEnabled = false;
+                        return;
+                    }
+                    int rollout = row.optInt("rollout_percent", 0);
+                    String me = client().getUserId();
+                    int bucket = me == null ? 0
+                            : Math.abs(me.hashCode()) % 100;
+                    beforeAfterEnabled = row.optBoolean("is_enabled", false)
+                            && rollout > bucket;
+                }
+                @Override public void onError(int code, String msg) {
+                    // Keep last known state; never break rendering.
+                }
+            });
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
         }
     }
 
@@ -5241,7 +5295,7 @@ public final class FlashBridge {
         if (kind == null) kind = "text";
         String text = msg.optString("text", "");
         message.message = text == null ? "" : text;
-        if (msg.optBoolean("before_after", false) && isBetaVariant()) {
+        if (msg.optBoolean("before_after", false) && beforeAfterActive()) {
             // Before/After (Beta variants only, 2026-12-24): the
             // pair marker + order live on the server row, so every
             // device sees the same pair; Beta renders the Fusha
