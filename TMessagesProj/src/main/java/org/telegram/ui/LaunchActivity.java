@@ -1,11 +1,3 @@
-/*
- * This is the source code of Telegram for Android v. 5.x.x.
- * It is licensed under GNU GPL v. 2 or later.
- * You should have received a copy of the license in this archive (see LICENSE).
- *
- * Copyright Nikolai Kudashov, 2013-2018.
- */
-
 package org.telegram.ui;
 
 import static org.telegram.messenger.AndroidUtilities.dp;
@@ -7411,23 +7403,38 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         // the same account slot (cached chats/messages kept) instead
         // of leaving a signed-in shell where sends/history/stories
         // fail silently. Checked after the probe has had time to land.
-        AndroidUtilities.runOnUIThread(() -> {
+        // The refresh probe can land well after 4 s (connect/read
+        // timeouts, pool queue, rejected-token backoff): a single
+        // check missed it and left the signed-in skeleton shell
+        // forever. Recheck while resumed; stop as soon as the
+        // session is alive or the original login is showing.
+        final int[] deadSessionChecks = {0};
+        final Runnable[] deadSessionCheck = new Runnable[1];
+        deadSessionCheck[0] = () -> {
             try {
-                if (!isResumed || actionBarLayout == null
-                        || !FlashBridge.sessionDead()) {
+                if (!isResumed || actionBarLayout == null) {
                     return;
                 }
-                BaseFragment last = actionBarLayout.getLastFragment();
-                if (last instanceof LoginActivity
-                        || last instanceof IntroActivity) {
+                if (FlashBridge.sessionDead()) {
+                    BaseFragment last =
+                            actionBarLayout.getLastFragment();
+                    if (last instanceof LoginActivity
+                            || last instanceof IntroActivity) {
+                        return;
+                    }
+                    presentFragment(new LoginActivity());
                     return;
                 }
-                presentFragment(new LoginActivity());
+                if (++deadSessionChecks[0] < 6) {
+                    AndroidUtilities.runOnUIThread(
+                            deadSessionCheck[0], 5000);
+                }
             } catch (Throwable e) {
                 if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
                 FileLog.e(e);
             }
-        }, 4000);
+        };
+        AndroidUtilities.runOnUIThread(deadSessionCheck[0], 4000);
         // Crash-loop breaker: only a start that reaches the original
         // screens AND stays alive a few seconds counts as healthy.
         // A poisoned cached row crashes during first render, before
@@ -9741,6 +9748,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 }
+
 
 
 
