@@ -749,8 +749,8 @@ public final class FlashSupabaseClient {
         // and retries, instead of a 15 s + 30 s silent stall per
         // request on mobile data. Keep-alive reuses the TLS session
         // across the parallel startup requests.
-        conn.setConnectTimeout(6000);
-        conn.setReadTimeout(15000);
+        conn.setConnectTimeout(4000);
+        conn.setReadTimeout(12000);
         conn.setRequestProperty("Connection", "keep-alive");
         conn.setRequestProperty("Accept-Encoding", "gzip");
         // External media (searched GIFs) must not receive our Supabase
@@ -1158,14 +1158,26 @@ public final class FlashSupabaseClient {
         boolean idempotent = "send_message".equals(fn)
                 || "create_direct_chat".equals(fn)
                 || "bot_open_chat".equals(fn);
+        // Read-only startup/history RPCs are equally safe to retry:
+        // one transport blip used to leave the chat list on its
+        // skeleton and a chat on a truncated cached page until the
+        // next manual re-entry ("بيتأخر لما يوصل نت", 2026-12-24).
+        // They also get the pre-send session refresh, so an expired
+        // access token is renewed BEFORE the first paint request
+        // instead of eating a 401 round trip.
+        boolean retryableRead = "flash_bootstrap".equals(fn)
+                || "get_dialogs_full".equals(fn)
+                || "flash_chat_history".equals(fn)
+                || "flash_history_page".equals(fn);
         // 7 attempts (1s/3s/10s/30s/60s/60s): a send that lands
         // during a silent session renewal or a network blip stays in
         // the original "sending" state and completes by itself
         // instead of turning red after ~4 s. Server dedup on
         // p_client_msg_id makes every retry safe.
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args,
-                true, callback, false, idempotent ? 7 : 0,
-                idempotent ? fn : null);
+                true, callback, false,
+                idempotent ? 7 : retryableRead ? 4 : 0,
+                idempotent || retryableRead ? fn : null);
     }
 
     /**

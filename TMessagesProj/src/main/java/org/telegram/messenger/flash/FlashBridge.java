@@ -2253,7 +2253,7 @@ public final class FlashBridge {
                 dialogsLoadInFlight = true;
             }
         }
-        FlashGuard.delayed("bootstrap-watchdog", 30_000, () -> {
+        FlashGuard.delayed("bootstrap-watchdog", 15_000, () -> {
             if (bootstrapInFlight) {
                 bootstrapInFlight = false;
                 finishDialogsLoad();
@@ -6164,7 +6164,7 @@ public final class FlashBridge {
             }
             // Watchdog: a callback that never lands must not block
             // every future resync for the life of the process.
-            FlashGuard.delayed("dialogs-load-watchdog", 60_000, () -> {
+            FlashGuard.delayed("dialogs-load-watchdog", 20_000, () -> {
                 if (dialogsLoadInFlight) finishDialogsLoad();
             });
         }
@@ -6205,8 +6205,8 @@ public final class FlashBridge {
             finishDialogsLoad();
             if (hasSession() && !sessionDead()) {
                 dialogsLoadRetries++;
-                long delay = Math.min(60_000L,
-                        5_000L * dialogsLoadRetries);
+                long delay = Math.min(30_000L,
+                        2_000L * dialogsLoadRetries);
                 FlashGuard.delayed("dialogs-retry", delay,
                         () -> loadDialogs(null));
             }
@@ -7168,7 +7168,20 @@ public final class FlashBridge {
                 cacheCoversTop = knownTop == null
                         || cachedTop >= knownTop;
             }
+            // A truncated cached page (fewer messages than the
+            // page size while the server count says more exist)
+            // must not paint as the whole history: it read as
+            // "messages disappeared" (one ".." bubble) until a
+            // later refresh happened to land.
+            boolean cacheTruncated = false;
+            if (cached != null) {
+                JSONArray cm = cached.optJSONArray("messages");
+                long total = cached.optLong("count", 0);
+                cacheTruncated = cm != null && total > cm.length()
+                        && cm.length() < Math.min(limit, 50);
+            }
             if (cached != null && at != null && cacheCoversTop
+                    && !cacheTruncated
                     && System.currentTimeMillis() - at < 30_000) {
                 // Cached-first paint; refresh the cache behind it and
                 // let realtime/delta merge anything newer.

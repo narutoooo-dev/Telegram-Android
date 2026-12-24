@@ -143,7 +143,7 @@ public final class FlashRealtimeTransport {
                         + "/realtime/v1/websocket?apikey="
                         + FlashServerConfig.SUPABASE_ANON_KEY + "&vsn=1.0.0";
                 WebSocket ws = new WebSocketFactory()
-                        .setConnectionTimeout(8000)
+                        .setConnectionTimeout(5000)
                         .createSocket(url);
                 ws.addHeader("apikey", FlashServerConfig.SUPABASE_ANON_KEY);
                 ws.addListener(new WebSocketAdapter() {
@@ -205,7 +205,7 @@ public final class FlashRealtimeTransport {
         int delay = backoffSeconds
                 + java.util.concurrent.ThreadLocalRandom.current()
                         .nextInt(2);
-        backoffSeconds = Math.min(backoffSeconds * 2, 15);
+        backoffSeconds = Math.min(backoffSeconds * 2, 8);
         try {
             reconnectFuture = scheduler.schedule(() -> {
                 reconnectScheduled.set(false);
@@ -360,6 +360,7 @@ public final class FlashRealtimeTransport {
         }
     }
 }
+
 
 
 
