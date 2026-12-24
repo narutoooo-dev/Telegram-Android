@@ -7425,9 +7425,14 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                     presentFragment(new LoginActivity());
                     return;
                 }
-                if (++deadSessionChecks[0] < 6) {
+                // Keep watching while resumed (10 min): a send
+                // attempt minutes later can be the probe that
+                // finally marks the session dead, and that must
+                // still route to login instead of red sends.
+                if (++deadSessionChecks[0] < 40) {
                     AndroidUtilities.runOnUIThread(
-                            deadSessionCheck[0], 5000);
+                            deadSessionCheck[0],
+                            deadSessionChecks[0] < 6 ? 5000 : 15000);
                 }
             } catch (Throwable e) {
                 if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
