@@ -2120,6 +2120,19 @@ public final class FlashBridge {
         return false;
     }
 
+
+    /** Beta variants only (Before/After gate): package-name based,
+     *  so Release/Admin/Standalone/Huawei/Debug never show it. */
+    static boolean isBetaVariant() {
+        try {
+            String pkg = org.telegram.messenger.ApplicationLoader
+                    .applicationContext.getPackageName();
+            return pkg != null && pkg.contains("beta");
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
     static void ok(RequestDelegate cb, TLObject res) {
         if (cb == null) return;
         sanitizeIdentityResult(res);
@@ -5228,6 +5241,17 @@ public final class FlashBridge {
         if (kind == null) kind = "text";
         String text = msg.optString("text", "");
         message.message = text == null ? "" : text;
+        if (msg.optBoolean("before_after", false) && isBetaVariant()) {
+            // Before/After (Beta variants only, 2026-12-24): the
+            // pair marker + order live on the server row, so every
+            // device sees the same pair; Beta renders the Fusha
+            // labels inside the original photo bubble caption.
+            // Release/Admin/Standalone/Huawei/Debug render the
+            // underlying grouped photos unchanged.
+            String label = "\u0642\u0628\u0644 / \u0628\u0639\u062f";
+            message.message = message.message.isEmpty() ? label
+                    : label + "\n" + message.message;
+        }
         message.out = sender != null && sender.equals(client().getUserId());
         // Original semantics: unread=true until the relevant read marker
         // passes this message (recipient for my messages = two ticks,
