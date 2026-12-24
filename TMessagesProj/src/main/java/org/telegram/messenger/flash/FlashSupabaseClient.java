@@ -167,6 +167,66 @@ public final class FlashSupabaseClient {
     // shell whose sends/history/stories all fail silently
     // (2026-12-23 22:10). A fresh login replaces the pair and clears it.
     private volatile String sessionDeadFingerprint;
+    // Silent session renewal (2026-12-24 stable-session condition:
+    // after one login the session stays like Telegram/WhatsApp --
+    // no logout, no stuck skeleton, no red sends because of token
+    // expiry/renewal; only the user's own logout, or a genuine
+    // server ban/revocation, ends it). A failed refresh therefore
+    // RESCHEDULES itself with backoff instead of waiting for some
+    // later trigger that may never come, and a successful one arms
+    // the next renewal before the access token expires.
+    private volatile int refreshRetryAttempt;
+    private volatile java.util.concurrent.ScheduledFuture<?> refreshRetryFuture;
+    private volatile java.util.concurrent.ScheduledFuture<?> proactiveRefreshFuture;
+
+    private void scheduleRefreshRetry(long delayMs) {
+        if (isSessionDead()) return;
+        try {
+            java.util.concurrent.ScheduledFuture<?> prev = refreshRetryFuture;
+            if (prev != null && !prev.isDone()) return; // one pending retry
+            refreshRetryFuture = retryScheduler.schedule(() -> {
+                refreshRetryFuture = null;
+                reloadStoredSessionIfNeeded();
+                if (refreshToken == null) {
+                    // Stored session still unreadable (keystore
+                    // hiccup): keep probing while it exists on disk.
+                    if (store.hasRaw("refresh_token") && !isSessionDead()) {
+                        scheduleRefreshRetry(30_000);
+                    }
+                    return;
+                }
+                if (accessToken != null
+                        && FlashSessionStore.jwtSecondsLeft(accessToken) > 60) {
+                    scheduleProactiveRefresh();
+                    return;
+                }
+                refreshOnce(accessToken, true);
+            }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+        }
+    }
+
+    private void scheduleProactiveRefresh() {
+        try {
+            if (accessToken == null || refreshToken == null) return;
+            long secondsLeft = FlashSessionStore.jwtSecondsLeft(accessToken);
+            // Renew 5 minutes before expiry; clamp so a long-lived
+            // token still re-arms after process death via the next
+            // foreground ensureFreshSession.
+            long delaySec = Math.max(60, Math.min(secondsLeft - 300, 23 * 3600));
+            java.util.concurrent.ScheduledFuture<?> prev =
+                    proactiveRefreshFuture;
+            if (prev != null) prev.cancel(false);
+            proactiveRefreshFuture = retryScheduler.schedule(() -> {
+                proactiveRefreshFuture = null;
+                ensureFreshSession();
+            }, delaySec, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+        }
+    }
+
     private final FlashSessionStore store;
     private volatile String accessToken;
     private volatile String refreshToken;
@@ -303,6 +363,18 @@ public final class FlashSupabaseClient {
     // Synchronized with refreshOnce: its store re-read/adopt must
     // never interleave with a login saving a fresh pair.
     synchronized void saveSession(String access, String refresh, String uid) {
+        store.acquireProcessLock();
+        try {
+            saveSessionLocked(access, refresh, uid);
+        } finally {
+            store.releaseProcessLock();
+        }
+        refreshRetryAttempt = 0;
+        scheduleProactiveRefresh();
+    }
+
+    private synchronized void saveSessionLocked(String access, String refresh,
+                                                String uid) {
         accessToken = access; refreshToken = refresh; userId = uid;
         rejectedRefreshToken = null;
         rejectedRefreshAtMs = 0;
@@ -331,6 +403,15 @@ public final class FlashSupabaseClient {
     }
 
     public synchronized void clearSession() {
+        store.acquireProcessLock();
+        try {
+            clearSessionLocked();
+        } finally {
+            store.releaseProcessLock();
+        }
+    }
+
+    private synchronized void clearSessionLocked() {
         accessToken = refreshToken = userId = null;
         rejectedRefreshToken = null;
         rejectedRefreshAtMs = 0;
@@ -348,9 +429,20 @@ public final class FlashSupabaseClient {
      */
     public void ensureFreshSession() {
         reloadStoredSessionIfNeeded();
-        if (refreshToken == null || isSessionDead()) return;
+        if (isSessionDead()) return;
+        if (refreshToken == null) {
+            // Session exists on disk but could not be read right now
+            // (keystore/decrypt hiccup at cold start): keep retrying
+            // the read+refresh silently instead of stranding a live
+            // session as a signed-in shell with failing sends.
+            if (store.hasRaw("refresh_token")) scheduleRefreshRetry(5_000);
+            return;
+        }
         if (accessToken != null
-                && FlashSessionStore.jwtSecondsLeft(accessToken) > 60) return;
+                && FlashSessionStore.jwtSecondsLeft(accessToken) > 60) {
+            scheduleProactiveRefresh();
+            return;
+        }
         final String stale = accessToken;
         try {
             pool.execute(() -> refreshOnce(stale, false));
@@ -613,7 +705,10 @@ public final class FlashSupabaseClient {
                                         Callback<JSONArray> callback,
                                         int transientRetriesLeft,
                                         String label, int code, String msg) {
-        long delayMs = transientRetriesLeft >= 3 ? 1000 : 3000;
+        long delayMs = transientRetriesLeft >= 7 ? 1000
+                : transientRetriesLeft == 6 ? 3000
+                : transientRetriesLeft == 5 ? 10000
+                : transientRetriesLeft == 4 ? 30000 : 60000;
         FileLog.e("FlashSupabaseClient " + label + " transient http="
                 + code + " " + truncateForLog(msg)
                 + "; retrying in " + delayMs + "ms");
@@ -704,21 +799,34 @@ public final class FlashSupabaseClient {
      */
     private synchronized boolean refreshOnce(String staleAccessToken,
                                              boolean force) {
+        // Cross-process single-flight: only one process rotates the
+        // refresh token at a time; the others adopt the committed
+        // pair from disk instead of presenting a superseded token.
+        store.acquireProcessLock();
+        try {
+            return refreshOnceLocked(staleAccessToken, force);
+        } finally {
+            store.releaseProcessLock();
+        }
+    }
+
+    private synchronized boolean refreshOnceLocked(String staleAccessToken,
+                                                   boolean force) {
         // Another process/variant sharing this store may have rotated
         // and saved a newer session while this process held the old
         // pair in memory. Adopt the stored pair instead of presenting
         // the superseded refresh token (which the server then rejects
         // as already-used and the old code wiped the session for).
-        String storedRefresh = store.get("refresh_token");
+        String storedRefresh = store.getFresh("refresh_token");
         if (storedRefresh != null && !storedRefresh.equals(refreshToken)) {
-            String storedAccess = store.get("access_token");
-            String storedUser = store.get("user_id");
+            String storedAccess = store.getFresh("access_token");
+            String storedUser = store.getFresh("user_id");
             if (storedUser == null && storedAccess != null) {
                 storedUser = FlashSessionStore.jwtSubject(storedAccess);
             }
             accessToken = storedAccess;
             refreshToken = storedRefresh;
-            String storedDead = store.get("session_dead_fingerprint");
+            String storedDead = store.getFresh("session_dead_fingerprint");
             sessionDeadFingerprint = storedDead != null
                     && storedDead.equals(fingerprint(storedRefresh))
                     ? storedDead : null;
@@ -772,6 +880,9 @@ public final class FlashSupabaseClient {
             if (e.code == 429 || e.code >= 500) {
                 refreshBackoffUntilMs =
                         System.currentTimeMillis() + 30000;
+                // Transient: renewal retries itself silently; the
+                // session is never dropped for a server hiccup.
+                scheduleRefreshRetry(30_000);
             }
             // Only a definitive grant rejection ends the session. A bare
             // 400 (proxy/shape/rate-limit) or a rejection of a token that
@@ -791,17 +902,17 @@ public final class FlashSupabaseClient {
             if (rejected && usedRefreshToken.equals(refreshToken)) {
                 // A newer session may have been saved to the store
                 // while this refresh was in flight: adopt it.
-                String newerRefresh = store.get("refresh_token");
+                String newerRefresh = store.getFresh("refresh_token");
                 if (newerRefresh != null
                         && !newerRefresh.equals(usedRefreshToken)) {
-                    String newerAccess = store.get("access_token");
-                    String newerUser = store.get("user_id");
+                    String newerAccess = store.getFresh("access_token");
+                    String newerUser = store.getFresh("user_id");
                     if (newerUser == null && newerAccess != null) {
                         newerUser = FlashSessionStore.jwtSubject(newerAccess);
                     }
                     accessToken = newerAccess;
                     refreshToken = newerRefresh;
-                    String newerDead = store.get("session_dead_fingerprint");
+                    String newerDead = store.getFresh("session_dead_fingerprint");
                     sessionDeadFingerprint = newerDead != null
                             && newerDead.equals(fingerprint(newerRefresh))
                             ? newerDead : null;
@@ -854,7 +965,14 @@ public final class FlashSupabaseClient {
         } catch (Exception e) {
             FileLog.e("FlashSupabaseClient refresh transport failed "
                     + truncateForLog(String.valueOf(e.getMessage())));
-            return false; // transient: session preserved
+            // Transient transport failure: session preserved AND the
+            // renewal reschedules itself with backoff (10s/30s/60s)
+            // instead of depending on a later foreground/send to
+            // happen to trigger it again.
+            int attempt = ++refreshRetryAttempt;
+            scheduleRefreshRetry(attempt <= 1 ? 10_000
+                    : attempt == 2 ? 30_000 : 60_000);
+            return false;
         }
     }
 
@@ -1040,8 +1158,13 @@ public final class FlashSupabaseClient {
         boolean idempotent = "send_message".equals(fn)
                 || "create_direct_chat".equals(fn)
                 || "bot_open_chat".equals(fn);
+        // 7 attempts (1s/3s/10s/30s/60s/60s): a send that lands
+        // during a silent session renewal or a network blip stays in
+        // the original "sending" state and completes by itself
+        // instead of turning red after ~4 s. Server dedup on
+        // p_client_msg_id makes every retry safe.
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args,
-                true, callback, false, idempotent ? 3 : 0,
+                true, callback, false, idempotent ? 7 : 0,
                 idempotent ? fn : null);
     }
 
@@ -1056,6 +1179,7 @@ public final class FlashSupabaseClient {
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, false, callback);
     }
 }
+
 
 
 

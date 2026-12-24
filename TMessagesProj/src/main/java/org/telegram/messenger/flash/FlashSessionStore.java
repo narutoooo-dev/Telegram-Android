@@ -48,11 +48,154 @@ public final class FlashSessionStore {
     private static final String PREFIX = "enc1:";
     private final SharedPreferences prefs;
     private final String alias;
+    private final Context appContext;
+    private final String prefsName;
 
     public FlashSessionStore(Context context, String prefsName) {
-        prefs = context.getApplicationContext()
+        appContext = context.getApplicationContext();
+        this.prefsName = prefsName;
+        prefs = appContext
                 .getSharedPreferences(prefsName, Context.MODE_PRIVATE);
         alias = "flash_session_" + prefsName;
+    }
+
+    // ---- Cross-process session lock (2026-12-24 stable-session) ----
+    // SharedPreferences MODE_PRIVATE caches per process and its
+    // synchronized methods only lock inside one process, so the main,
+    // widget/push background processes (and Admin/Beta variants that
+    // share a store name) could rotate the refresh token concurrently:
+    // one process presents the token, the server rotates/revokes it,
+    // the other process then presents the superseded token and the
+    // session looks dead. Refresh + save now run under an OS file
+    // lock, and the stored pair is re-read from disk inside the lock
+    // (getFresh) so a rotation by another process is adopted instead
+    // of fought. The lock is reentrant per thread because saveSession
+    // runs inside refreshOnce.
+    private static final java.util.concurrent.locks.ReentrantLock JVM_LOCK =
+            new java.util.concurrent.locks.ReentrantLock();
+    private static final ThreadLocal<Integer> LOCK_DEPTH =
+            new ThreadLocal<>();
+    private static java.io.RandomAccessFile lockFile;
+    private static java.nio.channels.FileLock fileLock;
+
+    public void acquireProcessLock() {
+        int depth = LOCK_DEPTH.get() == null ? 0 : LOCK_DEPTH.get();
+        if (depth > 0) {
+            LOCK_DEPTH.set(depth + 1);
+            return;
+        }
+        JVM_LOCK.lock();
+        try {
+            java.io.File dir = appContext.getFilesDir();
+            if (dir != null) {
+                if (lockFile == null) {
+                    lockFile = new java.io.RandomAccessFile(
+                            new java.io.File(dir,
+                                    "flash_session_" + prefsName + ".lock"),
+                            "rw");
+                }
+                long deadline = System.currentTimeMillis() + 10_000;
+                while (fileLock == null
+                        && System.currentTimeMillis() < deadline) {
+                    try {
+                        fileLock = lockFile.getChannel().tryLock();
+                    } catch (Throwable ignored) {
+                        // OverlappingFileLockException etc.: fall
+                        // through to the timed wait / JVM lock only.
+                        break;
+                    }
+                    if (fileLock == null) {
+                        try { Thread.sleep(50); }
+                        catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) {
+                JVM_LOCK.unlock();
+                throw (VirtualMachineError) e;
+            }
+            // Lock unavailable: JVM lock + server reuse window still
+            // protect the session; never block login/refresh on it.
+        }
+        LOCK_DEPTH.set(1);
+    }
+
+    public void releaseProcessLock() {
+        int depth = LOCK_DEPTH.get() == null ? 0 : LOCK_DEPTH.get();
+        if (depth > 1) {
+            LOCK_DEPTH.set(depth - 1);
+            return;
+        }
+        LOCK_DEPTH.remove();
+        try {
+            if (fileLock != null) {
+                try { fileLock.release(); } catch (Throwable ignored) {}
+                fileLock = null;
+            }
+        } finally {
+            if (JVM_LOCK.isHeldByCurrentThread()) JVM_LOCK.unlock();
+        }
+    }
+
+    /**
+     * Read a value straight from the prefs file on disk, bypassing
+     * this process's SharedPreferences cache. Another process may
+     * have rotated and committed a newer session pair; the cached
+     * copy here would still hold the superseded refresh token.
+     * Falls back to the normal cached get() on any failure.
+     */
+    public synchronized String getFresh(String key) {
+        try {
+            java.io.File file = new java.io.File(
+                    new java.io.File(appContext.getFilesDir().getParentFile(),
+                            "shared_prefs"),
+                    prefsName + ".xml");
+            if (!file.exists()) return get(key);
+            java.io.ByteArrayOutputStream buf =
+                    new java.io.ByteArrayOutputStream();
+            try (java.io.FileInputStream in =
+                         new java.io.FileInputStream(file)) {
+                byte[] chunk = new byte[4096];
+                int n;
+                while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+            }
+            String xml = new String(buf.toByteArray(),
+                    StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "<string name=\"" + java.util.regex.Pattern.quote(key)
+                            + "\">([\s\S]*?)</string>").matcher(xml);
+            if (!m.find()) return null;
+            String raw = m.group(1)
+                    .replace("&lt;", "<").replace("&gt;", ">")
+                    .replace("&quot;", "\"").replace("&apos;", "'")
+                    .replace("&amp;", "&");
+            return decrypt(raw);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            return get(key);
+        }
+    }
+
+    private String decrypt(String raw) {
+        if (raw == null) return null;
+        if (!raw.startsWith(PREFIX)) return raw; // legacy plaintext
+        try {
+            String[] parts = raw.substring(PREFIX.length()).split(":", 2);
+            if (parts.length != 2) return null;
+            byte[] iv = Base64.decode(parts[0], Base64.NO_WRAP);
+            byte[] cipherText = Base64.decode(parts[1], Base64.NO_WRAP);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key(),
+                    new GCMParameterSpec(128, iv));
+            return new String(cipher.doFinal(cipherText), StandardCharsets.UTF_8);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            return null;
+        }
     }
 
     /** Decrypted value, legacy plaintext value, or null. Never deletes. */
@@ -67,23 +210,10 @@ public final class FlashSessionStore {
             // The stored value is left untouched.
             return null;
         }
-        if (raw == null) return null;
-        if (!raw.startsWith(PREFIX)) return raw; // legacy plaintext
-        try {
-            String[] parts = raw.substring(PREFIX.length()).split(":", 2);
-            if (parts.length != 2) return null;
-            byte[] iv = Base64.decode(parts[0], Base64.NO_WRAP);
-            byte[] cipherText = Base64.decode(parts[1], Base64.NO_WRAP);
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, key(),
-                    new GCMParameterSpec(128, iv));
-            return new String(cipher.doFinal(cipherText), StandardCharsets.UTF_8);
-        } catch (Throwable e) {
-            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
-            // Decrypt/keystore failure: value kept, session not wiped;
-            // caller treats it as unavailable, never as a logout.
-            return null;
-        }
+        // Decrypt/keystore failure returns null WITHOUT deleting the
+        // stored value: caller treats it as unavailable, never as a
+        // logout.
+        return decrypt(raw);
     }
 
     /**
@@ -186,13 +316,26 @@ public final class FlashSessionStore {
     /** JWT "sub" claim (user id), read-only; server verifies signature.
      *  Lets a partial session read (user_id undecryptable, tokens fine)
      *  recover its identity instead of stranding a live session at login. */
-    public static String jwtSubject(String jwt) {
+    private static byte[] jwtPayload(String jwt) {
         if (jwt == null) return null;
+        String[] parts = jwt.split("\\.");
+        if (parts.length < 2) return null;
+        // JWT segments are unpadded base64url; Android's decoder
+        // needs the padding restored or it throws for payload
+        // lengths that are not a multiple of 4, which used to make
+        // identity recovery fail and expiry read as "fresh forever".
+        String segment = parts[1];
+        int pad = (4 - segment.length() % 4) % 4;
+        StringBuilder padded = new StringBuilder(segment);
+        for (int i = 0; i < pad; i++) padded.append('=');
+        return Base64.decode(padded.toString(),
+                Base64.URL_SAFE | Base64.NO_WRAP);
+    }
+
+    public static String jwtSubject(String jwt) {
         try {
-            String[] parts = jwt.split("\\.");
-            if (parts.length < 2) return null;
-            byte[] payload = Base64.decode(parts[1],
-                    Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+            byte[] payload = jwtPayload(jwt);
+            if (payload == null) return null;
             String sub = new org.json.JSONObject(
                     new String(payload, StandardCharsets.UTF_8)).optString("sub", null);
             return sub == null || sub.isEmpty() || "null".equals(sub) ? null : sub;
@@ -203,20 +346,25 @@ public final class FlashSessionStore {
     }
 
     public static long jwtSecondsLeft(String jwt) {
-        if (jwt == null) return Long.MAX_VALUE;
+        // Unparseable/absent access token reads as EXPIRED (0), never
+        // "fresh forever": the old Long.MAX_VALUE made
+        // ensureFreshSession skip the proactive refresh for the whole
+        // process, so an expired session was never renewed silently
+        // and sends/dialogs failed until a manual re-login
+        // (2026-12-24). Refreshing is always safe; the server still
+        // verifies every token it is presented.
         try {
-            String[] parts = jwt.split("\\.");
-            if (parts.length < 2) return Long.MAX_VALUE;
-            byte[] payload = Base64.decode(parts[1],
-                    Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+            byte[] payload = jwtPayload(jwt);
+            if (payload == null) return 0;
             long exp = new org.json.JSONObject(
                     new String(payload, StandardCharsets.UTF_8)).optLong("exp", 0);
-            if (exp <= 0) return Long.MAX_VALUE;
+            if (exp <= 0) return 0;
             return exp - System.currentTimeMillis() / 1000L;
         } catch (Exception e) {
-            return Long.MAX_VALUE;
+            return 0;
         }
     }
 }
+
 
 
