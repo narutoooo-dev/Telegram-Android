@@ -10634,6 +10634,7 @@ public final class FlashBridge {
             callback.onWebPage(null);
             return;
         }
+        final String finalUrl = url;
         // Our own links: rich card from the server (avatar/title/
         // description/media) instead of crawling flash.deltadev.me
         // and returning a bare URL with no preview.
@@ -10647,7 +10648,7 @@ public final class FlashBridge {
                                 JSONObject card = rows.length() > 0
                                         ? rows.optJSONObject(0) : null;
                                 callback.onWebPage(card == null ? null
-                                        : linkCardWebPage(url, card));
+                                        : linkCardWebPage(finalUrl, card));
                             }
                             @Override public void onError(int c, String m) {
                                 callback.onWebPage(null);
@@ -10661,12 +10662,12 @@ public final class FlashBridge {
         WEB_POOL.execute(() -> {
             JSONObject webpage = null;
             try {
-                byte[] bytes = client().rawBytes("GET", url, null, null,
+                byte[] bytes = client().rawBytes("GET", finalUrl, null, null,
                         false, "bytes=0-262143");
                 String html = new String(bytes,
                         java.nio.charset.StandardCharsets.UTF_8);
-                webpage = new JSONObject().put("url", url)
-                        .put("display_url", url);
+                webpage = new JSONObject().put("url", finalUrl)
+                        .put("display_url", finalUrl);
                 String title = metaContent(html, "og:title");
                 if (title == null) title = tagContent(html, "title");
                 if (title != null) webpage.put("title", title);
@@ -10685,7 +10686,7 @@ public final class FlashBridge {
                 if (image != null) {
                     if (image.startsWith("//")) image = "https:" + image;
                     else if (image.startsWith("/")) {
-                        java.net.URL base = new java.net.URL(url);
+                        java.net.URL base = new java.net.URL(finalUrl);
                         image = base.getProtocol() + "://" + base.getHost()
                                 + image;
                     }
