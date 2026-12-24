@@ -3712,39 +3712,22 @@ public final class FlashBridge {
         // Explicit JSON nulls above were already honoured as real
         // removals; only absent keys inherit the cached user.
         if (!self && profile.optBoolean("is_frozen", false)) {
-            // Frozen account, original Telegram appearance
-            // (2026-12-24): Deleted Account with the snowflake,
-            // ghost avatar, "last seen a long time ago", no
-            // username/phone/badges. The original screens derive
-            // the profile banner, the chat banner and the
-            // "Delete this chat" bar from this deleted/frozen
-            // user shape; identity data stays on the server and
-            // returns untouched when Admin unfreezes.
-            user.deleted = true;
-            user.first_name = "\u2744\uFE0F Deleted Account";
-            user.last_name = "";
-            user.username = null;
-            user.usernames.clear();
-            user.phone = null;
-            user.verified = false;
-            user.premium = false;
-            user.scam = false;
-            user.fake = false;
-            user.bot_verification_icon = 0;
-            user.photo = new TLRPC.TL_userProfilePhotoEmpty();
-            user.emoji_status = null;
-            user.stories_max_id = null;
-            TLRPC.TL_userStatusOffline offline =
-                    new TLRPC.TL_userStatusOffline();
-            offline.was_online = 0;
-            user.status = offline;
+            // Frozen account (original Telegram, corrected
+            // 2026-12-24): photo and all account info stay visible
+            // exactly as the app normally renders them -- NOT a
+            // Deleted Account. The freeze shows as the snowflake
+            // beside the name plus the original frozen texts in
+            // profile/chat; restrictions are enforced server-side
+            // (talk in existing chats only, no new chats, no bots).
+            if (user.first_name != null
+                    && !user.first_name.startsWith("\u2744")) {
+                user.first_name = "\u2744\uFE0F " + user.first_name;
+            }
             try {
                 java.lang.reflect.Field frozen =
                         user.getClass().getField("frozen");
                 frozen.setBoolean(user, true);
             } catch (Throwable ignored) {}
-            applyUserFlags(user);
-            return user;
         }
         preserveCachedIdentity(user, profile);
         applyUserFlags(user);
