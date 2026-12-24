@@ -954,17 +954,21 @@ final class FlashChats {
         }
         if (request instanceof TLRPC.TL_messages_search) {
             TLRPC.TL_messages_search req = (TLRPC.TL_messages_search) request;
-            searchMessages(req.peer, req.q, req.limit, req.top_msg_id,
-                    req.filter, req.offset_id, req.add_offset,
-                    req.max_id, req.min_id, cb);
+            // Signed limit is the media-paging direction in this
+            // TL layer: negative = newer than offset_id (PhotoViewer
+            // swipe), positive = older. There is no add_offset /
+            // max_id / min_id field on messages.search here.
+            searchMessages(req.peer, req.q, Math.abs(req.limit),
+                    req.top_msg_id, req.filter, req.offset_id,
+                    req.limit < 0 ? -1 : 0, 0, 0, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_messages_searchGlobal) {
             TLRPC.TL_messages_searchGlobal req =
                     (TLRPC.TL_messages_searchGlobal) request;
-            searchMessages(null, req.q, req.limit, 0, req.filter,
-                    req.offset_id, req.add_offset, req.max_id,
-                    req.min_id, cb);
+            searchMessages(null, req.q, Math.abs(req.limit), 0,
+                    req.filter, req.offset_id,
+                    req.limit < 0 ? -1 : 0, 0, 0, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getMessages) {

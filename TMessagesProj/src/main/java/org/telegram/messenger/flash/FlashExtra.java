@@ -1847,6 +1847,23 @@ final class FlashExtra {
             FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
             return;
         }
+        // Additional usernames owned by me are mine, not "taken":
+        // the Username screen checks each owned name and showed
+        // "already taken" + a generic error for @naruto/@flash.
+        if (FlashBridge.selfProfile != null) {
+            org.json.JSONArray owned = FlashBridge.selfProfile
+                    .optJSONArray("premium_usernames");
+            if (owned != null) {
+                for (int i = 0; i < owned.length(); i++) {
+                    org.json.JSONObject row = owned.optJSONObject(i);
+                    if (row != null && name.equals(
+                            row.optString("username", ""))) {
+                        FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        return;
+                    }
+                }
+            }
+        }
         FlashBridge.client().select("profiles",
                 "username=eq." + encode(name) + "&select=id",
                 new FlashSupabaseClient.Callback<JSONArray>() {
