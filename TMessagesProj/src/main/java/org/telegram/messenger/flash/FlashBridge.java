@@ -11344,6 +11344,11 @@ public final class FlashBridge {
      *  first wins and the other is dropped. */
     static void fetchNewerMessages(String chatUuid, TLRPC.Peer peer,
                                    int afterSeq) {
+        fetchNewerMessages(chatUuid, peer, afterSeq, 0);
+    }
+
+    private static void fetchNewerMessages(String chatUuid,
+            TLRPC.Peer peer, int afterSeq, int attempt) {
         if (chatUuid == null || peer == null || afterSeq <= 0) return;
         client().select("messages",
                 "chat_id=eq." + chatUuid + "&seq=gt." + afterSeq
@@ -11351,6 +11356,22 @@ public final class FlashBridge {
                         + "&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
+                        if (rows.length() == 0 && attempt < 3) {
+                            // Bot reply may land a beat after the
+                            // send response, or realtime may be down:
+                            // keep checking briefly so it paints in
+                            // the open chat without exit/re-enter
+                            // (BotFather, 2026-12-24). Id dedup makes
+                            // the realtime copy harmless.
+                            long delay = attempt == 0 ? 800
+                                    : attempt == 1 ? 2000 : 4000;
+                            FlashGuard.delayed(
+                                    "bot-reply-" + chatUuid + "-" + afterSeq,
+                                    delay,
+                                    () -> fetchNewerMessages(chatUuid, peer,
+                                            afterSeq, attempt + 1));
+                            return;
+                        }
                         String type = chatTypeOf(chatUuid);
                         for (int i = 0; i < rows.length(); i++) {
                             JSONObject row = rows.optJSONObject(i);
