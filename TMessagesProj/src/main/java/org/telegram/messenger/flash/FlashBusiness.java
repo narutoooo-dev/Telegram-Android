@@ -1128,45 +1128,99 @@ final class FlashBusiness {
     private static boolean handleSettings(TLObject request,
                                           RequestDelegate cb)
             throws Exception {
-        // Language: built-in packs only, but answer with real empty
-        // pack objects instead of FLASH_UNSUPPORTED/Unknown.
+        // Language packs from Naruto's server (lang_packs /
+        // lang_strings), original LocaleController cache/fallback:
+        // on any server failure answer the built-in en/ar metadata
+        // and an empty difference so internal strings stay in use.
         if (request instanceof TLRPC.TL_langpack_getLanguages) {
-            org.telegram.tgnet.Vector<TLRPC.TL_langPackLanguage> res =
-                    new org.telegram.tgnet.Vector<>(
-                            TLRPC.TL_langPackLanguage::TLdeserialize);
-            res.objects.add(language("en", "English", "English", false));
-            res.objects.add(language("ar", "Arabic", "العربية", true));
-            FlashBridge.ok(cb, res);
+            FlashBridge.client().select("lang_packs",
+                    "is_enabled=eq.true&select=*&order=sort_order.asc",
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    org.telegram.tgnet.Vector<TLRPC.TL_langPackLanguage> res =
+                            new org.telegram.tgnet.Vector<>(
+                                    TLRPC.TL_langPackLanguage::TLdeserialize);
+                    for (int i = 0; i < rows.length(); i++) {
+                        JSONObject row = rows.optJSONObject(i);
+                        if (row != null) res.objects.add(languageFromRow(row));
+                    }
+                    if (res.objects.isEmpty()) {
+                        res.objects.add(language("en", "English",
+                                "English", false));
+                        res.objects.add(language("ar", "Arabic",
+                                "العربية", true));
+                    }
+                    FlashBridge.ok(cb, res);
+                }
+                @Override public void onError(int c, String m) {
+                    org.telegram.tgnet.Vector<TLRPC.TL_langPackLanguage> res =
+                            new org.telegram.tgnet.Vector<>(
+                                    TLRPC.TL_langPackLanguage::TLdeserialize);
+                    res.objects.add(language("en", "English",
+                            "English", false));
+                    res.objects.add(language("ar", "Arabic",
+                            "العربية", true));
+                    FlashBridge.ok(cb, res);
+                }
+            });
             return true;
         }
         if (request instanceof TLRPC.TL_langpack_getLanguage) {
             String code = ((TLRPC.TL_langpack_getLanguage) request).lang_code;
-            FlashBridge.ok(cb, "ar".equals(code)
-                    ? language("ar", "Arabic", "العربية", true)
-                    : language("en", "English", "English", false));
+            String safe = code == null ? "en"
+                    : code.replaceAll("[^A-Za-z0-9_-]", "");
+            FlashBridge.client().select("lang_packs",
+                    "lang_code=eq." + safe + "&select=*&limit=1",
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    JSONObject row = rows.length() > 0
+                            ? rows.optJSONObject(0) : null;
+                    FlashBridge.ok(cb, row != null
+                            ? languageFromRow(row)
+                            : "ar".equals(safe)
+                                    ? language("ar", "Arabic",
+                                            "العربية", true)
+                                    : language("en", "English",
+                                            "English", false));
+                }
+                @Override public void onError(int c, String m) {
+                    FlashBridge.ok(cb, "ar".equals(safe)
+                            ? language("ar", "Arabic", "العربية", true)
+                            : language("en", "English", "English", false));
+                }
+            });
             return true;
         }
         if (request instanceof TLRPC.TL_langpack_getLangPack
                 || request instanceof TLRPC.TL_langpack_getStrings
                 || request instanceof TLRPC.TL_langpack_getDifference) {
-            TLRPC.TL_langPackDifference res =
-                    new TLRPC.TL_langPackDifference();
-            res.lang_code = request instanceof TLRPC.TL_langpack_getLangPack
+            String code = request instanceof TLRPC.TL_langpack_getLangPack
                     ? ((TLRPC.TL_langpack_getLangPack) request).lang_code
                     : request instanceof TLRPC.TL_langpack_getStrings
                     ? ((TLRPC.TL_langpack_getStrings) request).lang_code
                     : ((TLRPC.TL_langpack_getDifference) request).lang_code;
-            if (res.lang_code == null) res.lang_code = "en";
-            res.from_version = 0;
-            res.version = 1;
-            FlashBridge.ok(cb, res);
+            int fromVersion = request instanceof
+                    TLRPC.TL_langpack_getDifference
+                    ? ((TLRPC.TL_langpack_getDifference) request).from_version
+                    : 0;
+            java.util.List<String> keys = null;
+            if (request instanceof TLRPC.TL_langpack_getStrings) {
+                keys = ((TLRPC.TL_langpack_getStrings) request).keys;
+            }
+            langPackDifference(code, fromVersion, keys, cb);
             return true;
         }
         // Folders / chat settings
         if (request instanceof TLRPC.TL_messages_toggleDialogFilterTags) {
-            return boolSetting("settings", "folder_tags",
+            boolean enabled =
                     ((TLRPC.TL_messages_toggleDialogFilterTags) request)
-                            .enabled, cb);
+                            .enabled;
+            return jsonSetting("settings",
+                    json -> json.put("folder_tags", enabled),
+                    () -> {
+                        FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        FlashBridge.pushDialogFiltersUpdate();
+                    }, cb);
         }
         if (request instanceof TLRPC.TL_messages_updateDialogFiltersOrder) {
             Object order = field(request, "order");
@@ -1179,7 +1233,56 @@ final class FlashBusiness {
             }
             return jsonSetting("settings",
                     json -> json.put("folder_order", ids),
-                    () -> FlashBridge.ok(cb, new TLRPC.TL_boolTrue()), cb);
+                    () -> {
+                        // Persist order on the folder rows too, so
+                        // getDialogFilters (position order) and
+                        // other devices agree with the main screen.
+                        String me = FlashBridge.client().getUserId();
+                        FlashBridge.client().select("chat_folders",
+                                "owner_id=eq." + me
+                                        + "&select=id,client_id",
+                                new FlashSupabaseClient
+                                        .Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                for (int pos = 0; pos < ids.length();
+                                        pos++) {
+                                    int wanted = ids.optInt(pos, 0);
+                                    for (int i = 0; i < rows.length();
+                                            i++) {
+                                        JSONObject row =
+                                                rows.optJSONObject(i);
+                                        if (row == null) continue;
+                                        int clientId =
+                                                row.optInt("client_id", 0);
+                                        int id = clientId != 0 ? clientId
+                                                : FlashBridge.intId(
+                                                        row.optString("id"));
+                                        if (id != wanted) continue;
+                                        try {
+                                            FlashBridge.client().update(
+                                                    "chat_folders",
+                                                    "id=eq." + row
+                                                            .optString("id")
+                                                            + "&owner_id=eq."
+                                                            + me,
+                                                    new JSONObject().put(
+                                                            "position", pos),
+                                                    new FlashSupabaseClient
+                                                            .Callback<JSONArray>() {
+                                                @Override public void onSuccess(JSONArray r) {}
+                                                @Override public void onError(int c, String m) {}
+                                            });
+                                        } catch (Exception ignored) {}
+                                    }
+                                }
+                                FlashBridge.pushDialogFiltersUpdate();
+                            }
+                            @Override public void onError(int c, String m) {
+                                FlashBridge.pushDialogFiltersUpdate();
+                            }
+                        });
+                        FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                    }, cb);
         }
         if (request instanceof TLRPC.TL_messages_getSuggestedDialogFilters) {
             FlashBridge.ok(cb, new org.telegram.tgnet.Vector<>(
@@ -1674,16 +1777,45 @@ final class FlashBusiness {
         // saved_music table (profile music). An ids-only JSON branch
         // here intercepted it first, so profile music never saved.
         if (request instanceof TL_account.getSavedMusicIds) {
-            FlashExtra.getSettings("settings", json -> {
-                TL_account.TL_savedMusicIds res =
-                        new TL_account.TL_savedMusicIds();
-                JSONArray saved = json.optJSONArray("saved_music_ids");
-                if (saved != null) {
-                    for (int i = 0; i < saved.length(); i++) {
-                        res.ids.add(saved.optLong(i));
+            // Ids derive from the saved_music table (the save path
+            // writes there); the old settings ids-only copy is only
+            // a fallback for songs saved before the table existed.
+            String me = FlashBridge.client().getUserId();
+            FlashBridge.client().select("saved_music",
+                    "owner_id=eq." + me + "&select=media"
+                            + "&order=position.desc",
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    TL_account.TL_savedMusicIds res =
+                            new TL_account.TL_savedMusicIds();
+                    for (int i = 0; i < rows.length(); i++) {
+                        JSONObject row = rows.optJSONObject(i);
+                        JSONObject media = row == null ? null
+                                : row.optJSONObject("media");
+                        TLRPC.TL_document document = media == null
+                                ? null : FlashFiles.document(media);
+                        if (document != null && document.id != 0) {
+                            res.ids.add(document.id);
+                        }
                     }
+                    if (!res.ids.isEmpty()) {
+                        FlashBridge.ok(cb, res);
+                        return;
+                    }
+                    FlashExtra.getSettings("settings", json -> {
+                        JSONArray saved =
+                                json.optJSONArray("saved_music_ids");
+                        if (saved != null) {
+                            for (int i = 0; i < saved.length(); i++) {
+                                res.ids.add(saved.optLong(i));
+                            }
+                        }
+                        FlashBridge.ok(cb, res);
+                    });
                 }
-                FlashBridge.ok(cb, res);
+                @Override public void onError(int c, String m) {
+                    FlashBridge.ok(cb, new TL_account.TL_savedMusicIds());
+                }
             });
             return true;
         }
@@ -1844,6 +1976,132 @@ final class FlashBusiness {
         return null;
     }
 
+    private static TLRPC.TL_langPackLanguage languageFromRow(
+            JSONObject row) {
+        TLRPC.TL_langPackLanguage lang = new TLRPC.TL_langPackLanguage();
+        lang.lang_code = row.optString("lang_code", "en");
+        lang.name = row.optString("name", lang.lang_code);
+        lang.native_name = row.optString("native_name", lang.name);
+        lang.rtl = row.optBoolean("rtl", false);
+        lang.official = row.optBoolean("official", true);
+        String base = row.optString("base_lang_code", "");
+        lang.base_lang_code = "null".equals(base) ? "" : base;
+        String plural = row.optString("plural_code", "");
+        lang.plural_code = plural.isEmpty() || "null".equals(plural)
+                ? lang.lang_code : plural;
+        String url = row.optString("translations_url", "");
+        lang.translations_url = "null".equals(url) ? "" : url;
+        return lang;
+    }
+
+    private static void langPackDifference(String code, int fromVersion,
+            java.util.List<String> keys, RequestDelegate cb) {
+        String safe = code == null || code.isEmpty() ? "en"
+                : code.replaceAll("[^A-Za-z0-9_-]", "");
+        TLRPC.TL_langPackDifference empty =
+                new TLRPC.TL_langPackDifference();
+        empty.lang_code = safe;
+        empty.from_version = fromVersion;
+        empty.version = Math.max(1, fromVersion);
+        FlashBridge.client().select("lang_packs",
+                "lang_code=eq." + safe + "&is_enabled=eq.true"
+                        + "&select=version&limit=1",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+            @Override public void onSuccess(JSONArray packs) {
+                JSONObject pack = packs.length() > 0
+                        ? packs.optJSONObject(0) : null;
+                if (pack == null) {
+                    FlashBridge.ok(cb, empty);
+                    return;
+                }
+                int version = Math.max(1, pack.optInt("version", 1));
+                String query = "lang_code=eq." + safe
+                        + "&version=gt." + fromVersion
+                        + "&select=key,value,plural,is_deleted"
+                        + "&order=key.asc&limit=20000";
+                if (keys != null && !keys.isEmpty()) {
+                    StringBuilder in = new StringBuilder();
+                    for (String key : keys) {
+                        String clean = key == null ? ""
+                                : key.replaceAll("[^A-Za-z0-9_.-]", "");
+                        if (clean.isEmpty()) continue;
+                        if (in.length() > 0) in.append(",");
+                        in.append(clean);
+                    }
+                    if (in.length() == 0) {
+                        empty.version = version;
+                        FlashBridge.ok(cb, empty);
+                        return;
+                    }
+                    query = "lang_code=eq." + safe + "&key=in.(" + in + ")"
+                            + "&select=key,value,plural,is_deleted";
+                }
+                FlashBridge.client().select("lang_strings", query,
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        TLRPC.TL_langPackDifference res =
+                                new TLRPC.TL_langPackDifference();
+                        res.lang_code = safe;
+                        res.from_version = fromVersion;
+                        res.version = version;
+                        for (int i = 0; i < rows.length(); i++) {
+                            JSONObject row = rows.optJSONObject(i);
+                            if (row == null) continue;
+                            String key = row.optString("key", "");
+                            if (key.isEmpty()) continue;
+                            if (row.optBoolean("is_deleted", false)) {
+                                TLRPC.TL_langPackStringDeleted deleted =
+                                        new TLRPC.TL_langPackStringDeleted();
+                                deleted.key = key;
+                                res.strings.add(deleted);
+                                continue;
+                            }
+                            JSONObject plural =
+                                    row.optJSONObject("plural");
+                            if (plural != null) {
+                                TLRPC.TL_langPackStringPluralized item =
+                                        new TLRPC.TL_langPackStringPluralized();
+                                item.key = key;
+                                item.zero_value =
+                                        plural.optString("zero", null);
+                                item.one_value =
+                                        plural.optString("one", null);
+                                item.two_value =
+                                        plural.optString("two", null);
+                                item.few_value =
+                                        plural.optString("few", null);
+                                item.many_value =
+                                        plural.optString("many", null);
+                                item.other_value =
+                                        plural.optString("other", null);
+                                if (item.zero_value != null) item.flags |= 1;
+                                if (item.one_value != null) item.flags |= 2;
+                                if (item.two_value != null) item.flags |= 4;
+                                if (item.few_value != null) item.flags |= 8;
+                                if (item.many_value != null) item.flags |= 16;
+                                res.strings.add(item);
+                            } else {
+                                TLRPC.TL_langPackString item =
+                                        new TLRPC.TL_langPackString();
+                                item.key = key;
+                                item.value = row.optString("value", "");
+                                res.strings.add(item);
+                            }
+                        }
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int c, String m) {
+                        empty.version = version;
+                        FlashBridge.ok(cb, empty);
+                    }
+                });
+            }
+            @Override public void onError(int c, String m) {
+                FlashBridge.ok(cb, empty);
+            }
+        });
+    }
+
     private static TLRPC.TL_langPackLanguage language(String code,
             String name, String nativeName, boolean rtl) {
         TLRPC.TL_langPackLanguage lang = new TLRPC.TL_langPackLanguage();
@@ -1858,6 +2116,7 @@ final class FlashBusiness {
         return lang;
     }
 }
+
 
 
 

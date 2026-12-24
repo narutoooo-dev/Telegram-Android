@@ -943,44 +943,48 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TLRPC.TL_help_getAppUpdate) {
-            // Original update screen, driven by Admin min-version config
-            // (app_config via FlashBridge.loadAppConfig). versionCode is the
-            // raw APK versionCode; Admin sets the same raw number.
-            int currentCode = 0;
-            try {
-                currentCode = org.telegram.messenger.ApplicationLoader.applicationContext
-                        .getPackageManager().getPackageInfo(
-                                org.telegram.messenger.ApplicationLoader.applicationContext
-                                        .getPackageName(), 0).versionCode;
-            } catch (Exception ignored) {}
-            // Settings shows v13.4.6 (7421) while the raw APK
-            // versionCode is 74219: Admin sets the displayed number
-            // (7422), so compare against the displayed code too.
-            // Comparing raw-only made Admin updates never arrive.
-            int displayedCode = currentCode > 9999
-                    ? currentCode / 10 : currentCode;
-            if (FlashBridge.minAppVersionCode > 0
-                    && (displayedCode < FlashBridge.minAppVersionCode
-                        && currentCode < FlashBridge.minAppVersionCode
-                        || FlashBridge.minAppVersionCode < 100000
-                           && displayedCode
-                              < FlashBridge.minAppVersionCode)) {
-                TLRPC.TL_help_appUpdate update = new TLRPC.TL_help_appUpdate();
-                update.can_not_skip = FlashBridge.forceUpdate;
-                update.id = FlashBridge.minAppVersionCode;
-                update.version = FlashBridge.minVersionName == null
-                        || FlashBridge.minVersionName.isEmpty()
-                        ? String.valueOf(FlashBridge.minAppVersionCode)
-                        : FlashBridge.minVersionName;
-                update.text = FlashBridge.forceUpdateMessage == null
-                        || FlashBridge.forceUpdateMessage.isEmpty()
-                        ? "A new version is available. Please update."
-                        : FlashBridge.forceUpdateMessage;
-                update.url = FlashBridge.updateUrl == null ? "" : FlashBridge.updateUrl;
-                FlashBridge.ok(cb, update);
-            } else {
-                FlashBridge.ok(cb, new TLRPC.TL_help_noAppUpdate());
-            }
+            // Original update screen, driven by Admin min-version
+            // config. Fetch app_config fresh first: on an existing
+            // session the cached values were never loaded (only a
+            // fresh login loaded them), so Admin updates never
+            // arrived in Release.
+            FlashBridge.loadAppConfig(() -> {
+                int currentCode = 0;
+                try {
+                    currentCode = org.telegram.messenger.ApplicationLoader
+                            .applicationContext.getPackageManager()
+                            .getPackageInfo(org.telegram.messenger
+                                    .ApplicationLoader.applicationContext
+                                    .getPackageName(), 0).versionCode;
+                } catch (Exception ignored) {}
+                // Settings shows v13.4.7 (7422); raw APK versionCode
+                // appends a flavor digit (74229). Admin may store
+                // either scale (7422 or 74220/74229): normalize
+                // both sides to the displayed scale and compare.
+                int displayedCode = currentCode > 9999
+                        ? currentCode / 10 : currentCode;
+                int minCode = FlashBridge.minAppVersionCode;
+                int minDisplayed = minCode > 9999 ? minCode / 10 : minCode;
+                if (minDisplayed > 0 && displayedCode < minDisplayed) {
+                    TLRPC.TL_help_appUpdate update =
+                            new TLRPC.TL_help_appUpdate();
+                    update.can_not_skip = FlashBridge.forceUpdate;
+                    update.id = minDisplayed;
+                    update.version = FlashBridge.minVersionName == null
+                            || FlashBridge.minVersionName.isEmpty()
+                            ? String.valueOf(minDisplayed)
+                            : FlashBridge.minVersionName;
+                    update.text = FlashBridge.forceUpdateMessage == null
+                            || FlashBridge.forceUpdateMessage.isEmpty()
+                            ? "A new version is available. Please update."
+                            : FlashBridge.forceUpdateMessage;
+                    update.url = FlashBridge.updateUrl == null
+                            ? "" : FlashBridge.updateUrl;
+                    FlashBridge.ok(cb, update);
+                } else {
+                    FlashBridge.ok(cb, new TLRPC.TL_help_noAppUpdate());
+                }
+            });
             return true;
         }
         if (request instanceof TLRPC.TL_help_getNearestDc) {
@@ -1318,7 +1322,7 @@ final class FlashExtra {
         final TLRPC.TL_userFull giftHolder = new TLRPC.TL_userFull();
         final Object[] fullHolder = new Object[2];
         final java.util.concurrent.atomic.AtomicInteger gatePending =
-                new java.util.concurrent.atomic.AtomicInteger(4);
+                new java.util.concurrent.atomic.AtomicInteger(5);
         final Runnable gate = () -> {
             if (gatePending.decrementAndGet() > 0) return;
             TLRPC.TL_users_userFull res =
@@ -1335,6 +1339,10 @@ final class FlashExtra {
             // round-trip drops the badge on reopen.
             full.stars_rating = giftHolder.stars_rating;
             if (full.stars_rating != null) full.flags2 |= 1 << 17;
+            // Profile song pill (new design) renders only from
+            // userInfo.saved_music; flags2.21 on the wire.
+            full.saved_music = giftHolder.saved_music;
+            if (full.saved_music != null) full.flags2 |= 1 << 21;
             FlashBridge.ok(cb, res);
         };
         ArrayList<String> prefetchIds = new ArrayList<>();
@@ -1342,6 +1350,7 @@ final class FlashExtra {
         FlashBridge.loadVisiblePhones(prefetchIds, gate);
         applyGiftCount(giftHolder, userId, selfPrefetch, gate);
         applyStarRating(giftHolder, userId, gate);
+        applySavedMusic(giftHolder, userId, gate);
         // Scrubbed server read (v48): direct profiles select showed
         // photo/bio/birthday to every second account regardless of
         // the owner's privacy settings.
@@ -1525,6 +1534,39 @@ final class FlashExtra {
      * round-trip dropped the count and the tab vanished on reopen.
      * A failed count never blocks the profile itself.
      */
+    /** First saved profile song, privacy-gated on the server. */
+    private static void applySavedMusic(TLRPC.TL_userFull full,
+            String userId, Runnable done) {
+        try {
+            FlashBridge.client().rpc("flash_saved_music",
+                    new JSONObject().put("p_owner", userId)
+                            .put("p_offset", 0).put("p_limit", 1),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            try {
+                                JSONObject row = rows.length() > 0
+                                        ? rows.optJSONObject(0) : null;
+                                JSONObject media = row == null ? null
+                                        : row.optJSONObject("media");
+                                if (media != null) {
+                                    full.saved_music =
+                                            FlashFiles.document(media);
+                                    if (full.saved_music != null) {
+                                        full.flags2 |= 1 << 21;
+                                    }
+                                }
+                            } catch (Exception ignored) {}
+                            done.run();
+                        }
+                        @Override public void onError(int code, String msg) {
+                            done.run();
+                        }
+                    });
+        } catch (Exception e) {
+            done.run();
+        }
+    }
+
     private static void applyGiftCount(TLRPC.TL_userFull full,
             String userId, boolean self, Runnable done) {
         String filter = "owner_id=eq." + userId
@@ -2231,21 +2273,25 @@ final class FlashExtra {
     // ---------- resolve / QR ----------
 
     private static void resolveUsername(String username, RequestDelegate cb) {
-        String name = username == null ? "" : username.trim().toLowerCase()
-                .replace("@", "");
+        String name = username == null ? "" : username.trim()
+                .toLowerCase(java.util.Locale.ROOT);
+        name = name.replaceFirst(
+                "^(https?://)?(www\\.)?(flash\\.deltadev\\.me|t\\.me"
+                        + "|telegram\\.me)/", "");
+        name = name.split("[/?#]")[0].replace("@", "").trim();
         if (name.isEmpty()) {
             FlashBridge.err(cb, 400, "USERNAME_NOT_OCCUPIED");
             return;
         }
-        // Server resolve first: it covers primary + additional +
-        // 3-character premium usernames, channels/groups and bots
-        // in one answer. The old client chain only matched
-        // profiles.username, so @flash/@official (additional) and
-        // short premium names said "no account with this username"
-        // even though the link preview was correct (2026-12-24).
+        final String cleanName = name;
+        // Server resolve returns the complete entity payload
+        // (primary + additional + 3-character owned usernames,
+        // user/chat/bot). Build the peer directly from it; the
+        // legacy chain is only a fallback and must check every
+        // entity type before saying the username does not exist.
         try {
             FlashBridge.client().rpc("resolve_username",
-                    new JSONObject().put("p_username", name),
+                    new JSONObject().put("p_username", cleanName),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             JSONObject r = null;
@@ -2264,103 +2310,193 @@ final class FlashExtra {
                                     : r.optString("id", null);
                             if (type == null || id == null
                                     || id.isEmpty() || "null".equals(id)) {
-                                resolveUsernameLegacy(name, cb);
+                                resolveUsernameLegacy(cleanName, cb);
                                 return;
                             }
                             if ("chat".equals(type)) {
-                                FlashBridge.client().select("chats",
-                                        "id=eq." + encode(id)
-                                                + "&select=*",
-                                        new FlashSupabaseClient
-                                                .Callback<JSONArray>() {
-                                            @Override public void onSuccess(
-                                                    JSONArray chats) {
-                                                JSONObject chat =
-                                                        chats.length() > 0
-                                                        ? chats.optJSONObject(0)
-                                                        : null;
-                                                if (chat == null) {
-                                                    resolveUsernameLegacy(
-                                                            name, cb);
-                                                    return;
-                                                }
-                                                TLRPC.TL_contacts_resolvedPeer
-                                                        res = new TLRPC
-                                                        .TL_contacts_resolvedPeer();
-                                                res.peer = FlashBridge.peerFor(
-                                                        chat.optString(
-                                                                "type",
-                                                                "group"),
-                                                        chat.optString("id"),
-                                                        null);
-                                                res.chats.add(
-                                                        FlashBridge.toChat(
-                                                                chat, 0));
-                                                FlashBridge.ok(cb, res);
-                                            }
-                                            @Override public void onError(
-                                                    int code, String msg) {
-                                                resolveUsernameLegacy(
-                                                        name, cb);
-                                            }
-                                        });
+                                JSONObject chat = r.optJSONObject("chat");
+                                if (chat == null) {
+                                    resolveChatById(id, cleanName, cb);
+                                    return;
+                                }
+                                TLRPC.TL_contacts_resolvedPeer res =
+                                        new TLRPC.TL_contacts_resolvedPeer();
+                                res.peer = FlashBridge.peerFor(
+                                        chat.optString("type", "group"),
+                                        chat.optString("id"), null);
+                                res.chats.add(FlashBridge.toChat(chat,
+                                        chat.optInt(
+                                                "_participants_count", 0)));
+                                FlashBridge.ok(cb, res);
                                 return;
                             }
-                            // user (incl. bots stored as profiles)
-                            FlashBridge.client().select("profiles",
-                                    "id=eq." + encode(id) + "&select="
-                                            + FlashBridge.PROFILE_SELECT,
-                                    new FlashSupabaseClient
-                                            .Callback<JSONArray>() {
-                                        @Override public void onSuccess(
-                                                JSONArray rows2) {
-                                            JSONObject profile =
-                                                    rows2.length() > 0
-                                                    ? rows2.optJSONObject(0)
-                                                    : null;
-                                            if (profile == null) {
-                                                resolveUsernameLegacy(
-                                                        name, cb);
-                                                return;
-                                            }
-                                            TLRPC.TL_contacts_resolvedPeer
-                                                    res = new TLRPC
-                                                    .TL_contacts_resolvedPeer();
-                                            TLRPC.TL_peerUser peer =
-                                                    new TLRPC.TL_peerUser();
-                                            peer.user_id = FlashBridge
-                                                    .longId(profile
-                                                            .optString("id"));
-                                            res.peer = peer;
-                                            res.users.add(FlashBridge.toUser(
-                                                    profile,
-                                                    profile.optString("id")
-                                                            .equals(FlashBridge
-                                                                    .client()
-                                                                    .getUserId())));
-                                            FlashBridge.ok(cb, res);
-                                        }
-                                        @Override public void onError(
-                                                int code, String msg) {
-                                            resolveUsernameLegacy(name, cb);
-                                        }
-                                    });
+                            if ("bot".equals(type)) {
+                                JSONObject bot = r.optJSONObject("bot");
+                                if (bot == null) {
+                                    resolveBotById(id, cleanName, cb);
+                                    return;
+                                }
+                                TLRPC.TL_contacts_resolvedPeer res =
+                                        new TLRPC.TL_contacts_resolvedPeer();
+                                TLRPC.TL_peerUser peer =
+                                        new TLRPC.TL_peerUser();
+                                peer.user_id = FlashBridge.longId(
+                                        bot.optString("id"));
+                                res.peer = peer;
+                                res.users.add(FlashBridge.botUser(bot));
+                                FlashBridge.ok(cb, res);
+                                return;
+                            }
+                            JSONObject profile = r.optJSONObject("profile");
+                            if (profile == null) {
+                                resolveUserById(id, cleanName, cb);
+                                return;
+                            }
+                            TLRPC.TL_contacts_resolvedPeer res =
+                                    new TLRPC.TL_contacts_resolvedPeer();
+                            TLRPC.TL_peerUser peer =
+                                    new TLRPC.TL_peerUser();
+                            peer.user_id = FlashBridge.longId(
+                                    profile.optString("id"));
+                            res.peer = peer;
+                            res.users.add(FlashBridge.toUser(profile,
+                                    profile.optString("id").equals(
+                                            FlashBridge.client()
+                                                    .getUserId())));
+                            FlashBridge.ok(cb, res);
                         }
                         @Override public void onError(int code, String msg) {
-                            resolveUsernameLegacy(name, cb);
+                            resolveUsernameLegacy(cleanName, cb);
                         }
                     });
             return;
         } catch (Exception e) {
             // fall through to the legacy chain
         }
-        resolveUsernameLegacy(name, cb);
+        resolveUsernameLegacy(cleanName, cb);
+    }
+
+    private static void resolveUserById(String id, String name,
+            RequestDelegate cb) {
+        FlashBridge.client().select("profiles",
+                "id=eq." + encode(id) + "&select="
+                        + FlashBridge.PROFILE_SELECT,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject profile = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        if (profile == null) {
+                            resolveUsernameLegacy(name, cb);
+                            return;
+                        }
+                        TLRPC.TL_contacts_resolvedPeer res =
+                                new TLRPC.TL_contacts_resolvedPeer();
+                        TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
+                        peer.user_id = FlashBridge.longId(
+                                profile.optString("id"));
+                        res.peer = peer;
+                        res.users.add(FlashBridge.toUser(profile,
+                                profile.optString("id").equals(
+                                        FlashBridge.client().getUserId())));
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        resolveUsernameLegacy(name, cb);
+                    }
+                });
+    }
+
+    private static void resolveChatById(String id, String name,
+            RequestDelegate cb) {
+        FlashBridge.client().select("chats",
+                "id=eq." + encode(id) + "&select=*",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject chat = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        if (chat == null) {
+                            resolveUsernameLegacy(name, cb);
+                            return;
+                        }
+                        TLRPC.TL_contacts_resolvedPeer res =
+                                new TLRPC.TL_contacts_resolvedPeer();
+                        res.peer = FlashBridge.peerFor(
+                                chat.optString("type", "group"),
+                                chat.optString("id"), null);
+                        res.chats.add(FlashBridge.toChat(chat, 0));
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        resolveUsernameLegacy(name, cb);
+                    }
+                });
+    }
+
+    private static void resolveBotById(String id, String name,
+            RequestDelegate cb) {
+        FlashBridge.selectBots("id=eq." + encode(id)
+                        + "&is_active=eq.true",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject bot = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        if (bot == null) {
+                            resolveUsernameLegacy(name, cb);
+                            return;
+                        }
+                        TLRPC.TL_contacts_resolvedPeer res =
+                                new TLRPC.TL_contacts_resolvedPeer();
+                        TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
+                        peer.user_id = FlashBridge.longId(
+                                bot.optString("id"));
+                        res.peer = peer;
+                        res.users.add(FlashBridge.botUser(bot));
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        resolveUsernameLegacy(name, cb);
+                    }
+                });
     }
 
     private static void resolveUsernameLegacy(String name,
             RequestDelegate cb) {
+        // Additional / 3-character owned usernames first: the old
+        // chain only matched primary columns, so any RPC miss made
+        // @flash/@official and chat additional names "not exist".
+        FlashBridge.client().select("premium_usernames",
+                "username=eq." + encode(name)
+                        + "&status=eq.owned&is_active=eq.true"
+                        + "&select=owner_id,owner_chat_id",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject row = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        String owner = row == null ? null
+                                : FlashBridge.cleanText(
+                                        row.optString("owner_id", null));
+                        String ownerChat = row == null ? null
+                                : FlashBridge.cleanText(row.optString(
+                                        "owner_chat_id", null));
+                        if (owner != null) {
+                            resolveUserById(owner, name, cb);
+                        } else if (ownerChat != null) {
+                            resolveChatById(ownerChat, name, cb);
+                        } else {
+                            resolvePrimaryUsername(name, cb);
+                        }
+                    }
+                    @Override public void onError(int code, String msg) {
+                        resolvePrimaryUsername(name, cb);
+                    }
+                });
+    }
+
+    private static void resolvePrimaryUsername(String name,
+            RequestDelegate cb) {
         FlashBridge.client().select("profiles",
-                "username=eq." + encode(name) + "&select=" + FlashBridge.PROFILE_SELECT,
+                "username=eq." + encode(name) + "&select="
+                        + FlashBridge.PROFILE_SELECT,
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject profile = rows.length() > 0
@@ -2368,77 +2504,86 @@ final class FlashExtra {
                         if (profile != null) {
                             TLRPC.TL_contacts_resolvedPeer res =
                                     new TLRPC.TL_contacts_resolvedPeer();
-                            TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
-                            peer.user_id = FlashBridge.longId(profile.optString("id"));
+                            TLRPC.TL_peerUser peer =
+                                    new TLRPC.TL_peerUser();
+                            peer.user_id = FlashBridge.longId(
+                                    profile.optString("id"));
                             res.peer = peer;
                             res.users.add(FlashBridge.toUser(profile,
                                     profile.optString("id").equals(
-                                            FlashBridge.client().getUserId())));
+                                            FlashBridge.client()
+                                                    .getUserId())));
                             FlashBridge.ok(cb, res);
                             return;
                         }
-                        // @botfather stays reserved as an alias for the
-                        // system bot even if the owner renamed it, so
-                        // old links / deep links keep resolving.
-                        String botFilter = "botfather".equals(name)
-                                ? "or=(username.eq.botfather,is_system.eq.true)"
-                                        + "&is_active=eq.true&limit=1"
-                                : "username=eq." + encode(name)
-                                        + "&is_active=eq.true";
-                        FlashBridge.selectBots(botFilter,
-                                new FlashSupabaseClient.Callback<JSONArray>() {
-                                    @Override public void onSuccess(JSONArray bots) {
-                                        JSONObject bot = bots.length() > 0
-                                                ? bots.optJSONObject(0) : null;
-                                        if (bot != null) {
-                                            TLRPC.TL_contacts_resolvedPeer res =
-                                                    new TLRPC.TL_contacts_resolvedPeer();
-                                            TLRPC.TL_peerUser peer =
-                                                    new TLRPC.TL_peerUser();
-                                            peer.user_id = FlashBridge.longId(
-                                                    bot.optString("id"));
-                                            res.peer = peer;
-                                            res.users.add(FlashBridge.botUser(bot));
-                                            FlashBridge.ok(cb, res);
-                                            return;
-                                        }
-                                        resolveChatUsername(name, cb);
-                                    }
-                                    @Override public void onError(int code, String msg) {
-                                        resolveChatUsername(name, cb);
-                                    }
-                                });
+                        resolveBotUsername(name, cb);
                     }
                     @Override public void onError(int code, String msg) {
-                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        // A profile-select failure must never poison
+                        // bot/channel resolution.
+                        resolveBotUsername(name, cb);
                     }
                 });
     }
 
-    private static void resolveChatUsername(String name, RequestDelegate cb) {
-                        FlashBridge.client().select("chats",
-                                "username=eq." + encode(name) + "&select=*",
-                                new FlashSupabaseClient.Callback<JSONArray>() {
-                                    @Override public void onSuccess(JSONArray chats) {
-                                        JSONObject chat = chats.length() > 0
-                                                ? chats.optJSONObject(0) : null;
-                                        if (chat == null) {
-                                            FlashBridge.err(cb, 400,
-                                                    "USERNAME_NOT_OCCUPIED");
-                                            return;
-                                        }
-                                        TLRPC.TL_contacts_resolvedPeer res =
-                                                new TLRPC.TL_contacts_resolvedPeer();
-                                        String type = chat.optString("type", "group");
-                                        res.peer = FlashBridge.peerFor(type,
-                                                chat.optString("id"), null);
-                                        res.chats.add(FlashBridge.toChat(chat, 0));
-                                        FlashBridge.ok(cb, res);
-                                    }
-                                    @Override public void onError(int code, String msg) {
-                                        FlashBridge.err(cb, 500, "FLASH_ERROR");
-                                    }
-                                });
+    private static void resolveBotUsername(String name,
+            RequestDelegate cb) {
+        String botFilter = "botfather".equals(name)
+                ? "or=(username.eq.botfather,is_system.eq.true)"
+                        + "&is_active=eq.true&limit=1"
+                : "username=eq." + encode(name) + "&is_active=eq.true";
+        FlashBridge.selectBots(botFilter,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray bots) {
+                        JSONObject bot = bots.length() > 0
+                                ? bots.optJSONObject(0) : null;
+                        if (bot != null) {
+                            TLRPC.TL_contacts_resolvedPeer res =
+                                    new TLRPC.TL_contacts_resolvedPeer();
+                            TLRPC.TL_peerUser peer =
+                                    new TLRPC.TL_peerUser();
+                            peer.user_id = FlashBridge.longId(
+                                    bot.optString("id"));
+                            res.peer = peer;
+                            res.users.add(FlashBridge.botUser(bot));
+                            FlashBridge.ok(cb, res);
+                            return;
+                        }
+                        resolveChatUsername(name, cb);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        resolveChatUsername(name, cb);
+                    }
+                });
+    }
+
+    private static void resolveChatUsername(String name,
+            RequestDelegate cb) {
+        FlashBridge.client().select("chats",
+                "username=eq." + encode(name)
+                        + "&is_public=eq.true&select=*",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray chats) {
+                        JSONObject chat = chats.length() > 0
+                                ? chats.optJSONObject(0) : null;
+                        if (chat == null) {
+                            FlashBridge.err(cb, 400,
+                                    "USERNAME_NOT_OCCUPIED");
+                            return;
+                        }
+                        TLRPC.TL_contacts_resolvedPeer res =
+                                new TLRPC.TL_contacts_resolvedPeer();
+                        String type = chat.optString("type", "group");
+                        res.peer = FlashBridge.peerFor(type,
+                                chat.optString("id"), null);
+                        res.chats.add(FlashBridge.toChat(chat, 0));
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        FlashBridge.err(cb, 400,
+                                "USERNAME_NOT_OCCUPIED");
+                    }
+                });
     }
 
     private static void resolvePhone(String phone, RequestDelegate cb) {
@@ -3198,6 +3343,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 

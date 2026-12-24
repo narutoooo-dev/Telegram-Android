@@ -210,7 +210,7 @@ public class Browser {
         if (host == null) {
             return false;
         }
-        if ("flash.deltadev.me".equalsIgnoreCase(host)) {
+        if ("flash.deltadev.me".equalsIgnoreCase(host) || "www.flash.deltadev.me".equalsIgnoreCase(host)) {
             return true;
         }
         try {
@@ -411,6 +411,7 @@ public class Browser {
         if (context == null || uri == null) {
             return;
         }
+        uri = normalizeFlashUri(uri);
         FeedReports.pendingLink.opened(uri.toString()); // a chat's open_link, sent at the open
         if (!keepWebAuthTokens) {
             uri = withoutWebAuthTokens(uri);
@@ -802,11 +803,33 @@ public class Browser {
         return false;
     }
 
+    /** Schemeless flash.deltadev.me/<username> (typed in chat) has
+     *  no host authority, so it was treated as external and never
+     *  opened in-app. Normalize our domain (and t.me) to https. */
+    public static Uri normalizeFlashUri(Uri uri) {
+        if (uri == null) return null;
+        String value = uri.toString();
+        String lower = value.toLowerCase();
+        String[] hosts = {"flash.deltadev.me/", "www.flash.deltadev.me/",
+                "t.me/", "telegram.me/"};
+        for (String host : hosts) {
+            if (lower.startsWith(host)) {
+                return Uri.parse("https://" + value);
+            }
+        }
+        if (lower.equals("flash.deltadev.me")
+                || lower.equals("www.flash.deltadev.me")) {
+            return Uri.parse("https://" + value);
+        }
+        return uri;
+    }
+
     public static boolean isInternalUri(Uri uri, boolean[] forceBrowser) {
         return isInternalUri(uri, false, forceBrowser);
     }
 
     public static boolean isInternalUri(Uri uri, boolean all, boolean[] forceBrowser) {
+        uri = normalizeFlashUri(uri);
         String host = AndroidUtilities.getHostAuthority(uri);
         host = host != null ? host.toLowerCase() : "";
 
@@ -862,7 +885,11 @@ public class Browser {
                     return true;
                 }
                 path = path.substring(1).toLowerCase();
-                if (path.equals("iv") || path.startsWith("s/")) {
+                // iv / s/ are browser surfaces on t.me only; on our
+                // domain LaunchActivity handles s/ (channel preview)
+                // in-app like the original.
+                if (!isFlashLinkHost(host)
+                        && (path.equals("iv") || path.startsWith("s/"))) {
                     if (forceBrowser != null) {
                         forceBrowser[0] = true;
                     }
@@ -1050,5 +1077,6 @@ public class Browser {
     }
 
 }
+
 
 

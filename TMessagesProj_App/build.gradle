@@ -141,12 +141,15 @@ android {
         }
     }
 
-    defaultConfig.versionCode = Integer.parseInt(APP_VERSION_CODE)
+    // 13.4.7: displayed code 7422 (flavor digit appended by plugin),
+    // matching the Admin min-version so the update prompt clears
+    // after installing this build instead of looping.
+    defaultConfig.versionCode = Integer.parseInt(APP_VERSION_CODE) + 1
 
     defaultConfig {
         minSdk 23
         targetSdk 36
-        versionName APP_VERSION_NAME
+        versionName "13.4.7"
         ndkVersion "27.2.12479018"
 
         multiDexEnabled true
@@ -178,3 +181,4 @@ telegramApp {
 }
 
 apply plugin: 'com.google.gms.google-services'
+

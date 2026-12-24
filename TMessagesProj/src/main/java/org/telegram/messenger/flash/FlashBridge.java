@@ -318,6 +318,18 @@ public final class FlashBridge {
         if (selfProfile != null
                 && me.equals(selfProfile.optString("id"))) {
             try {
+                JSONArray newNames = profile.optJSONArray("usernames");
+                if (newNames == null) {
+                    newNames = profile.optJSONArray("premium_usernames");
+                }
+                JSONArray oldNames = selfProfile.optJSONArray("usernames");
+                if (oldNames == null) {
+                    oldNames = selfProfile.optJSONArray("premium_usernames");
+                }
+                if ((newNames == null || newNames.length() == 0)
+                        && oldNames != null && oldNames.length() > 0) {
+                    profile.put("usernames", oldNames);
+                }
                 java.util.Iterator<String> keys = selfProfile.keys();
                 while (keys.hasNext()) {
                     String key = keys.next();
@@ -383,9 +395,16 @@ public final class FlashBridge {
         // grant (verified/official/Premium/username) reaches the own
         // profile without a relogin. Explicit null username is a
         // complete answer and is not refetched in a loop.
+        JSONArray knownNames = selfProfile == null ? null
+                : selfProfile.optJSONArray("usernames");
+        if (knownNames == null && selfProfile != null) {
+            knownNames = selfProfile.optJSONArray("premium_usernames");
+        }
         boolean complete = selfProfile != null
                 && me != null && me.equals(selfProfile.optString("id"))
-                && selfProfile.has("username");
+                && selfProfile.has("username")
+                && (selfProfile.isNull("username")
+                    || (knownNames != null && knownNames.length() > 0));
         boolean fresh = System.currentTimeMillis()
                 - lastSelfProfileFetchAt < 60_000;
         if (me == null || (complete && fresh)) {
@@ -1641,7 +1660,14 @@ public final class FlashBridge {
                     || "app_limits".equals(table)) {
                 // Admin rollout/config change: reload config + dialogs
                 // so gated surfaces move without an app restart.
-                loadAppConfig();
+                loadAppConfig(() -> AndroidUtilitiesRun(() -> {
+                    try {
+                        if (org.telegram.ui.LaunchActivity.instance != null) {
+                            org.telegram.ui.LaunchActivity.instance
+                                    .checkAppUpdate(true, null);
+                        }
+                    } catch (Throwable ignored) {}
+                }));
                 loadDialogs(null);
             } else if ("premium_usernames".equals(table)) {
                 // Admin grant/revoke/transfer/reorder of additional
@@ -1662,6 +1688,7 @@ public final class FlashBridge {
                     || "feed_post_reactions".equals(table)
                     || "story_hidden_peers".equals(table)
                     || "story_read_state".equals(table)
+                    || "saved_reaction_tags".equals(table)
                     || "bot_blocks".equals(table)
                     || "forum_topic_members".equals(table)
                     || "group_call_rooms".equals(table)
@@ -1698,6 +1725,9 @@ public final class FlashBridge {
                     || "chat_join_requests".equals(table)
                     || "contacts".equals(table)
                     || "blocks".equals(table) || "chat_folders".equals(table)) {
+                if ("chat_folders".equals(table)) {
+                    pushDialogFiltersUpdate();
+                }
                 JSONObject changed = record != null ? record : oldRecord;
                 if (changed != null && "chat_members".equals(table)) {
                     // Role/label/anonymous may have changed: drop the
@@ -2080,6 +2110,14 @@ public final class FlashBridge {
      * compiling against the generated TL classes without a
      * hand-copied schema. No new screens, no substitute emoji.
      */
+    static void pushDialogFiltersUpdate() {
+        try {
+            TLRPC.TL_updates updates = new TLRPC.TL_updates();
+            updates.updates.add(new TL_update.TL_updateDialogFilters());
+            pushUpdates(updates);
+        } catch (Throwable ignored) {}
+    }
+
     private static boolean handleSavedTags(TLObject object,
                                            RequestDelegate cb) {
         String name = object.getClass().getSimpleName();
@@ -2462,6 +2500,7 @@ public final class FlashBridge {
             }
             lastStartupSyncAt = now;
             applyLinkPrefix();
+            loadAppConfig(null);
             FlashConnection.refresh();
             client().ensureFreshSession();
             try { startRealtime(); } catch (Throwable e) {
@@ -2560,6 +2599,13 @@ public final class FlashBridge {
                                 } else {
                                     finishDialogsLoad();
                                 }
+                                // Bootstrap me now carries usernames;
+                                // still refresh the full self profile
+                                // once so Usernames order/profile can
+                                // never sit on a partial copy, and tell
+                                // the original folder tabs to reload.
+                                ensureSelfProfile(null);
+                                pushDialogFiltersUpdate();
                             } catch (Throwable e) {
                                 if (e instanceof VirtualMachineError) {
                                     throw (VirtualMachineError) e;
@@ -3330,7 +3376,7 @@ public final class FlashBridge {
                         rememberViewerRole(profile);
                         try { FlashPush.registerCurrent(); } catch (Exception e) { FileLog.e(e); }
                         try { startRealtime(); } catch (Exception e) { FileLog.e(e); }
-                        loadAppConfig();
+                        loadAppConfig(null);
                         syncSelfPhone(() -> {
                             setPresence(true);
                             String name = profile == null ? ""
@@ -3389,7 +3435,7 @@ public final class FlashBridge {
         } catch (Exception ignored) {}
     }
 
-    private static void loadAppConfig() {
+    static void loadAppConfig(Runnable done) {
         client().select("app_config", "select=key,value",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
@@ -3416,8 +3462,11 @@ public final class FlashBridge {
                                 }
                             }
                         }
+                        if (done != null) done.run();
                     }
-                    @Override public void onError(int code, String msg) {}
+                    @Override public void onError(int code, String msg) {
+                        if (done != null) done.run();
+                    }
                 });
     }
 
@@ -3681,56 +3730,69 @@ public final class FlashBridge {
             String fullName = (user.first_name + " " + user.last_name).trim();
             if (!fullName.isEmpty()) nameByUser.put(uid, fullName);
         }
-        if (username != null) {
-            user.username = username;
-            // Multiple usernames (v59): owned set from the embed, in
+        {
+            // Multiple usernames: owned set from the embed, in
             // display_order; first active is the public username.
-            // Falls back to the single primary when no embed arrived
-            // (RPC profile rows) so nothing regresses.
+            // Parsed even when profiles.username is null (desync must
+            // not discard owned names); falls back to the single
+            // primary when no embed arrived.
             JSONArray owned = profile.optJSONArray("premium_usernames");
             if (owned == null) owned = profile.optJSONArray("usernames");
             java.util.ArrayList<JSONObject> rows =
                     new java.util.ArrayList<>();
             if (owned != null) {
+                java.util.HashSet<String> seen =
+                        new java.util.HashSet<>();
                 for (int i = 0; i < owned.length(); i++) {
                     JSONObject r = owned.optJSONObject(i);
-                    if (r != null && !"owned".equals(
-                            r.optString("status", "owned"))) continue;
-                    if (r != null) rows.add(r);
+                    if (r == null) continue;
+                    if (!"owned".equals(r.optString("status", "owned"))) {
+                        continue;
+                    }
+                    String name = cleanText(r.optString("username", null));
+                    if (name == null || !seen.add(name.toLowerCase(
+                            java.util.Locale.ROOT))) continue;
+                    rows.add(r);
                 }
                 rows.sort((a, b) -> Integer.compare(
                         a.optInt("display_order", 0),
                         b.optInt("display_order", 0)));
             }
-            if (rows.isEmpty()) {
-                TLRPC.TL_username active = new TLRPC.TL_username();
-                active.username = username;
-                active.active = true;
-                active.editable = self
-                        || (viewerIsOwner() && "botfather".equals(username));
-                user.usernames.add(active);
-            } else {
-                for (JSONObject r : rows) {
-                    String name = cleanText(r.optString("username", null));
-                    if (name == null) continue;
-                    TLRPC.TL_username u = new TLRPC.TL_username();
-                    u.username = name;
-                    u.active = r.optBoolean("is_active",
-                            r.optBoolean("active", true));
-                    u.editable = self && r.optBoolean("is_editable",
-                            r.optBoolean("editable", false));
-                    user.usernames.add(u);
-                    if (u.active && username.equals(
-                            user.username)) {
-                        // keep server primary; order already encodes it
+            for (JSONObject r : rows) {
+                String name = cleanText(r.optString("username", null));
+                if (name == null) continue;
+                TLRPC.TL_username u = new TLRPC.TL_username();
+                u.username = name;
+                u.active = r.optBoolean("is_active",
+                        r.optBoolean("active", true));
+                u.editable = self && r.optBoolean("is_editable",
+                        r.optBoolean("editable", false));
+                user.usernames.add(u);
+            }
+            if (username != null) {
+                boolean present = false;
+                for (TLRPC.TL_username u : user.usernames) {
+                    if (username.equalsIgnoreCase(u.username)) {
+                        present = true;
+                        break;
                     }
                 }
-                if (user.usernames.isEmpty()) {
+                if (!present) {
                     TLRPC.TL_username active = new TLRPC.TL_username();
                     active.username = username;
                     active.active = true;
-                    active.editable = self;
-                    user.usernames.add(active);
+                    active.editable = self
+                            || (viewerIsOwner()
+                                && "botfather".equals(username));
+                    user.usernames.add(0, active);
+                }
+                user.username = username;
+            } else {
+                for (TLRPC.TL_username u : user.usernames) {
+                    if (u.active) {
+                        user.username = u.username;
+                        break;
+                    }
                 }
             }
         }
@@ -3880,8 +3942,11 @@ public final class FlashBridge {
                     || !profile.has("is_official");
             boolean needEmoji = !profile.has("emoji_status_document_id")
                     && !profile.has("collectible_style");
+            JSONArray names = profile.optJSONArray("usernames");
+            if (names == null) names = profile.optJSONArray("premium_usernames");
+            boolean needUsernames = names == null || names.length() == 0;
             if (!needUsername && !needName && !needPhoto
-                    && !needBadges && !needEmoji) return;
+                    && !needBadges && !needEmoji && !needUsernames) return;
             TLRPC.User cached = null;
             try {
                 cached = MessagesController.getInstance(
@@ -3905,13 +3970,15 @@ public final class FlashBridge {
                 return;
             }
             if (cached == null || cached.id != user.id) return;
-            if (needUsername && cached.username != null
+            if (needUsernames && cached.usernames != null
+                    && cached.usernames.size() > user.usernames.size()) {
+                user.usernames.clear();
+                user.usernames.addAll(cached.usernames);
+            }
+            if ((needUsername || user.username == null)
+                    && cached.username != null
                     && !cached.username.isEmpty()) {
                 user.username = cached.username;
-                if (user.usernames.isEmpty()
-                        && cached.usernames != null) {
-                    user.usernames.addAll(cached.usernames);
-                }
             }
             if (needName) {
                 if ((user.first_name == null || user.first_name.isEmpty())
@@ -4671,13 +4738,65 @@ public final class FlashBridge {
         noteNoForwards(chat);
         result.slowmode_enabled = chat.optInt("slow_mode_seconds", 0) > 0;
         String username = cleanText(chat.optString("username", null));
-        if (username != null) {
-            result.username = username;
-            TLRPC.TL_username active = new TLRPC.TL_username();
-            active.username = username;
-            active.active = true;
-            active.editable = result.creator;
-            result.usernames.add(active);
+        {
+            JSONArray owned = chat.optJSONArray("usernames");
+            if (owned == null) owned = chat.optJSONArray("premium_usernames");
+            java.util.ArrayList<JSONObject> rows =
+                    new java.util.ArrayList<>();
+            if (owned != null) {
+                java.util.HashSet<String> seen =
+                        new java.util.HashSet<>();
+                for (int i = 0; i < owned.length(); i++) {
+                    JSONObject r = owned.optJSONObject(i);
+                    if (r == null) continue;
+                    if (!"owned".equals(r.optString("status", "owned"))) {
+                        continue;
+                    }
+                    String name = cleanText(r.optString("username", null));
+                    if (name == null || !seen.add(name.toLowerCase(
+                            java.util.Locale.ROOT))) continue;
+                    rows.add(r);
+                }
+                rows.sort((a, b) -> Integer.compare(
+                        a.optInt("display_order", 0),
+                        b.optInt("display_order", 0)));
+            }
+            for (JSONObject r : rows) {
+                String name = cleanText(r.optString("username", null));
+                if (name == null) continue;
+                TLRPC.TL_username u = new TLRPC.TL_username();
+                u.username = name;
+                u.active = r.optBoolean("is_active",
+                        r.optBoolean("active", true));
+                u.editable = (result.creator || result.moderator)
+                        && r.optBoolean("is_editable",
+                                r.optBoolean("editable", false));
+                result.usernames.add(u);
+            }
+            if (username != null) {
+                boolean present = false;
+                for (TLRPC.TL_username u : result.usernames) {
+                    if (username.equalsIgnoreCase(u.username)) {
+                        present = true;
+                        break;
+                    }
+                }
+                if (!present) {
+                    TLRPC.TL_username active = new TLRPC.TL_username();
+                    active.username = username;
+                    active.active = true;
+                    active.editable = result.creator;
+                    result.usernames.add(0, active);
+                }
+                result.username = username;
+            } else {
+                for (TLRPC.TL_username u : result.usernames) {
+                    if (u.active) {
+                        result.username = u.username;
+                        break;
+                    }
+                }
+            }
         }
         result.linked_community_id =
                 FlashCommunities.linkedCommunityLong(chat);
@@ -4829,14 +4948,19 @@ public final class FlashBridge {
                     && avatarUnknown) {
                 result.photo = cached.photo;
             }
-            if (!chat.has("username") && result.username == null
-                    && cached.username != null
+            JSONArray chatNames = chat.optJSONArray("usernames");
+            if (chatNames == null) {
+                chatNames = chat.optJSONArray("premium_usernames");
+            }
+            if ((chatNames == null || chatNames.length() == 0)
+                    && cached.usernames != null
+                    && cached.usernames.size() > result.usernames.size()) {
+                result.usernames.clear();
+                result.usernames.addAll(cached.usernames);
+            }
+            if (result.username == null && cached.username != null
                     && !cached.username.isEmpty()) {
                 result.username = cached.username;
-                if (result.usernames.isEmpty()
-                        && cached.usernames != null) {
-                    result.usernames.addAll(cached.usernames);
-                }
                 result.has_link = true;
             }
             if (result.participants_count == 0
@@ -5408,11 +5532,14 @@ public final class FlashBridge {
         }
         String scheduledAt = cleanText(msg.optString("scheduled_at", null));
         if (scheduledAt != null) {
-            int when = (int) epochSeconds(scheduledAt);
-            if (when > System.currentTimeMillis() / 1000) {
+            long when = epochSeconds(scheduledAt);
+            // 2147483646 is Telegram's send-when-online sentinel,
+            // never a literal January 2038 date.
+            if (when > System.currentTimeMillis() / 1000
+                    && when < 2147483646L) {
                 // Scheduled bubble date is the send time (original
                 // scheduled view), not the creation time.
-                message.date = when;
+                message.date = (int) when;
             }
         }
         int ttl = msg.optInt("ttl_seconds", 0);
@@ -5684,6 +5811,7 @@ public final class FlashBridge {
                 }
             }
         }
+        completeMentionUrlEntities(message);
         if (media != null) {
             message.reply_markup = parseReplyMarkup(
                     media.optJSONObject("reply_markup"));
@@ -5727,6 +5855,90 @@ public final class FlashBridge {
             message.message = "\u00A0";
         }
         return message;
+    }
+
+    /**
+     * Original server parses plain @username and internal-domain
+     * links into mention/url entities. Heal rows stored without
+     * them (and any offset drift) at read time: every chat type,
+     * captions and forwards funnel through toMessage. Existing
+     * formatting is preserved; nothing is added inside code/pre/
+     * text-url/email/phone/custom-emoji ranges.
+     */
+    private static void completeMentionUrlEntities(
+            TLRPC.TL_message message) {
+        try {
+            String text = message.message == null ? "" : message.message;
+            if (text.isEmpty()) return;
+            java.util.regex.Matcher mentions = java.util.regex.Pattern
+                    .compile("(?<![A-Za-z0-9_@])@[A-Za-z][A-Za-z0-9_]{2,31}")
+                    .matcher(text);
+            while (mentions.find()) {
+                int offset = mentions.start();
+                int length = mentions.end() - mentions.start();
+                if (entityOverlaps(message.entities, offset, length, true)) {
+                    continue;
+                }
+                TLRPC.TL_messageEntityMention entity =
+                        new TLRPC.TL_messageEntityMention();
+                entity.offset = offset;
+                entity.length = length;
+                message.entities.add(entity);
+            }
+            java.util.regex.Matcher urls = java.util.regex.Pattern
+                    .compile("(?i)(?:https?://)?(?:www\\.)?"
+                            + "flash\\.deltadev\\.me/"
+                            + "[A-Za-z0-9_+./?&=%#-]+")
+                    .matcher(text);
+            while (urls.find()) {
+                int offset = urls.start();
+                int end = urls.end();
+                while (end > offset && ".,;:!?)".indexOf(
+                        text.charAt(end - 1)) >= 0) {
+                    end--;
+                }
+                int length = end - offset;
+                if (length <= 0 || entityOverlaps(
+                        message.entities, offset, length, false)) {
+                    continue;
+                }
+                TLRPC.TL_messageEntityUrl entity =
+                        new TLRPC.TL_messageEntityUrl();
+                entity.offset = offset;
+                entity.length = length;
+                message.entities.add(entity);
+            }
+            message.entities.sort((a, b) -> Integer.compare(
+                    a.offset, b.offset));
+        } catch (Exception ignored) {}
+    }
+
+    private static boolean entityOverlaps(
+            java.util.List<TLRPC.MessageEntity> entities,
+            int offset, int length, boolean mention) {
+        for (TLRPC.MessageEntity entity : entities) {
+            if (entity.offset >= offset + length
+                    || entity.offset + entity.length <= offset) {
+                continue;
+            }
+            if (entity instanceof TLRPC.TL_messageEntityCode
+                    || entity instanceof TLRPC.TL_messageEntityPre
+                    || entity instanceof TLRPC.TL_messageEntityTextUrl
+                    || entity instanceof TLRPC.TL_messageEntityCustomEmoji) {
+                return true;
+            }
+            if (mention && (entity instanceof TLRPC.TL_messageEntityMention
+                    || entity instanceof TLRPC.TL_messageEntityMentionName
+                    || entity instanceof TLRPC.TL_messageEntityUrl
+                    || entity instanceof TLRPC.TL_messageEntityEmail
+                    || entity instanceof TLRPC.TL_messageEntityPhone)) {
+                return true;
+            }
+            if (!mention && entity instanceof TLRPC.TL_messageEntityUrl) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -9722,7 +9934,7 @@ public final class FlashBridge {
                 ? stored : FlashThemes.normalizeReaction(stored);
     }
 
-    private static String storedKeyOf(TLRPC.Reaction reaction) {
+    static String storedKeyOf(TLRPC.Reaction reaction) {
         if (reaction instanceof TLRPC.TL_reactionPaid) {
             return "paid";
         }
@@ -10362,12 +10574,18 @@ public final class FlashBridge {
         String u = url.trim();
         for (String host : new String[]{"https://flash.deltadev.me/",
                 "http://flash.deltadev.me/", "flash.deltadev.me/",
+                "https://www.flash.deltadev.me/",
+                "http://www.flash.deltadev.me/",
+                "www.flash.deltadev.me/",
                 "https://t.me/", "http://t.me/", "t.me/",
-                "https://telegram.me/", "telegram.me/"}) {
+                "https://telegram.me/", "http://telegram.me/",
+                "telegram.me/"}) {
             if (u.toLowerCase(java.util.Locale.ROOT).startsWith(host)) {
                 String path = u.substring(host.length());
                 int q = path.indexOf('?');
                 if (q >= 0) path = path.substring(0, q);
+                int f = path.indexOf('#');
+                if (f >= 0) path = path.substring(0, f);
                 return path.isEmpty() ? null : path;
             }
         }
@@ -10406,6 +10624,11 @@ public final class FlashBridge {
     }
 
     static void fetchWebPage(String url, WebPageCallback callback) {
+        if (url != null && internalLinkPath(url) != null
+                && !url.startsWith("http://")
+                && !url.startsWith("https://")) {
+            url = "https://" + url.trim();
+        }
         if (url == null || !(url.startsWith("http://")
                 || url.startsWith("https://"))) {
             callback.onWebPage(null);
@@ -10528,8 +10751,11 @@ public final class FlashBridge {
             }
         }
         java.util.regex.Matcher matcher = java.util.regex.Pattern.compile(
-                "https?://[^\\s]+").matcher(text);
-        return matcher.find() ? matcher.group() : null;
+                "https?://[^\\s]+|(?i)(?:www\\.)?"
+                        + "flash\\.deltadev\\.me/[^\\s]+").matcher(text);
+        if (!matcher.find()) return null;
+        String found = matcher.group().replaceAll("[.,;:!?)]+$", "");
+        return found.startsWith("http") ? found : "https://" + found;
     }
 
     static void uploadInputMedia(TLRPC.InputMedia input, String bucket, String prefix,
@@ -11887,8 +12113,10 @@ public final class FlashBridge {
                 mediaJson.put("quote", quote);
             }
             final JSONObject sentMedia = mediaJson;
-            final boolean scheduled = scheduleDate
-                    > System.currentTimeMillis() / 1000;
+            // Send-when-online sentinel 0x7FFFFFFE is not a date:
+            // deliver now instead of holding until January 2038.
+            final boolean scheduled = scheduleDate != 0x7FFFFFFE
+                    && scheduleDate > System.currentTimeMillis() / 1000;
             JSONObject args = new JSONObject()
                     .put("p_chat", chatUuid)
                     .put("p_text", text == null ? "" : text)
@@ -13157,7 +13385,10 @@ public final class FlashBridge {
                 mediaChanged = true;
             }
             if (mediaChanged) patch.put("media", media);
-            if (req.schedule_date > 0) {
+            if (req.schedule_date == 0x7FFFFFFE) {
+                // Send-when-online sentinel: never a 2038 date.
+                patch.put("scheduled_at", JSONObject.NULL);
+            } else if (req.schedule_date > 0) {
                 patch.put("scheduled_at",
                         Instant.ofEpochSecond(req.schedule_date).toString());
             }
@@ -13473,6 +13704,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

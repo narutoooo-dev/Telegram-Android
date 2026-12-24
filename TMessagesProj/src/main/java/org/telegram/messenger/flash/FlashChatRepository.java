@@ -216,38 +216,51 @@ public final class FlashChatRepository {
                 cb);
     }
 
+    private static String cleanQuery(String query) {
+        // Strip @ and PostgREST or=() breakers; keep letters,
+        // digits, underscore, dot and spaces for name search.
+        String q = query == null ? "" : query.replace("@", "").trim();
+        return q.replaceAll("[,()\\\\%_*]", " ").trim()
+                .replaceAll("\\s+", " ");
+    }
+
     public void searchUsers(String query, FlashSupabaseClient.Callback<JSONArray> cb) {
         // Additional active usernames resolve in search/mentions too:
         // find their owners first, then include those profiles.
-        String q = query == null ? "" : query.replace("@", "").trim();
+        // The profile query must use the @-stripped text as well --
+        // searching "@flash" never matched username "flash".
+        String q = cleanQuery(query);
+        if (q.isEmpty()) { cb.onSuccess(new JSONArray()); return; }
         client.select("premium_usernames",
-                "status=eq.owned&is_active=eq.true&username.ilike.*"
-                        + enc(q) + "*&select=owner_id&limit=30",
+                "status=eq.owned&is_active=eq.true&owner_id=not.is.null"
+                        + "&username.ilike.*" + enc(q)
+                        + "*&select=owner_id&limit=30",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
-                        StringBuilder ids = new StringBuilder();
+                        java.util.LinkedHashSet<String> unique =
+                                new java.util.LinkedHashSet<>();
                         for (int i = 0; i < rows.length(); i++) {
                             JSONObject r = rows.optJSONObject(i);
                             String id = r == null ? ""
                                     : r.optString("owner_id", "");
-                            if (id.isEmpty() || "null".equals(id)) continue;
-                            if (ids.length() > 0) ids.append(",");
-                            ids.append(id);
+                            if (!id.isEmpty() && !"null".equals(id)) {
+                                unique.add(id);
+                            }
                         }
-                        String extra = ids.length() == 0 ? ""
-                                : ",id.in.(" + ids + ")";
+                        String extra = unique.isEmpty() ? ""
+                                : ",id.in.(" + String.join(",", unique) + ")";
                         client.select("profiles", "or=(username.ilike.*"
-                                + enc(query) + "*,display_name.ilike.*"
-                                + enc(query) + "*,first_name.ilike.*"
-                                + enc(query) + "*" + extra + ")"
+                                + enc(q) + "*,display_name.ilike.*"
+                                + enc(q) + "*,first_name.ilike.*"
+                                + enc(q) + "*" + extra + ")"
                                 + "&select=" + FlashBridge.PROFILE_SELECT
                                 + "&limit=30", cb);
                     }
                     @Override public void onError(int code, String msg) {
                         client.select("profiles", "or=(username.ilike.*"
-                                + enc(query) + "*,display_name.ilike.*"
-                                + enc(query) + "*,first_name.ilike.*"
-                                + enc(query) + "*)" + "&select="
+                                + enc(q) + "*,display_name.ilike.*"
+                                + enc(q) + "*,first_name.ilike.*"
+                                + enc(q) + "*)" + "&select="
                                 + FlashBridge.PROFILE_SELECT
                                 + "&limit=30", cb);
                     }
@@ -255,8 +268,42 @@ public final class FlashChatRepository {
     }
 
     public void searchPublicChats(String query, FlashSupabaseClient.Callback<JSONArray> cb) {
-        client.select("chats", "is_public=eq.true&or=(username.ilike.*" + enc(query)
-                + "*,title.ilike.*" + enc(query) + "*)&select=*&limit=30", cb);
+        // Public channel/group/community by primary OR additional
+        // owned username; results carry the full username list.
+        String q = cleanQuery(query);
+        if (q.isEmpty()) { cb.onSuccess(new JSONArray()); return; }
+        String select = "*,premium_usernames"
+                + "!premium_usernames_owner_chat_id_fkey"
+                + "(username,is_active,is_editable,display_order,status)";
+        client.select("premium_usernames",
+                "status=eq.owned&is_active=eq.true"
+                        + "&owner_chat_id=not.is.null&username.ilike.*"
+                        + enc(q) + "*&select=owner_chat_id&limit=30",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        java.util.LinkedHashSet<String> unique =
+                                new java.util.LinkedHashSet<>();
+                        for (int i = 0; i < rows.length(); i++) {
+                            JSONObject r = rows.optJSONObject(i);
+                            String id = r == null ? ""
+                                    : r.optString("owner_chat_id", "");
+                            if (!id.isEmpty() && !"null".equals(id)) {
+                                unique.add(id);
+                            }
+                        }
+                        String extra = unique.isEmpty() ? ""
+                                : ",id.in.(" + String.join(",", unique) + ")";
+                        client.select("chats", "is_public=eq.true&or=(username.ilike.*"
+                                + enc(q) + "*,title.ilike.*" + enc(q) + "*"
+                                + extra + ")&select=" + select
+                                + "&limit=30", cb);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        client.select("chats", "is_public=eq.true&or=(username.ilike.*"
+                                + enc(q) + "*,title.ilike.*" + enc(q)
+                                + "*)&select=" + select + "&limit=30", cb);
+                    }
+                });
     }
 
     private static String enc(String s) {
@@ -264,5 +311,6 @@ public final class FlashChatRepository {
         catch (Exception e) { return s; }
     }
 }
+
 
 
