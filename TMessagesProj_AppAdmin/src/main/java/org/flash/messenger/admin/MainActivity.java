@@ -497,14 +497,17 @@ public class MainActivity extends Activity {
     }
 
     private boolean validUsername(String name) {
-        return name != null && name.matches("^[a-z][a-z0-9_]{4,31}$");
+        // Admin only: 3-character premium usernames may be reserved
+        // or granted from here (server enforces the same rule);
+        // ordinary users keep the 5-character minimum in the app.
+        return name != null && name.matches("^[a-z][a-z0-9_]{2,31}$");
     }
 
     private boolean checkUsername(String name) {
         if (validUsername(name)) return true;
-        toast(name != null && name.length() < 5
-                ? "اليوزرنيم قصير جدًا: الحد الأدنى 5 أحرف (مثال: mondx بدل mond)."
-                : "اليوزرنيم غير صحيح: من 5 إلى 32 حرفًا، يبدأ بحرف إنجليزي صغير، وبعده حروف صغيرة أو أرقام أو شرطة سفلية.");
+        toast(name != null && name.length() < 3
+                ? "اليوزرنيم قصير جدًا: الحد الأدنى 3 أحرف في الأدمن."
+                : "اليوزرنيم غير صحيح: من 3 إلى 32 حرفًا، يبدأ بحرف إنجليزي صغير، وبعده حروف صغيرة أو أرقام أو شرطة سفلية.");
         return false;
     }
 
@@ -4840,6 +4843,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 
