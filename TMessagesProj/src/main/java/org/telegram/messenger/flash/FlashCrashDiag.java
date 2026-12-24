@@ -71,6 +71,9 @@ public final class FlashCrashDiag {
     private static volatile String lastStage = "process_start";
     private static volatile long startElapsed;
     private static volatile Context appContext;
+    private static final java.util.concurrent.atomic.AtomicBoolean
+            UPLOADING = new java.util.concurrent.atomic.AtomicBoolean();
+    private static volatile boolean uploadAgain;
     private static volatile String processName = "";
 
     private FlashCrashDiag() {}
@@ -203,10 +206,25 @@ public final class FlashCrashDiag {
 
     public static void uploadPendingAsync() {
         if (isIsolatedWidgetProcess()) return;
+        if (!UPLOADING.compareAndSet(false, true)) {
+            // One uploader at a time; it re-reads pending_seq after
+            // each POST, so a report appended meanwhile still goes.
+            uploadAgain = true;
+            return;
+        }
         try {
-            new Thread(FlashCrashDiag::uploadPendingToServer,
-                    "flash-crash-upload").start();
+            new Thread(() -> {
+                try {
+                    do {
+                        uploadAgain = false;
+                        uploadPendingToServer();
+                    } while (uploadAgain);
+                } finally {
+                    UPLOADING.set(false);
+                }
+            }, "flash-crash-upload").start();
         } catch (Throwable ignore) {
+            UPLOADING.set(false);
         }
     }
 
@@ -310,6 +328,17 @@ public final class FlashCrashDiag {
                 .append(" isolated=").append(isIsolatedWidgetProcess())
                 .append('\n');
         sb.append("last_stage=").append(lastStage).append('\n');
+        try {
+            SharedPreferences sp = prefs();
+            long stageAt = sp != null ? sp.getLong(
+                    "last_stage_at_" + processKey(), 0) : 0;
+            if (stageAt > 0) {
+                sb.append("last_stage_age_ms=")
+                        .append(System.currentTimeMillis() - stageAt)
+                        .append('\n');
+            }
+        } catch (Throwable ignore) {
+        }
         sb.append("uptime_ms=")
                 .append(SystemClock.elapsedRealtime() - startElapsed).append('\n');
         sb.append("device=").append(Build.MANUFACTURER).append(' ')
@@ -601,6 +630,7 @@ public final class FlashCrashDiag {
                 android.app.ApplicationExitInfo e = exits.get(i);
                 if (!isAbnormalExit(e.getReason())) continue;
                 if (e.getPid() == Process.myPid()) continue;
+                if (isSystemChurn(e)) continue;
                 if (persistExit(e, null)) added++;
             }
             return added;
@@ -608,6 +638,28 @@ public final class FlashCrashDiag {
             FileLog.e(e);
             return 0;
         }
+    }
+
+    /**
+     * System eviction of a background process, not a crash: a
+     * non-main process ended by LOW_MEMORY or SIGKILL (SIGNALED,
+     * status 9). Isolated widget spares are killed this way
+     * routinely while idle. The main process is never churn, and
+     * CRASH/CRASH_NATIVE/ANR/INITIALIZATION_FAILURE never are.
+     */
+    private static boolean isSystemChurn(
+            android.app.ApplicationExitInfo e) {
+        if (Build.VERSION.SDK_INT < 30) return false;
+        Context c = ctx();
+        String proc = e.getProcessName();
+        if (c != null && proc != null
+                && proc.equals(c.getPackageName())) {
+            return false;
+        }
+        int reason = e.getReason();
+        return reason == android.app.ApplicationExitInfo.REASON_LOW_MEMORY
+                || (reason == android.app.ApplicationExitInfo.REASON_SIGNALED
+                        && e.getStatus() == 9);
     }
 
     /**
@@ -622,6 +674,19 @@ public final class FlashCrashDiag {
             appContext = context.getApplicationContext();
         }
         if (isIsolatedWidgetProcess()) return true;
+        if (pid <= 0 && sessions <= 0) {
+            // A spare that never served a session (its pid is only
+            // learned from its first engine call): the system
+            // killing an idle isolated spare is normal churn with
+            // no user impact. Log only; handled, so no retry and
+            // no crash dialog/upload for it.
+            try {
+                FileLog.d("FlashCrashDiag: idle widget spare death"
+                        + " ignored label=" + label + " why=" + why);
+            } catch (Throwable ignore) {
+            }
+            return true;
+        }
         boolean found = false;
         boolean added = false;
         if (Build.VERSION.SDK_INT >= 30 && pid > 0) {
@@ -636,13 +701,15 @@ public final class FlashCrashDiag {
                     if (exits != null && !exits.isEmpty()) {
                         found = true;
                         android.app.ApplicationExitInfo e = exits.get(0);
-                        if (isAbnormalExit(e.getReason())) {
+                        if (isAbnormalExit(e.getReason())
+                                && !(sessions <= 0 && isSystemChurn(e))) {
                             added = persistExit(e, label
                                     + " sessions=" + sessions
                                     + " why=" + why);
                         }
                         // A normal/system exit (evicted, idle-unbound,
-                        // timeout kill) is not a crash: record nothing.
+                        // timeout kill, idle spare under memory
+                        // pressure) is not a crash: record nothing.
                     }
                 }
             } catch (Throwable e) {
@@ -650,17 +717,65 @@ public final class FlashCrashDiag {
             }
         }
         if (!found && why != null && why.contains("died")) {
-            // No system record (yet / pre-Android-11): still persist
-            // + upload + show what is known instead of losing it.
-            // A later collect may add the fuller trace version.
-            added = appendReport(header()
-                    + "kind=process_death_no_exit_record label=" + label
-                    + " pid=" + pid + " sessions=" + sessions
-                    + " why=" + why + "\n"
-                    + "exit_trace=unavailable\n----\n");
+            if (sessions <= 0 && pid > 0 && !probeSeen(pid)) {
+                // Idle spare, exit record not visible yet: let the
+                // caller's retry look once more before deciding.
+                // If it is still invisible then, it was churn.
+                return false;
+            }
+            if (sessions <= 0) {
+                try {
+                    FileLog.d("FlashCrashDiag: idle widget death"
+                            + " without exit record ignored label="
+                            + label + " pid=" + pid);
+                } catch (Throwable ignore) {
+                }
+                return true;
+            }
+            // Sessions were live and no system record (yet /
+            // pre-Android-11): persist + upload + show what is
+            // known instead of losing a real death. Deduped so
+            // the caller's retry cannot append it twice; a later
+            // collect may add the fuller trace version.
+            if (!stubSeen(label, pid, sessions, why)) {
+                added = appendReport(header()
+                        + "kind=process_death_no_exit_record label=" + label
+                        + " pid=" + pid + " sessions=" + sessions
+                        + " why=" + why + "\n"
+                        + "exit_trace=unavailable\n----\n");
+            }
+            found = true;
         }
         if (added) uploadPendingAsync();
         return found;
+    }
+
+    /** True if this pid was already probed for an exit record. */
+    private static boolean probeSeen(int pid) {
+        synchronized (LOCK) {
+            SharedPreferences p = prefs();
+            if (p == null) return true;
+            String key = "exit_probe_" + pid;
+            long at = p.getLong(key, 0);
+            long now = System.currentTimeMillis();
+            p.edit().putLong(key, now).commit();
+            return at > 0 && now - at < 10 * 60_000L;
+        }
+    }
+
+    /** True if the same no-record stub was appended recently. */
+    private static boolean stubSeen(String label, int pid,
+            int sessions, String why) {
+        synchronized (LOCK) {
+            SharedPreferences p = prefs();
+            if (p == null) return true;
+            String key = "exit_stub_" + label + "_" + pid + "_"
+                    + sessions + "_" + why;
+            long at = p.getLong(key, 0);
+            long now = System.currentTimeMillis();
+            p.edit().putLong(key, now).commit();
+            return at > 0 && now - at < 10 * 60_000L;
+        }
     }
 
     private static String reasonName(int reason) {
@@ -804,5 +919,6 @@ public final class FlashCrashDiag {
         }
     }
 }
+
 
 
