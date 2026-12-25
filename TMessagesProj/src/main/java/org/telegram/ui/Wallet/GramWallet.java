@@ -223,6 +223,9 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
     }
 
     public boolean isReady() {
+        if (org.telegram.messenger.flash.FlashWallet.isInternalAddress(getAddress())) {
+            return state instanceof TL_wallet.TL_walletState;
+        }
         return state instanceof TL_wallet.TL_walletState && engine != null && storage != null;
     }
 
@@ -656,7 +659,8 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
     }
     private void onWalletPageUpdate() {
         updatePolling();
-        final boolean shouldOpen = isReady() && !TextUtils.isEmpty(getAddress()) && !listeningTokens.isEmpty();
+        final boolean shouldOpen = isReady() && !TextUtils.isEmpty(getAddress()) && !listeningTokens.isEmpty()
+                && !org.telegram.messenger.flash.FlashWallet.isInternalAddress(getAddress());
         final boolean isOpen = streaming != null && streaming.isRunning();
         if (isOpen != shouldOpen || isOpen && streaming != null && !TextUtils.equals(streaming.address, getAddress())) {
             if (shouldOpen) {
@@ -688,7 +692,8 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
             stopPolling();
             pollingAddress = getAddress();
         }
-        if (!isReady() || TextUtils.isEmpty(getAddress())) {
+        if (!isReady() || TextUtils.isEmpty(getAddress())
+                || org.telegram.messenger.flash.FlashWallet.isInternalAddress(getAddress())) {
             stopPolling();
             return;
         }
@@ -1119,7 +1124,9 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
             engine = null;
             engineAddress = null;
         }
-        if (!TextUtils.isEmpty(address) && public_key != null && (engine == null || !TextUtils.equals(engineAddress, address))) {
+        if (!TextUtils.isEmpty(address) && public_key != null
+                && !org.telegram.messenger.flash.FlashWallet.isInternalAddress(address)
+                && (engine == null || !TextUtils.equals(engineAddress, address))) {
             if (engine != null) {
                 log("closing wallet-engine of " + engineAddress);
                 engine.close();
@@ -1133,7 +1140,8 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
                 engineAddress = null;
             }
         }
-        if (state instanceof TL_wallet.TL_walletState && engine != null) {
+        if (state instanceof TL_wallet.TL_walletState
+                && (engine != null || org.telegram.messenger.flash.FlashWallet.isInternalAddress(address))) {
             for (WeakReference<Runnable> ref : whenReadyCallbacks) {
                 final Runnable runnable = ref.get();
                 if (runnable != null) {
@@ -2027,10 +2035,57 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
         return () -> cancelled[0] = true;
     }
 
+    /** Internal ledger send: same original screens/message, server RPC. */
+    private void sendInternal(TLRPC.User user, String address, long amount, String comment,
+                              Utilities.Callback<String> whenSent,
+                              Utilities.Callback<TL_wallet.walletTransaction> whenQueued) {
+        final long random_id = Utilities.random.nextLong();
+        final TL_wallet.walletTransaction transaction = new TL_wallet.walletTransaction();
+        transaction.incoming = false;
+        transaction.pending = true;
+        transaction.comment = comment;
+        transaction.date = getConnectionsManager().getCurrentTime();
+        transaction.amount = amount;
+        transaction.random_id = random_id;
+        transaction.peer = createRecipientPeer(user, address, null);
+        pendingTransactions.add(0, transaction);
+        getTransactions().updatedTransactions();
+        getTransactions().notifyUpdate();
+        onWalletPageUpdate();
+        final SendMessagesHelper sendMessages = SendMessagesHelper.getInstance(currentAccount);
+        final MessageObject localMessage = user != null
+                && user.id != UserConfig.getInstance(currentAccount).getClientUserId()
+                ? sendMessages.createSendingGramTransfer(user, address, amount, comment, false, false, random_id)
+                : null;
+        transaction.localMessageId = localMessage == null ? 0 : localMessage.getId();
+        if (whenQueued != null) whenQueued.run(transaction);
+        if (whenSent != null) whenSent.run(null);
+        final long recipientId = user != null ? user.id : 0;
+        org.telegram.messenger.flash.FlashWallet.transfer(recipientId, amount, comment, random_id, error -> {
+            AndroidUtilities.runOnUIThread(() -> {
+                transaction.pending = false;
+                transaction.failed = error != null;
+                if (error == null) {
+                    transaction.id = "flash:" + random_id;
+                }
+                sendMessages.completeSendingGramTransfer(localMessage, null, error == null);
+                if (error != null) BulletinFactory.showError(error);
+                getTransactions().invalidate();
+                invalidateState();
+                onWalletPageUpdate();
+            });
+        });
+    }
+
     private void send(TLRPC.User user, String address, long amount, String comment, byte[] comment_recipient_public_key,
                       TL_wallet.nftItem collectible, String domain, Utilities.Callback<String> whenSent,
                       Utilities.Callback<TL_wallet.walletTransaction> whenQueued, GramWalletTonConnect.Transaction raw,
                       GramWalletTonConnect.Transaction rawGasless, PreparedMessage prepared) {
+        if (org.telegram.messenger.flash.FlashWallet.isInternalAddress(getAddress())
+                && collectible == null && raw == null && prepared == null) {
+            sendInternal(user, address, amount, comment, whenSent, whenQueued);
+            return;
+        }
         final String sourceAddress = getAddress();
         log("send to " + address + ", amount " + amount + ", when ready...");
         whenReady(() -> {
@@ -4220,3 +4275,4 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
     }
 
 }
+

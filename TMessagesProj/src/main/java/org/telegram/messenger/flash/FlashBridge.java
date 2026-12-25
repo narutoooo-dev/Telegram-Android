@@ -3333,7 +3333,9 @@ public final class FlashBridge {
             FileLog.e(e);
         }
         try {
-            if (object instanceof TLRPC.TL_auth_sendCode) {
+            if (FlashWallet.handle(object, cb)) {
+                // internal wallet on our server, original Wallet screens
+            } else if (object instanceof TLRPC.TL_auth_sendCode) {
                 pendingPhone[currentAccount()] = ((TLRPC.TL_auth_sendCode) object).phone_number;
                 startPhoneVerification(cb);
             } else if (object instanceof TLRPC.TL_auth_signIn) {
@@ -14826,6 +14828,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

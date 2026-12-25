@@ -1356,6 +1356,7 @@ public class MainActivity extends Activity {
         iconRow("تقييم النجوم والمستويات", R.drawable.msg_premium_liststar, true, v -> showRatingConfig());
         iconRow("اليوزرات المميزة", R.drawable.msg_premium_badge, true, v -> showUsernames());
         iconRow("الدفع والأسعار (المالك فقط)", R.drawable.msg_payment_card, true, v -> showPayments());
+        iconRow("المحفظة الداخلية (بطاقة GRAM)", R.drawable.msg_payment_card, true, v -> showWallet());
         iconRow("الملصقات", R.drawable.msg_premium_stickers, true, v -> showStickers());
         iconRow("إعلان رسمي", R.drawable.msg_channel, true, v -> showAnnounce());
         iconRow("مفاتيح الميزات والتوزيع", R.drawable.msg_settings, true, v -> showFlags());
@@ -1404,6 +1405,67 @@ public class MainActivity extends Activity {
                 detailRowInto(statsBox, "الإحصائيات", "غير متاحة الآن", false);
             }
         }));
+    }
+
+    // ---------- Internal wallet (Flash Gram): server ledger, not TON ----------
+    private void showWallet() {
+        screen("المحفظة الداخلية", true);
+        info("محفظة داخلية على سيرفرنا: رصيد وتحويل فوري بين المستخدمين برسوم وحد يومي. ليست TON ولا بلوكتشين، ولا يوجد إيداع أو سحب خارجي.");
+        header("النظرة العامة");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        root.addView(box, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        detailRowInto(box, "جارٍ التحميل", "…", false);
+        shadow();
+        header("الإعدادات");
+        row("الرسوم (نقاط أساس، 50 = 0.5٪)", null, true, v -> customAmount(
+                "الرسوم بنقاط الأساس", bps -> walletConfig(bps, -1, -1)));
+        row("الحد اليومي (وحدات كاملة)", null, true, v -> customAmount(
+                "الحد اليومي بالوحدات", units -> walletConfig(-1, units, -1)));
+        row("للمميزين فقط / للجميع (تبديل)", null, true, v -> walletConfig(-1, -1, 1));
+        row("تفعيل / إيقاف المحفظة (تبديل)", null, false, v -> walletConfig(-1, -1, 2));
+        shadow();
+        info("منح الرصيد وتجميد محفظة مستخدم من شاشة المستخدم. كل إجراء يُسجَّل في سجل التدقيق.");
+        rpc("admin_wallet_overview", new JSONObject(), (rows, error) -> ui(() -> {
+            box.removeAllViews();
+            if (rows == null || rows.length() == 0) {
+                detailRowInto(box, "النظرة العامة", "غير متاحة الآن", false);
+                return;
+            }
+            JSONObject o = rows.optJSONObject(0);
+            JSONObject cfg = o.optJSONObject("config");
+            detailRowInto(box, "الحسابات", String.valueOf(o.optLong("accounts")), true);
+            detailRowInto(box, "المجمّدة", String.valueOf(o.optLong("frozen")), true);
+            detailRowInto(box, "إجمالي الرصيد (نانو)", String.valueOf(o.optLong("total_balance")), true);
+            detailRowInto(box, "الرسوم المحصّلة (نانو)", String.valueOf(o.optLong("fees_collected")), true);
+            detailRowInto(box, "التحويلات", String.valueOf(o.optLong("transfers")), true);
+            if (cfg != null) {
+                detailRowInto(box, "مفعّلة", String.valueOf(cfg.optBoolean("enabled")), true);
+                detailRowInto(box, "للمميزين فقط", String.valueOf(cfg.optBoolean("premium_only")), true);
+                detailRowInto(box, "الرسوم (نقاط أساس)", String.valueOf(cfg.optLong("fee_bps")), true);
+                detailRowInto(box, "الحد اليومي (نانو)", String.valueOf(cfg.optLong("daily_limit_nano")), false);
+            }
+        }));
+    }
+
+    private void walletConfig(long bps, long dailyUnits, int toggle) {
+        rpc("admin_wallet_overview", new JSONObject(), (rows, error) -> {
+            if (rows == null || rows.length() == 0) { ui(() -> toast("تعذّر قراءة الإعدادات")); return; }
+            JSONObject cfg = rows.optJSONObject(0).optJSONObject("config");
+            if (cfg == null) cfg = new JSONObject();
+            boolean enabled = cfg.optBoolean("enabled", true);
+            boolean premiumOnly = cfg.optBoolean("premium_only", false);
+            if (toggle == 1) premiumOnly = !premiumOnly;
+            if (toggle == 2) enabled = !enabled;
+            rpcDone("admin_wallet_config", obj(
+                    "p_enabled", enabled, "p_premium_only", premiumOnly,
+                    "p_fee_bps", bps >= 0 ? (int) bps : cfg.optInt("fee_bps", 50),
+                    "p_fee_min_nano", cfg.optLong("fee_min_nano", 1000000L),
+                    "p_daily_limit_nano", dailyUnits >= 0 ? dailyUnits * 1000000000L
+                            : cfg.optLong("daily_limit_nano", 100000000000L),
+                    "p_min_transfer_nano", cfg.optLong("min_transfer_nano", 1000000L)));
+        });
     }
 
     // ---------- Business + Premium: stats, per-user config, disable ----------
@@ -2039,6 +2101,20 @@ public class MainActivity extends Activity {
                 }));
         row("تقييم النجوم والمستوى", null, false,
                 v -> showUserRating(u));
+        shadow();
+        header("المحفظة الداخلية");
+        info("رصيد داخلي على سيرفرنا فقط، ليس TON ولا بلوكتشين. المنح والخصم والتجميد تُسجَّل في التدقيق.");
+        row("منح رصيد محفظة (وحدات كاملة)", null, true, v -> customAmount(
+                "وحدات المحفظة", amount -> {
+                    if (amount == 0) { toast("أدخل مبلغًا غير صفري"); return; }
+                    rpcDone("admin_wallet_adjust", obj("p_user", u.optString("id"),
+                            "p_amount", amount * 1000000000L, "p_note", "admin",
+                            "p_idempotency_key", "admin-wallet-" + java.util.UUID.randomUUID()));
+                }));
+        row("تجميد المحفظة", null, true, v -> rpcDone("admin_wallet_freeze",
+                obj("p_user", u.optString("id"), "p_frozen", true, "p_reason", "admin")));
+        row("فك تجميد المحفظة", null, false, v -> rpcDone("admin_wallet_freeze",
+                obj("p_user", u.optString("id"), "p_frozen", false, "p_reason", JSONObject.NULL)));
         shadow();
         header("التحذيرات والحظر");
         row(u.optBoolean("is_scam") ? "إزالة تحذير SCAM" : "وضع تحذير SCAM", null, true,
@@ -5080,6 +5156,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 
