@@ -1261,7 +1261,9 @@ public class LinkManager {
             return true;
         }
         if ("features".equalsIgnoreCase(first)) {
-            Browser.openUrl(activity, LocaleController.getString(R.string.TelegramFeaturesUrl));
+            // Same destination as the Settings row: our @flashteam
+            // channel, opened in-app (preview + Join if not a member).
+            MessagesController.getInstance(currentAccount).openByUserName("flashteam", getLastFragment(), 1);
             return true;
         }
         if ("privacy-policy".equalsIgnoreCase(first)) {
@@ -1910,5 +1912,6 @@ public class LinkManager {
     }
 
 }
+
 
 

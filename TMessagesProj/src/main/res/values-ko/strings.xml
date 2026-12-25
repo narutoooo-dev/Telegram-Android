@@ -442,8 +442,8 @@
     <string name="AskButton">봉사자에게 질문하기</string>
     <string name="TelegramFAQ">자주 묻는 질문</string>
     <string name="TelegramFaq">자주 묻는 질문</string>
-    <string name="TelegramFeatures">텔레그램 기능 소개</string>
-    <string name="TelegramFeaturesUrl">https://t.me/TelegramTipsKo</string>
+    <string name="TelegramFeatures">Flash X 기능 소개</string>
+    <string name="TelegramFeaturesUrl">https://flash.deltadev.me/flashteam</string>
     <string name="AddAccount">계정 추가</string>
     <string name="SelectAccount">계정을 선택하세요</string>
     <string name="TelegramFaqUrl">https://telegram.org/faq/ko</string>

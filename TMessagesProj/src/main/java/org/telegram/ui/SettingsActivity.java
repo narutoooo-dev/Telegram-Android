@@ -977,7 +977,12 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 if (MessagesController.getInstance(currentAccount).isFrozen()) {
                     AccountFrozenAlert.show(currentAccount);
                 } else {
-                    Browser.openUrl(getContext(), LocaleController.getString(R.string.TelegramFeaturesUrl));
+                    // Flash X Features lives in our own @flashteam
+                    // channel (flash.deltadev.me/flashteam): open it
+                    // in-app through the original username resolver,
+                    // so members land in the chat and everyone else
+                    // gets the original channel preview with Join.
+                    getMessagesController().openByUserName("flashteam", SettingsActivity.this, 1);
                 }
                 break;
             }
@@ -1797,3 +1802,4 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         showDialog(builder.create());
     }
 }
+

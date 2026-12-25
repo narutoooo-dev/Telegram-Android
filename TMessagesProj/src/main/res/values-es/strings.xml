@@ -405,8 +405,8 @@
     <string name="AskButton">Preguntar</string>
     <string name="TelegramFAQ">Preguntas frecuentes</string>
     <string name="TelegramFaq">Preguntas frecuentes</string>
-    <string name="TelegramFeatures">Aprende sobre Telegram</string>
-    <string name="TelegramFeaturesUrl">https://t.me/TelegramTipsES</string>
+    <string name="TelegramFeatures">Funciones de Flash X</string>
+    <string name="TelegramFeaturesUrl">https://flash.deltadev.me/flashteam</string>
     <string name="AddAccount">Añadir cuenta</string>
     <string name="SelectAccount">Elige una cuenta</string>
     <string name="TelegramFaqUrl">https://telegram.org/faq/es</string>
