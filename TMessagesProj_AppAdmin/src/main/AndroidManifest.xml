@@ -4,7 +4,7 @@
 
     <application
         android:name="org.telegram.messenger.ApplicationLoaderImpl"
-        android:label="Flash Admin"
+        android:label="Flash X Admin"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         tools:replace="name,label,icon,roundIcon">

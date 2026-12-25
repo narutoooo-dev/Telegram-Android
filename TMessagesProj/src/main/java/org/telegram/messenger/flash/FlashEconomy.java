@@ -2616,7 +2616,7 @@ public final class FlashEconomy {
                                     new TLRPC.TL_payments_paymentForm();
                             form.form_id = FlashBridge.longId(
                                     result.optString("order_id", ""));
-                            form.title = plan.optString("title", "Flash");
+                            form.title = plan.optString("title", "Flash X");
                             form.description = plan.optString("description", "");
                             form.url = url;
                             form.invoice = new TLRPC.TL_invoice();
@@ -2682,7 +2682,7 @@ public final class FlashEconomy {
                                     new TLRPC.TL_payments_paymentForm();
                             form.form_id = FlashBridge.longId(
                                     order.optString("id", ""));
-                            form.title = plan.optString("title", "Flash");
+                            form.title = plan.optString("title", "Flash X");
                             StringBuilder desc = new StringBuilder();
                             desc.append("حوّل ").append(amount).append(' ')
                                 .append(plan.optString("currency", "EGP"))

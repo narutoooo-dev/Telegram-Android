@@ -98,7 +98,7 @@ public final class FlashSessions {
                     .put("p_manufacturer", Build.MANUFACTURER)
                     .put("p_platform", "Android")
                     .put("p_system_version", Build.VERSION.RELEASE)
-                    .put("p_app_name", "Flash Messenger")
+                    .put("p_app_name", "Flash X")
                     .put("p_app_version", version)
                     .put("p_package_name", context.getPackageName())
                     .put("p_timezone", TimeZone.getDefault().getID())

@@ -76,13 +76,13 @@ function longId(uuid: string): string {
 }
 
 function displayName(p: Record<string, unknown> | null): string {
-  if (!p) return "Flash";
+  if (!p) return "Flash X";
   const first = String(p.first_name ?? "").trim();
   const last = String(p.last_name ?? "").trim();
   const name = `${first} ${last}`.trim() ||
     String(p.display_name ?? "").trim() ||
     (p.username ? `@${p.username}` : "");
-  return name || "Flash";
+  return name || "Flash X";
 }
 
 async function fcmAccessToken(sa: Record<string, string>): Promise<string> {
@@ -356,7 +356,7 @@ Deno.serve(async (req) => {
       const firstLine = String(msg.text ?? "").split("\n")[0].trim();
       const result = await sendToUsers([caller], {
         flash_type: "message",
-        title: "Flash Messenger",
+        title: "Flash X",
         body: (firstLine || "New login detected").slice(0, 500),
         chat_id: String(msg.chat_id),
         message_id: String(msg.id),
@@ -384,7 +384,7 @@ Deno.serve(async (req) => {
       }
       const result = await sendToUsers([userId], {
         flash_type: "message",
-        title: String(body.title ?? "Flash").slice(0, 120),
+        title: String(body.title ?? "Flash X").slice(0, 120),
         body: String(body.body ?? "").slice(0, 500),
         chat_id: "",
         sender_id: caller,

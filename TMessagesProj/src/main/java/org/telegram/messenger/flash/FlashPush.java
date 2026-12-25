@@ -358,7 +358,11 @@ public final class FlashPush {
             if (context == null || data == null) return;
             String type = data.get("flash_type");
             boolean isCall = "call".equals(type);
-            String title = data.getOrDefault("title", "Flash");
+            String title = data.getOrDefault("title", "Flash X");
+            if ("Flash".equals(title) || "Flash Messenger".equals(title)
+                    || "Telegram".equals(title)) {
+                title = "Flash X";
+            }
             String body = data.getOrDefault("body", "");
             String senderName = data.getOrDefault("sender_name", title);
             String chatType = data.getOrDefault("chat_type", "direct");

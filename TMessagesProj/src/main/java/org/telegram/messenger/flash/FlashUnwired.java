@@ -127,10 +127,10 @@ public final class FlashUnwired {
                                 ? rows.optJSONObject(0) : null;
                         TLRPC.TL_help_supportName res =
                                 new TLRPC.TL_help_supportName();
-                        res.name = row == null ? "Flash Support"
+                        res.name = row == null ? "Flash X Support"
                                 : row.optString("display_name",
                                         row.optString("username",
-                                                "Flash Support"));
+                                                "Flash X Support"));
                         FlashBridge.ok(cb, res);
                     }
                     @Override public void onError(int code, String msg) {

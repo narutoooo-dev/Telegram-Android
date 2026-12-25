@@ -11845,7 +11845,7 @@ public final class FlashBridge {
             JSONObject webpage = new JSONObject()
                     .put("url", url)
                     .put("display_url", url.replace("https://", ""))
-                    .put("site_name", "Flash Messenger");
+                    .put("site_name", "Flash X");
             String kind = card.optString("kind", "");
             webpage.put("type", "chat".equals(kind)
                     ? ("channel".equals(card.optString("type"))

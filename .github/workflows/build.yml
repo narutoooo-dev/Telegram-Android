@@ -1,4 +1,4 @@
-name: Build Telegram variants
+name: Build Flash X variants
 
 # Dev iterations: release + admin on push, release-only dispatch default.
 # Milestones: dispatch with variants=all for the 7 original variants.
@@ -159,7 +159,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: telegram-${{ matrix.variant }}-apk
+          name: flash-x-${{ matrix.variant }}-apk
           path: |
             ${{ matrix.apk_glob }}
             **/app.apk

@@ -1171,7 +1171,7 @@ public class MainActivity extends Activity {
         TextView title = new TextView(this);
         title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18);
         title.setTypeface(AndroidUtilities.bold());
-        title.setText("إدارة Flash");
+        title.setText("إدارة Flash X");
         title.setGravity(Gravity.CENTER);
         title.setLineSpacing(AndroidUtilities.dp(2), 1.0f);
         title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
@@ -1328,7 +1328,7 @@ public class MainActivity extends Activity {
     /** Original-component retry surface while the saved session waits
      *  for connectivity; it never demands a fresh login. */
     private void showRestoreRetry() {
-        screen("إدارة Flash", false);
+        screen("إدارة Flash X", false);
         info("تعذّر الاتصال بالسيرفر الآن. جلستك محفوظة على هذا الجهاز، "
                 + "ولن تحتاج إلى تسجيل الدخول من جديد.");
         shadow();
@@ -1342,7 +1342,7 @@ public class MainActivity extends Activity {
 
     // ---------- home: owner profile preview + stats detail cells + icon menu ----------
     private void showHome(JSONObject me) {
-        screen("إدارة Flash", false);
+        screen("إدارة Flash X", false);
         if (currentActionBar != null) {
             currentActionBar.setSubtitle("owner".equals(me.optString("role"))
                     ? "المالك" : "مسؤول");
@@ -4017,7 +4017,7 @@ public class MainActivity extends Activity {
                 body.isEmpty() ? "نص الإعلان" : body, false);
         addTo(box, cell);
         ChatActionCell banner = new ChatActionCell(this);
-        banner.setCustomText("إعلان رسمي من إدارة Flash");
+        banner.setCustomText("إعلان رسمي من إدارة Flash X");
         box.addView(banner, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 16, 8, 16, 12));
         return box;
@@ -4455,7 +4455,7 @@ public class MainActivity extends Activity {
 
     private void editLimit(JSONObject l) {
         screen(l.optString("key"), true);
-        info("القيم الأصلية لتيليجرام. التعديل للمالك فقط، ويصل للتطبيقات لحظيًا عبر Realtime ويُسجَّل في سجل التدقيق. اترك القيمة فارغة لغير محدود.");
+        info("القيم الافتراضية الأصلية. التعديل للمالك فقط، ويصل للتطبيقات لحظيًا عبر Realtime ويُسجَّل في سجل التدقيق. اترك القيمة فارغة لغير محدود.");
         EditTextBoldCursor free = field("العادي", false);
         free.setInputType(InputType.TYPE_CLASS_NUMBER);
         if (!l.isNull("free_value")) free.setText(String.valueOf(l.optLong("free_value")));

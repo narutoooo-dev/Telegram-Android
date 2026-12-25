@@ -104,7 +104,7 @@ android {
     }
 
     sourceSets.debug {
-        manifest.srcFile '../TMessagesProj/config/debug/AndroidManifest.xml'
+        manifest.srcFile '../TMessagesProj/config/debug/AndroidManifest_debug.xml'
     }
 
     sourceSets.standalone {
@@ -129,7 +129,7 @@ android {
                 abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"
             }
             sourceSets.debug {
-                manifest.srcFile '../TMessagesProj/config/debug/AndroidManifest_SDK23.xml'
+                manifest.srcFile '../TMessagesProj/config/debug/AndroidManifest_SDK23_debug.xml'
             }
             sourceSets.release {
                 manifest.srcFile '../TMessagesProj/config/release/AndroidManifest_SDK23.xml'

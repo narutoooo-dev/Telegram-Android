@@ -1465,6 +1465,46 @@ public class LocaleController {
         return localeInfo == null || TextUtils.isEmpty(localeInfo.name) ? getString("LanguageName", R.string.LanguageName) : localeInfo.name;
     }
 
+    // Flash X: visible app name. Language packs / cloud strings still carry
+    // the upstream name, so every localized string is rebranded here, in
+    // one place, before formatting (user-supplied args are never touched).
+    // References to the original Telegram desktop/web clients stay as-is.
+    private static String rebrandAppName(String value) {
+        if (value == null || value.isEmpty()) {
+            return value;
+        }
+        if (!value.contains("Telegram") && !value.contains("Flash Messenger")
+                && !value.contains("\u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645")
+                && !value.contains("\u062a\u0644\u064a\u062c\u0631\u0627\u0645")
+                && !value.contains("\ud154\ub808\uadf8\ub7a8")) {
+            return value;
+        }
+        if (value.contains("desktop.telegram.org") || value.contains("web.telegram.org")
+                || value.contains("\u0633\u0637\u062d \u0627\u0644\u0645\u0643\u062a\u0628")) {
+            return value;
+        }
+        if (value.contains("official Telegram app is available for Android, iPhone")) {
+            return "The official Flash X app is available for Android.";
+        }
+        String result = value
+                .replace("Export Telegram Data", "\ue004")
+                .replace("Telegram Desktop", "\ue002")
+                .replace("Telegram Web", "\ue003")
+                .replace("Flash Messenger", "Flash X")
+                .replace("\u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645 \u0627\u0644\u0645\u0645\u064a\u0632", "\u0628\u0631\u064a\u0645\u064a\u0648\u0645 Flash X")
+                .replace("\u0644\u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645", "\u0625\u0644\u0649 Flash X")
+                .replace("\u0628\u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645", "\u0628\u0640 Flash X")
+                .replace("\u0648\u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645", "\u0648 Flash X")
+                .replace("\u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645", "Flash X")
+                .replace("\u062a\u0644\u064a\u062c\u0631\u0627\u0645", "Flash X")
+                .replace("\ud154\ub808\uadf8\ub7a8", "Flash X");
+        result = result.replace("Telegramberichten", "Flash X-berichten")
+                .replaceAll("(?<![A-Za-z])Telegram(?![A-Za-z])", "Flash X");
+        return result.replace("\ue002", "Telegram Desktop")
+                .replace("\ue003", "Telegram Web")
+                .replace("\ue004", "Export Telegram Data");
+    }
+
     private String getStringInternal(String key, int res) {
         return getStringInternal(key, null, res);
     }
@@ -1482,7 +1522,7 @@ public class LocaleController {
         if (value == null) {
             value = getInstance().getLocalizedString(key);
         }
-        return value;
+        return rebrandAppName(value);
     }
 
     public static String getString(@StringRes int res) {
@@ -4776,7 +4816,7 @@ public class LocaleController {
     }
     private String getLocalizedString(String key) {
         checkLocalizationInternal();
-        return localizationInternal.getByResName(key);
+        return rebrandAppName(localizationInternal.getByResName(key));
     }
 
     @Nullable
@@ -4787,22 +4827,22 @@ public class LocaleController {
         if (BuildVars.USE_CLOUD_STRINGS) {
             value = localizationExternal.getByResNameOrResId(context, key, stringRes);
             if (value != null) {
-                return value;
+                return rebrandAppName(value);
             }
 
             value = localizationExternal.getByResName(fallback);
             if (value != null) {
-                return value;
+                return rebrandAppName(value);
             }
         }
 
         checkLocalizationInternal();
         value = localizationInternal.getByResNameOrResId(context, key, stringRes);
         if (value != null) {
-            return value;
+            return rebrandAppName(value);
         }
 
-        return localizationInternal.getByResName(fallback);
+        return rebrandAppName(localizationInternal.getByResName(fallback));
     }
 
 

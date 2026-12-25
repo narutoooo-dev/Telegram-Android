@@ -373,7 +373,12 @@ final class FlashExtra {
                                 auth.system_version =
                                         row.optString("system_version", "");
                                 auth.app_name =
-                                        row.optString("app_name", "Flash Messenger");
+                                        row.optString("app_name", "Flash X");
+                                if ("Flash Messenger".equals(auth.app_name)
+                                        || "Telegram".equals(auth.app_name)
+                                        || "Flash".equals(auth.app_name)) {
+                                    auth.app_name = "Flash X";
+                                }
                                 auth.app_version =
                                         row.optString("app_version", "");
                                 auth.date_created =
@@ -400,7 +405,7 @@ final class FlashExtra {
                                 auth.platform = "Android";
                                 auth.system_version =
                                         android.os.Build.VERSION.RELEASE;
-                                auth.app_name = "Flash Messenger";
+                                auth.app_name = "Flash X";
                                 auth.app_version = "";
                                 auth.date_created =
                                         (int) (System.currentTimeMillis() / 1000);
