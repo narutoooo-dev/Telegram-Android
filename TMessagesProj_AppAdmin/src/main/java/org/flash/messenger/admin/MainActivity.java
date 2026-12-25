@@ -4108,67 +4108,192 @@ public class MainActivity extends Activity {
         shadow();
     }
 
+    // ---------- feature picker: ready-made selectable list ----------
+    // No manually typed feature key: the catalog (Arabic title,
+    // description, variant scope) lives on the server in
+    // feature_flags.title_ar/description_ar/scope_ar, so a feature
+    // added server-side appears here by name automatically. Tapping
+    // a feature opens its own screen with an on/off switch, a
+    // rollout-percent picker and an audience picker; saving calls
+    // admin_set_flag (admin-asserted + audited server-side) and the
+    // change reaches the matching app variants realtime through the
+    // feature_flags publication, no restart and no new APK.
+    private String flagTitle(JSONObject f) {
+        String title = f.optString("title_ar", "").trim();
+        return title.isEmpty() || "null".equals(title)
+                ? f.optString("key") : title;
+    }
+
+    private String audienceLabel(String audience) {
+        if ("beta".equals(audience)) return "المختارون للبيتا فقط";
+        if ("premium".equals(audience)) return "المشتركون في بريميوم فقط";
+        if ("admins".equals(audience)) return "المالك والمسؤولون فقط";
+        return "كل المستخدمين";
+    }
+
     private void showFlags() {
-        screen("مفاتيح الميزات", true);
-        EditTextBoldCursor key = field("مفتاح الميزة (مثال: channels_beta)", false);
-        EditTextBoldCursor rollout = field("نسبة التوزيع 0-100", false);
-        rollout.setInputType(InputType.TYPE_CLASS_NUMBER);
-        row("تفعيل", null, true, v -> setFlag(key, rollout, true));
-        row("إيقاف", null, false, v -> setFlag(key, rollout, false));
-        shadow();
-        header("الحالية");
+        screen("مفاتيح الميزات والتوزيع", true);
+        info("اختر الميزة من القائمة، ثم شغّلها أو أوقفها وحدّد نسبة "
+                + "التوزيع والجمهور. لا حاجة لكتابة مفتاح الميزة. "
+                + "الحفظ يصل لحظيًا إلى النسخ المذكورة بجانب كل ميزة "
+                + "دون إعادة تشغيل التطبيق.");
+        header("اختر ميزة");
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("feature_flags", "select=key,is_enabled,rollout_percent,audience&order=key",
+        select("feature_flags",
+                "select=key,title_ar,description_ar,scope_ar,is_enabled,"
+                        + "rollout_percent,audience&order=title_ar",
                 (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
-                        TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
-                        empty.setText(error != null ? "تعذّر التحميل" : "لا توجد مفاتيح بعد");
+                        TextInfoPrivacyCell empty =
+                                new TextInfoPrivacyCell(this);
+                        empty.setText(error != null
+                                ? "تعذّر تحميل قائمة الميزات: "
+                                        + friendlyError(error)
+                                : "لا توجد ميزات في القائمة بعد");
                         addTo(box, empty);
                         return;
                     }
                     for (int i = 0; i < rows.length(); i++) {
                         JSONObject f = rows.optJSONObject(i);
                         if (f == null) continue;
-                        TextDetailSettingsCell cell = new TextDetailSettingsCell(this);
-                        cell.setBackgroundColor(
-                                Theme.getColor(Theme.key_windowBackgroundWhite));
-                        cell.setTextAndValue(f.optString("key"),
-                                (f.optBoolean("is_enabled") ? "مفعّلة" : "متوقفة")
-                                        + " — توزيع " + f.optInt("rollout_percent") + "%",
+                        String scope = f.optString("scope_ar", "").trim();
+                        TextDetailSettingsCell cell =
+                                new TextDetailSettingsCell(this);
+                        cell.setBackgroundColor(Theme.getColor(
+                                Theme.key_windowBackgroundWhite));
+                        cell.setTextAndValue(flagTitle(f),
+                                (f.optBoolean("is_enabled")
+                                        ? "مفعّلة" : "متوقفة")
+                                        + " — توزيع "
+                                        + f.optInt("rollout_percent") + "%"
+                                        + " — " + audienceLabel(
+                                                f.optString("audience",
+                                                        "all"))
+                                        + (scope.isEmpty()
+                                                || "null".equals(scope)
+                                                ? "" : "\n" + scope),
                                 i < rows.length() - 1);
+                        cell.setBackground(
+                                Theme.getSelectorDrawable(false));
+                        cell.setOnClickListener(
+                                v -> showFlagDetail(f));
                         addTo(box, cell);
                     }
                 }));
     }
 
-    private void setFlag(EditTextBoldCursor key, EditTextBoldCursor rollout,
-                         boolean enabled) {
-        try {
-            String name = key.getText().toString().trim().toLowerCase();
-            if (!name.matches("^[a-z][a-z0-9_]{2,63}$")) {
-                toast("مفتاح الميزة يبدأ بحرف صغير وبعده حروف صغيرة أو أرقام أو شرطة سفلية");
-                return;
+    private void showFlagDetail(JSONObject f) {
+        String key = f.optString("key");
+        String title = flagTitle(f);
+        String description = f.optString("description_ar", "").trim();
+        String scope = f.optString("scope_ar", "").trim();
+        final boolean[] enabled = {f.optBoolean("is_enabled")};
+        final int[] rollout = {f.optInt("rollout_percent")};
+        final String[] audience = {
+                f.optString("audience", "all").isEmpty()
+                        ? "all" : f.optString("audience", "all")};
+        screen(title, true);
+        if (!description.isEmpty() && !"null".equals(description)) {
+            info(description);
+        }
+        header("الحالة والتوزيع");
+        final TextCheckCell toggle = new TextCheckCell(this);
+        toggle.setBackgroundColor(
+                Theme.getColor(Theme.key_windowBackgroundWhite));
+        toggle.setBackground(Theme.getSelectorDrawable(false));
+        root.addView(toggle, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        final TextSettingsCell[] rolloutRow = new TextSettingsCell[1];
+        final TextSettingsCell[] audienceRow = new TextSettingsCell[1];
+        Runnable[] refresh = new Runnable[1];
+        refresh[0] = () -> {
+            toggle.setTextAndCheck(enabled[0]
+                    ? "الميزة مفعّلة" : "الميزة متوقفة",
+                    enabled[0], true);
+            if (rolloutRow[0] != null) {
+                rolloutRow[0].setTextAndValue("نسبة التوزيع",
+                        rollout[0] + "%", true);
             }
-            String rolloutText = rollout.getText().toString().trim();
-            int percent = rolloutText.isEmpty() ? (enabled ? 100 : 0)
-                    : Integer.parseInt(rolloutText);
-            if (percent < 0 || percent > 100) {
-                toast("نسبة التوزيع من 0 إلى 100"); return;
+            if (audienceRow[0] != null) {
+                audienceRow[0].setTextAndValue("الجمهور",
+                        audienceLabel(audience[0]), false);
             }
-            confirmSummary(enabled ? "تفعيل ميزة" : "إيقاف ميزة",
-                    new String[]{"المفتاح", "الحالة", "نسبة التوزيع", "الجمهور"},
-                    new String[]{name, enabled ? "مفعّلة" : "متوقفة",
-                            percent + "%", "كل المستخدمين"},
-                    enabled ? "تفعيل" : "إيقاف", !enabled,
-                    () -> rpcDone("admin_set_flag", obj(
-                            "p_key", name, "p_enabled", enabled,
-                            "p_rollout", percent, "p_audience", "all")));
-        } catch (Exception e) { toast("راجع النسبة"); }
+        };
+        toggle.setOnClickListener(v -> {
+            enabled[0] = !enabled[0];
+            refresh[0].run();
+        });
+        rolloutRow[0] = row("نسبة التوزيع", rollout[0] + "%", true, v -> {
+            final int[] percents = {0, 10, 25, 50, 75, 90, 100};
+            String[] items = new String[percents.length];
+            for (int i = 0; i < percents.length; i++) {
+                items[i] = percents[i] + "%"
+                        + (percents[i] == rollout[0] ? " — الحالية" : "")
+                        + (percents[i] == 0 ? " (لا أحد)" : "")
+                        + (percents[i] == 100 ? " (الجميع)" : "");
+            }
+            sheet("اختر نسبة التوزيع", items, (dialog, which) -> {
+                rollout[0] = percents[which];
+                refresh[0].run();
+            });
+        });
+        audienceRow[0] = row("الجمهور", audienceLabel(audience[0]),
+                false, v -> {
+            final String[] values = {"all", "premium", "beta", "admins"};
+            String[] items = new String[values.length];
+            for (int i = 0; i < values.length; i++) {
+                items[i] = audienceLabel(values[i])
+                        + (values[i].equals(audience[0])
+                                ? " — الحالي" : "");
+            }
+            sheet("اختر الجمهور", items, (dialog, which) -> {
+                audience[0] = values[which];
+                refresh[0].run();
+            });
+        });
+        refresh[0].run();
+        shadow();
+        info("نسبة التوزيع تُحسب لكل مستخدم بثبات: من دخل في النسبة "
+                + "يبقى داخلها، ورفع النسبة يضيف مستخدمين جددًا دون "
+                + "إخراج من سبق. إيقاف الميزة أو جعل النسبة 0% يوقفها "
+                + "عن الجميع. التغيير يصل لحظيًا"
+                + (scope.isEmpty() || "null".equals(scope)
+                        ? " إلى التطبيق."
+                        : " إلى: " + scope + "."));
+        row("حفظ وتطبيق لحظيًا", null, true, v ->
+                confirmSummary(enabled[0] ? "تفعيل ميزة" : "إيقاف ميزة",
+                        new String[]{"الميزة", "الحالة", "نسبة التوزيع",
+                                "الجمهور", "النسخ"},
+                        new String[]{title,
+                                enabled[0] ? "مفعّلة" : "متوقفة",
+                                rollout[0] + "%",
+                                audienceLabel(audience[0]),
+                                scope.isEmpty() || "null".equals(scope)
+                                        ? "كل النسخ" : scope},
+                        "حفظ", !enabled[0], () ->
+                                rpc("admin_set_flag", obj(
+                                        "p_key", key,
+                                        "p_enabled", enabled[0],
+                                        "p_rollout", rollout[0],
+                                        "p_audience", audience[0]),
+                                        (rows, error) -> ui(() -> {
+                                            if (error == null) {
+                                                toast("تم الحفظ ووصل "
+                                                        + "لحظيًا وسُجِّل "
+                                                        + "في التدقيق");
+                                                showFlags();
+                                            } else {
+                                                toast(friendlyError(
+                                                        error));
+                                            }
+                                        }))));
+        row("رجوع إلى قائمة الميزات", null, false, v -> showFlags());
+        shadow();
     }
 
     // ---------- auto-delete (history TTL) platform control ----------
@@ -5924,6 +6049,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 
