@@ -1471,8 +1471,10 @@ final class FlashExtra {
                 FlashBridge.client().getUserId());
         final TLRPC.TL_userFull giftHolder = new TLRPC.TL_userFull();
         final Object[] fullHolder = new Object[2];
+        final TLRPC.TL_peerSettings peerHolder =
+                new TLRPC.TL_peerSettings();
         final java.util.concurrent.atomic.AtomicInteger gatePending =
-                new java.util.concurrent.atomic.AtomicInteger(5);
+                new java.util.concurrent.atomic.AtomicInteger(6);
         final Runnable gate = () -> {
             if (gatePending.decrementAndGet() > 0) return;
             TLRPC.TL_users_userFull res =
@@ -1493,11 +1495,19 @@ final class FlashExtra {
             // userInfo.saved_music; flags2.21 on the wire.
             full.saved_music = giftHolder.saved_music;
             if (full.saved_music != null) full.flags2 |= 1 << 21;
+            // Real peerSettings, not an empty object:
+            // MessagesController.savePeerSettings(userFull.settings)
+            // overwrites dialog_bar_* (incl. the exception flag
+            // behind the original Share My Phone Number checkbox)
+            // with whatever this carries.
+            full.settings = peerHolder;
             FlashBridge.ok(cb, res);
         };
         ArrayList<String> prefetchIds = new ArrayList<>();
         prefetchIds.add(userId);
         FlashBridge.loadVisiblePhones(prefetchIds, gate);
+        FlashBridge.applyPeerPhoneSettings(peerHolder,
+                selfPrefetch ? null : userId, row -> gate.run());
         applyGiftCount(giftHolder, userId, selfPrefetch, gate);
         applyStarRating(giftHolder, userId, gate);
         applySavedMusic(giftHolder, userId, gate);
@@ -3556,6 +3566,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 

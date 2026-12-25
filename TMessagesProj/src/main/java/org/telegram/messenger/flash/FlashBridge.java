@@ -4621,7 +4621,22 @@ public final class FlashBridge {
         user.photo = FlashFiles.userPhoto(profile.optString("avatar_url", null), uid);
         String phone = phoneByUser[currentAccount()].get(uid);
         if (self && (phone == null || phone.isEmpty())) phone = selfPhone();
-        if (phone != null && !phone.isEmpty()) user.phone = phone;
+        // Number only where it belongs (Naruto 2026-12-25: the
+        // number appeared instead of the name). The original chat
+        // title shows the formatted number for anyone NOT in the
+        // local contacts dict whose TL_user carries a phone, even
+        // when a real name/username exists. So a visible number
+        // (server privacy already gated it in get_visible_phones)
+        // rides on the user object only for self, for a saved
+        // contact (title = saved name, profile phone row shows),
+        // or when there is no name/username at all to show.
+        boolean hasName = (user.first_name != null
+                    && !user.first_name.isEmpty())
+                || (user.username != null && !user.username.isEmpty());
+        if (phone != null && !phone.isEmpty()
+                && (self || user.contact || !hasName)) {
+            user.phone = phone;
+        }
         user.color = peerColor(profile, "color_index", "background_emoji_id",
                 "name");
         user.profile_color = peerColor(profile, "profile_color_index",
@@ -4713,6 +4728,16 @@ public final class FlashBridge {
             } catch (Throwable ignored) {}
         }
         preserveCachedIdentity(user, profile);
+        // Identity restored from cache above may have brought back
+        // a name for a non-contact: the number must not replace it
+        // in the original chat title (see phone gate above).
+        if (!self && !user.contact && user.phone != null
+                && ((user.first_name != null
+                        && !user.first_name.isEmpty())
+                    || (user.username != null
+                        && !user.username.isEmpty()))) {
+            user.phone = null;
+        }
         applyUserFlags(user);
         return user;
     }
@@ -4736,8 +4761,14 @@ public final class FlashBridge {
             JSONArray names = profile.optJSONArray("usernames");
             if (names == null) names = profile.optJSONArray("premium_usernames");
             boolean needUsernames = names == null || names.length() == 0;
+            // A partial row without _contact is unknown, not
+            // "not a contact": dropping the flag (and with it the
+            // gated phone) made a saved contact look like a
+            // stranger until the next full profile load.
+            boolean needContact = !profile.has("_contact");
             if (!needUsername && !needName && !needPhoto
-                    && !needBadges && !needEmoji && !needUsernames) return;
+                    && !needBadges && !needEmoji && !needUsernames
+                    && !needContact) return;
             TLRPC.User cached = null;
             try {
                 cached = MessagesController.getInstance(
@@ -4794,6 +4825,14 @@ public final class FlashBridge {
             }
             if (needEmoji && user.emoji_status == null) {
                 user.emoji_status = cached.emoji_status;
+            }
+            if (needContact && cached.contact) {
+                user.contact = true;
+                user.mutual_contact = cached.mutual_contact;
+                if (user.phone == null && cached.phone != null
+                        && !cached.phone.isEmpty()) {
+                    user.phone = cached.phone;
+                }
             }
             if (!profile.has("color_index")
                     && !profile.has("collectible_style")
@@ -8563,6 +8602,57 @@ public final class FlashBridge {
         }
     }
 
+    /**
+     * Original peerSettings phone flags from the server
+     * (flash_peer_phone_settings): add_contact, share_contact and
+     * need_contacts_exception. need_contacts_exception is what
+     * makes the original ContactAddActivity show the "Share My
+     * Phone Number" checkbox (dialog_bar_exception); share_contact
+     * is the original chat top bar "Share my phone number" for a
+     * saved contact who still cannot see my number. Both were
+     * wrong/absent, so neither surface could ever appear.
+     * Callback always runs (defaults on error: block only), with
+     * the raw server object or null.
+     */
+    static void applyPeerPhoneSettings(TLRPC.TL_peerSettings settings,
+            String otherId,
+            java.util.function.Consumer<JSONObject> done) {
+        if (settings != null) settings.block_contact = true;
+        if (otherId == null || otherId.equals(client().getUserId())) {
+            if (done != null) done.accept(null);
+            return;
+        }
+        try {
+            client().rpc("flash_peer_phone_settings",
+                    new JSONObject().put("p_other", otherId),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject row = rpcObject(rows);
+                            if (settings != null && row != null) {
+                                boolean isContact = row.optBoolean(
+                                        "is_contact", false);
+                                settings.add_contact = row.optBoolean(
+                                        "add_contact", !isContact);
+                                settings.share_contact = row.optBoolean(
+                                        "share_contact", false);
+                                settings.need_contacts_exception =
+                                        row.optBoolean(
+                                        "need_contacts_exception", false);
+                                settings.report_spam = !isContact;
+                                settings.block_contact = true;
+                            }
+                            if (done != null) done.accept(row);
+                        }
+                        @Override public void onError(int code,
+                                                      String msg) {
+                            if (done != null) done.accept(null);
+                        }
+                    });
+        } catch (Exception e) {
+            if (done != null) done.accept(null);
+        }
+    }
+
     static void loadHistory(TLRPC.InputPeer input, int limit,
                             RequestDelegate cb) {
         loadHistory(input, limit, 0, 0, 0, 0, cb);
@@ -8592,6 +8682,50 @@ public final class FlashBridge {
     static void loadHistory(TLRPC.InputPeer input, int limit, int offsetId,
                             int addOffset, int minId, int maxId,
                             RequestDelegate cb) {
+        // Never-talked direct chat opens instantly (Naruto
+        // 2026-12-25: no stuck loading on a new chat). When there
+        // is no local dialog with messages and no cached direct
+        // chat, answer the original empty history at once -- no
+        // create_direct_chat + history round trips in front of the
+        // first paint, and no empty server dialog minted just for
+        // opening. A background state check (no-create) merges a
+        // real history if one exists server-side (other device /
+        // they wrote first before dialogs synced); first send
+        // still creates the chat through resolveChat as before.
+        if (offsetId == 0 && addOffset == 0 && minId == 0 && maxId == 0
+                && input != null && input.user_id != 0
+                && !(input instanceof TLRPC.TL_inputPeerSelf)) {
+            String me = client().getUserId();
+            String other = uuidForLong(input.user_id);
+            TLRPC.User cached = cachedUser(input.user_id);
+            String directKey = me == null || other == null ? null
+                    : me + ":" + other;
+            boolean knownChat = directKey != null
+                    && directChatCache.containsKey(directKey);
+            TLRPC.Dialog dialog = null;
+            try {
+                dialog = MessagesController.getInstance(
+                        currentAccount()).dialogs_dict.get(input.user_id);
+            } catch (Throwable ignored) {}
+            boolean hasLocalHistory = dialog != null
+                    && dialog.top_message > 0;
+            if (other != null && !other.equals(me) && cached != null
+                    && !cached.bot && !knownChat && !hasLocalHistory
+                    && botUsernameForLong(input.user_id) == null) {
+                TLRPC.TL_messages_messages empty =
+                        new TLRPC.TL_messages_messages();
+                empty.count = 0;
+                empty.users.add(cached);
+                TLRPC.User selfUser = me == null ? null
+                        : cachedUser(longId(me));
+                if (selfUser != null && selfUser.id != cached.id) {
+                    empty.users.add(selfUser);
+                }
+                ok(cb, empty);
+                backgroundDirectState(other, input.user_id, limit);
+                return;
+            }
+        }
         resolveChat(input, new ChatResolver() {
             @Override public void onChat(String chatUuid,
                                          TLRPC.Peer peer) {
@@ -8607,6 +8741,68 @@ public final class FlashBridge {
                 err(cb, 400, "PEER_ID_INVALID");
             }
         });
+    }
+
+    /** Background half of the instant new-chat open: ask the
+     *  server (without creating anything) whether a direct chat
+     *  with real messages exists; if so fetch its first page and
+     *  merge it into the open chat as original new-message
+     *  updates (dedup by message id in processUpdates). Empty or
+     *  absent: nothing to do, the empty paint was correct. */
+    private static void backgroundDirectState(String other, long peerLong,
+                                              int limit) {
+        try {
+            client().rpc("flash_direct_chat_state",
+                    new JSONObject().put("p_other", other),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject state = rpcObject(rows);
+                            String chatUuid = state == null ? null
+                                    : cleanText(state.optString(
+                                            "chat_id", null));
+                            long count = state == null ? 0
+                                    : state.optLong("count", 0);
+                            if (chatUuid == null || count <= 0) return;
+                            String me = client().getUserId();
+                            if (me != null) {
+                                directChatCache.put(me + ":" + other,
+                                        chatUuid);
+                            }
+                            TLRPC.TL_peerUser peer =
+                                    new TLRPC.TL_peerUser();
+                            peer.user_id = peerLong;
+                            cachePeer(chatUuid, "direct", peer);
+                            fetchHistoryPage(chatUuid, peer,
+                                    limit <= 0 ? 50 : limit, 0,
+                                    (response, error) -> {
+                                if (!(response
+                                        instanceof TLRPC.messages_Messages)) {
+                                    return;
+                                }
+                                TLRPC.messages_Messages res =
+                                        (TLRPC.messages_Messages) response;
+                                if (res.messages.isEmpty()) return;
+                                TLRPC.TL_updates updates =
+                                        new TLRPC.TL_updates();
+                                // Oldest first so the original
+                                // loader appends in order.
+                                for (int i = res.messages.size() - 1;
+                                        i >= 0; i--) {
+                                    TL_update.TL_updateNewMessage u =
+                                            new TL_update
+                                                    .TL_updateNewMessage();
+                                    u.message = res.messages.get(i);
+                                    updates.updates.add(u);
+                                }
+                                updates.users.addAll(res.users);
+                                updates.chats.addAll(res.chats);
+                                pushUpdates(updates);
+                            });
+                        }
+                        @Override public void onError(int code,
+                                                      String msg) {}
+                    });
+        } catch (Exception ignored) {}
     }
 
     private static JSONObject rpcObject(JSONArray rows) {
@@ -15194,4 +15390,5 @@ public final class FlashBridge {
         }
     }
 }
+
 

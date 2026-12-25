@@ -6732,31 +6732,32 @@ final class FlashChats {
                 }
                 return;
             }
-            FlashBridge.client().select("contacts",
-                    "owner_id=eq." + me + "&contact_id=eq." + authorId
-                            + "&select=contact_id",
-                    new FlashSupabaseClient.Callback<JSONArray>() {
-                        @Override public void onSuccess(JSONArray rows) {
-                            boolean isContact = rows.length() > 0;
-                            settings.report_spam = !isContact;
-                            settings.add_contact = !isContact;
-                            settings.share_contact = !isContact;
-                            settings.block_contact = true;
-                            FlashBridge.loadProfiles(single(authorId), users -> {
-                                for (TLRPC.User user : users) {
-                                    if (isContact) user.contact = true;
-                                }
-                                res.users.addAll(users);
-                                FlashBridge.ok(cb, res);
-                            });
-                        }
-                        @Override public void onError(int code, String msg) {
-                            settings.block_contact = true;
-                            FlashBridge.loadProfiles(single(authorId), users -> {
-                                res.users.addAll(users);
-                                FlashBridge.ok(cb, res);
-                            });
-                        }
+            // Server phone flags (flash_peer_phone_settings):
+            // add_contact / share_contact / need_contacts_exception
+            // exactly as the original peerSettings. The old
+            // share_contact = !isContact could never show the
+            // original "Share my phone number" bar (it renders
+            // only for a saved contact), and the missing
+            // need_contacts_exception hid the original "Share My
+            // Phone Number" checkbox in ContactAddActivity.
+            FlashBridge.applyPeerPhoneSettings(settings, authorId,
+                    row -> {
+                        boolean isContact = row != null
+                                && row.optBoolean("is_contact", false);
+                        boolean mutual = row != null
+                                && row.optBoolean("mutual_contact",
+                                        false);
+                        FlashBridge.loadProfiles(single(authorId),
+                                users -> {
+                                    for (TLRPC.User user : users) {
+                                        if (isContact) {
+                                            user.contact = true;
+                                            user.mutual_contact = mutual;
+                                        }
+                                    }
+                                    res.users.addAll(users);
+                                    FlashBridge.ok(cb, res);
+                                });
                     });
         });
     }
@@ -7984,6 +7985,7 @@ final class FlashChats {
                 });
     }
 }
+
 
 
 
