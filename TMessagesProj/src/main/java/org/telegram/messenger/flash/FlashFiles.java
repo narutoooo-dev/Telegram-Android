@@ -771,6 +771,25 @@ public final class FlashFiles {
 
     private static void downloadRange(String bucket, String path, long offset, int limit,
                                       RequestDelegate cb) {
+        if ("flashassets".equals(bucket)) {
+            // Artwork bundled in the APK (seeded crafted gifts): serve
+            // the asset bytes through the same original download path.
+            POOL.execute(() -> {
+                try (java.io.InputStream in =
+                        org.telegram.messenger.ApplicationLoader
+                                .applicationContext.getAssets().open(path)) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    answerDownload(cb, sliceRange(out.toByteArray(),
+                            offset, limit));
+                } catch (Exception e) {
+                    FlashBridge.err(cb, 404, "FILE_REFERENCE_EXPIRED");
+                }
+            });
+            return;
+        }
         boolean publicBucket = isPublicBucket(bucket);
         String cacheKey = publicBucket && offset == 0
                 ? bucket + "/" + path + "|" + limit : null;

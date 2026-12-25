@@ -900,7 +900,17 @@ public class MainActivity extends Activity {
         thumb.setRoundRadius(AndroidUtilities.dp(10));
         AvatarDrawable fallback = new AvatarDrawable();
         fallback.setInfo(peerId(seed), title, null);
-        if (imageUrl != null && imageUrl.startsWith("http")
+        if (imageUrl != null && imageUrl.startsWith("asset://")) {
+            try (java.io.InputStream in = getAssets().open(
+                    imageUrl.substring("asset://".length()))) {
+                thumb.setImageDrawable(new android.graphics.drawable
+                        .BitmapDrawable(getResources(),
+                                android.graphics.BitmapFactory
+                                        .decodeStream(in)));
+            } catch (Exception e) {
+                thumb.setImageDrawable(fallback);
+            }
+        } else if (imageUrl != null && imageUrl.startsWith("http")
                 && !imageUrl.endsWith(".tgs") && !imageUrl.endsWith(".webm")) {
             thumb.setImage(imageUrl, "48_48", fallback);
         } else {
@@ -3030,8 +3040,19 @@ public class MainActivity extends Activity {
             AvatarDrawable fallback = new AvatarDrawable();
             fallback.setInfo(peerId(g.optString("id", g.optString("slug"))),
                     g.optString("name", "هدية"), null);
-            if (url.startsWith("http")) image.setImage(url, "140_140", fallback);
-            else image.setImageDrawable(fallback);
+            if (url.startsWith("asset://")) {
+                try (java.io.InputStream in = getAssets().open(
+                        url.substring("asset://".length()))) {
+                    image.setImageDrawable(new android.graphics.drawable
+                            .BitmapDrawable(getResources(),
+                                    android.graphics.BitmapFactory
+                                            .decodeStream(in)));
+                } catch (Exception e) {
+                    image.setImageDrawable(fallback);
+                }
+            } else if (url.startsWith("http")) {
+                image.setImage(url, "140_140", fallback);
+            } else image.setImageDrawable(fallback);
             mediaWrap.addView(image, LayoutHelper.createLinear(140, 140));
         }
         box.addView(mediaWrap, LayoutHelper.createLinear(
@@ -3076,8 +3097,10 @@ public class MainActivity extends Activity {
 
     private void showGifts() {
         screen("الهدايا", true);
-        iconRow("إنشاء هدية جديدة", R.drawable.msg_gift_premium, false,
+        iconRow("إنشاء هدية جديدة", R.drawable.msg_gift_premium, true,
                 v -> createGift(null));
+        iconRow("الهدايا المصنوعة Craft والوصفات",
+                R.drawable.msg_gift_premium, false, v -> showCraft());
         shadow();
         header("الكتالوج الحالي — كما يظهر للمستخدمين");
         LinearLayout box = new LinearLayout(this);
@@ -3085,7 +3108,7 @@ public class MainActivity extends Activity {
         root.addView(box, LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         shadow();
-        select("gifts_catalog", "select=id,slug,name,description,stars_price,supply_total,supply_minted,rarity,media_url,animation_url,animation_type,preview_url,convert_stars,upgrade_stars,is_active&order=stars_price.asc&limit=100",
+        select("gifts_catalog", "select=id,slug,name,description,stars_price,supply_total,supply_minted,rarity,media_url,animation_url,animation_type,preview_url,convert_stars,upgrade_stars,is_active,is_craft_only,craft_chance_permille&order=stars_price.asc&limit=100",
                 (rows, error) -> ui(() -> {
                     box.removeAllViews();
                     if (rows == null || rows.length() == 0) {
@@ -3113,7 +3136,7 @@ public class MainActivity extends Activity {
                                         + gift.optString("rarity", "common")
                                         + stock
                                         + (gift.optBoolean("is_active")
-                                                ? " • منشورة" : " • مسودة"),
+                                                ? " • منشورة" : " • مسودة") + (gift.optBoolean("is_craft_only") ? " • Crafted فقط (لا تُباع)" : "") + (gift.optInt("craft_chance_permille") > 0 ? " • Craft +" + (gift.optInt("craft_chance_permille") / 10.0) + "%/نسخة" : ""),
                                 i < rows.length() - 1, v -> giftDetail(gift));
                     }
                     root = saved;
@@ -3184,6 +3207,365 @@ public class MainActivity extends Activity {
                 v -> pickUserForGift(gift, true));
         row("منح هدية لمستخدم", null, false, v -> pickUserForGift(gift, false));
         shadow();
+    }
+
+    // ---------- crafted gifts / craft recipes (admin control) ----------
+    // User flow stays in the original gift sheet (Craft button on a
+    // unique gift). Here the owner controls recipes/models/chances,
+    // grants crafted copies and audits every attempt.
+    private void showCraft() {
+        screen("الهدايا المصنوعة Craft", true);
+        header("كيف يعمل النظام للمستخدم");
+        info("المستخدم يرقّي هدية عادية إلى قابلة للجمع برقم تسلسلي، ثم من شاشة الهدية الأصلية يضغط Craft ويختار حتى 4 نسخ فريدة من نفس المجموعة. كل نسخة تضيف نسبة نجاح الوصفة، والمجموع هو احتمال النجاح. عند الفشل تُستهلك النسخ المختارة كما تنص الشاشة الأصلية، وعند النجاح تُصك هدية Crafted برقم تسلسلي وموديل وخلفية ونمط وندرة وقيمة، وتظهر حول صورة البروفايل وفي تبويب الهدايا، ويمكن تثبيتها وإخفاؤها ونقلها وبيعها مثل أي هدية فريدة.");
+        shadow();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        root.addView(box, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        rpc("admin_craft_stats", obj(), (rows, error) -> ui(() -> {
+            JSONObject st = rows != null && rows.length() > 0
+                    ? rows.optJSONObject(0) : null;
+            LinearLayout saved = root;
+            root = box;
+            if (st == null) {
+                info(error == null ? "لا توجد بيانات Craft بعد"
+                        : friendlyError(error));
+                root = saved;
+                return;
+            }
+            header("إحصائيات");
+            row("محاولات Craft", st.optLong("attempts_total")
+                    + " • ناجحة " + st.optLong("attempts_success"), true, null);
+            row("هدايا Crafted مملوكة الآن",
+                    String.valueOf(st.optLong("crafted_owned")), false, null);
+            shadow();
+            header("الوصفات — اضغط للتعديل");
+            JSONArray recipes = st.optJSONArray("recipes");
+            if (recipes != null) {
+                for (int i = 0; i < recipes.length(); i++) {
+                    JSONObject r = recipes.optJSONObject(i);
+                    if (r == null) continue;
+                    final JSONObject recipe = r;
+                    int chance = r.optInt("chance_permille_per_input");
+                    row(r.optString("source_name") + " ← "
+                                    + r.optString("result_name"),
+                            (r.optBoolean("is_active") ? "مفعّلة" : "موقوفة")
+                                    + " • كل نسخة +" + (chance / 10.0) + "%"
+                                    + " • " + r.optInt("min_inputs")
+                                    + "-" + r.optInt("max_inputs") + " نسخ"
+                                    + " • مصكوك " + r.optLong("result_minted")
+                                    + (r.isNull("result_supply") ? ""
+                                            : " من " + r.optLong("result_supply")),
+                            i < recipes.length() - 1,
+                            v -> craftRecipeForm(recipe, st));
+                }
+            }
+            shadow();
+            row("وصفة Craft جديدة", null, true, v -> craftRecipeForm(null, st));
+            row("منح هدية Crafted لمستخدم", null, false,
+                    v -> pickCraftedGift(st));
+            shadow();
+            header("آخر محاولات Craft (تدقيق)");
+            JSONArray attempts = st.optJSONArray("recent_attempts");
+            if (attempts != null && attempts.length() > 0) {
+                for (int i = 0; i < attempts.length(); i++) {
+                    JSONObject a = attempts.optJSONObject(i);
+                    if (a == null) continue;
+                    row(a.optBoolean("success") ? "نجحت" : "فشلت",
+                            "الاحتمال " + (a.optInt("chance_permille") / 10.0)
+                                    + "% • " + a.optString("created_at"),
+                            i < attempts.length() - 1, null);
+                }
+            } else {
+                info("لا توجد محاولات بعد.");
+            }
+            shadow();
+            root = saved;
+        }));
+    }
+
+    private void craftRecipeForm(JSONObject recipe, JSONObject stats) {
+        screen(recipe == null ? "وصفة Craft جديدة" : "تعديل وصفة Craft", true);
+        header("المجموعة المصدر ← الهدية المصنوعة");
+        info("اكتب المعرّف الإنجليزي slug للهديتين كما في الكتالوج. مثال جاهز: flash_pony ← flash_stallion. الهدية المصنوعة لا تُباع في المتجر؛ تُصك فقط بالدمج أو بمنحك من هنا.");
+        EditTextBoldCursor source = field("slug المصدر (مثال: flash_pony)", false);
+        EditTextBoldCursor result = field("slug النتيجة (مثال: flash_stallion)", false);
+        EditTextBoldCursor chance = field("نسبة نجاح كل نسخة % (25 = أربع نسخ تضمن 100%)", false);
+        chance.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        EditTextBoldCursor min = field("أقل عدد نسخ (1-4)", false);
+        min.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor max = field("أكبر عدد نسخ (1-4)", false);
+        max.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor cooldown = field("ساعات الانتظار بعد الترقية قبل Craft (0 = فورًا)", false);
+        cooldown.setInputType(InputType.TYPE_CLASS_NUMBER);
+        if (recipe != null) {
+            source.setText(recipe.optString("source_slug"));
+            result.setText(recipe.optString("result_slug"));
+            chance.setText(String.valueOf(
+                    recipe.optInt("chance_permille_per_input") / 10.0));
+            min.setText(String.valueOf(recipe.optInt("min_inputs", 1)));
+            max.setText(String.valueOf(recipe.optInt("max_inputs", 4)));
+            cooldown.setText(String.valueOf(
+                    recipe.optLong("cooldown_seconds") / 3600));
+        } else {
+            chance.setText("25"); min.setText("1");
+            max.setText("4"); cooldown.setText("0");
+        }
+        shadow();
+        row("حفظ وتفعيل الوصفة", null, true,
+                v -> saveCraftRecipe(source, result, chance, min, max,
+                        cooldown, true));
+        row("حفظ وإيقاف الوصفة", null, false,
+                v -> saveCraftRecipe(source, result, chance, min, max,
+                        cooldown, false));
+        shadow();
+        if (recipe != null) {
+            header("موديلات هذه الوصفة — الندرة والوزن والخلفية");
+            JSONArray models = stats == null ? null
+                    : stats.optJSONArray("models");
+            if (models != null) {
+                for (int i = 0; i < models.length(); i++) {
+                    JSONObject m = models.optJSONObject(i);
+                    if (m == null || !recipe.optString("id")
+                            .equals(m.optString("recipe_id"))) continue;
+                    final JSONObject model = m;
+                    row(m.optString("name"),
+                            m.optString("rarity") + " • وزن "
+                                    + (m.optInt("weight_permille") / 10.0) + "%"
+                                    + (m.optBoolean("is_active")
+                                            ? " • مفعّل" : " • موقوف"),
+                            true, v -> craftModelForm(recipe, model));
+                }
+            }
+            row("موديل Crafted جديد", null, false,
+                    v -> craftModelForm(recipe, null));
+            shadow();
+        }
+        info("إيقاف الوصفة يخفي زر Craft فورًا من كل النسخ المؤهلة، ولا يمس الهدايا المصنوعة الموجودة. تغيير النسبة يحدّث نسبة كل نسخة معروضة للمستخدم.");
+    }
+
+    private void saveCraftRecipe(EditTextBoldCursor source,
+                                 EditTextBoldCursor result,
+                                 EditTextBoldCursor chance,
+                                 EditTextBoldCursor min,
+                                 EditTextBoldCursor max,
+                                 EditTextBoldCursor cooldown,
+                                 boolean active) {
+        String src = source.getText().toString().trim().toLowerCase();
+        String dst = result.getText().toString().trim().toLowerCase();
+        if (src.isEmpty() || dst.isEmpty()) {
+            toast("اكتب slug المصدر والنتيجة"); return;
+        }
+        final int permille; final int minV; final int maxV; final long cool;
+        try {
+            permille = (int) Math.round(Double.parseDouble(
+                    chance.getText().toString().trim()) * 10);
+            minV = Integer.parseInt(min.getText().toString().trim());
+            maxV = Integer.parseInt(max.getText().toString().trim());
+            cool = Long.parseLong(cooldown.getText().toString().trim()) * 3600;
+        } catch (Exception e) {
+            toast("راجع النسبة والأعداد"); return;
+        }
+        if (permille < 1 || permille > 1000 || minV < 1 || maxV > 4
+                || maxV < minV || cool < 0) {
+            toast("النسبة 0.1-100% والنسخ 1-4"); return;
+        }
+        select("gifts_catalog",
+                "slug=in.(" + src + "," + dst + ")&select=id,slug",
+                (rows, error) -> ui(() -> {
+                    String srcId = null, dstId = null;
+                    if (rows != null) {
+                        for (int i = 0; i < rows.length(); i++) {
+                            JSONObject g = rows.optJSONObject(i);
+                            if (g == null) continue;
+                            if (src.equals(g.optString("slug"))) {
+                                srcId = g.optString("id");
+                            }
+                            if (dst.equals(g.optString("slug"))) {
+                                dstId = g.optString("id");
+                            }
+                        }
+                    }
+                    if (srcId == null || dstId == null) {
+                        toast("لم أجد الهديتين في الكتالوج — أنشئهما أولًا من الهدايا");
+                        return;
+                    }
+                    rpc("admin_upsert_craft_recipe", obj(
+                            "p_source", srcId, "p_result", dstId,
+                            "p_chance_permille", permille,
+                            "p_min_inputs", minV, "p_max_inputs", maxV,
+                            "p_cooldown_seconds", cool,
+                            "p_active", active),
+                            (r2, e2) -> ui(() -> {
+                                toast(e2 == null
+                                        ? (active ? "تم تفعيل وصفة Craft"
+                                                : "تم إيقاف وصفة Craft")
+                                        : friendlyError(e2));
+                                if (e2 == null) showCraft();
+                            }));
+                }));
+    }
+
+    private void craftModelForm(JSONObject recipe, JSONObject model) {
+        screen(model == null ? "موديل Crafted جديد" : "تعديل موديل", true);
+        header("الموديل الذي قد يحصل عليه المستخدم عند نجاح الدمج");
+        info("الوزن نسبة اختيار هذا الموديل من مجموع أوزان الموديلات المفعّلة. الخلفية ألوان ARGB بصيغة #RRGGBB وتظهر حول الهدية وحول صورة البروفايل عند ارتدائها.");
+        EditTextBoldCursor name = field("اسم الموديل (مثال: Golden Mane)", false);
+        EditTextBoldCursor rarity = field("الندرة: uncommon / rare / epic / legendary", false);
+        EditTextBoldCursor weight = field("الوزن % من مجموع الموديلات", false);
+        weight.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        EditTextBoldCursor pattern = field("اسم النمط/الرمز حول الهدية", false);
+        EditTextBoldCursor center = field("لون مركز الخلفية #RRGGBB", false);
+        EditTextBoldCursor edge = field("لون حافة الخلفية #RRGGBB", false);
+        if (model != null) {
+            name.setText(model.optString("name"));
+            rarity.setText(model.optString("rarity", "rare"));
+            weight.setText(String.valueOf(
+                    model.optInt("weight_permille") / 10.0));
+            pattern.setText(model.optString("pattern_name", ""));
+            JSONObject bg = model.optJSONObject("backdrop");
+            if (bg != null) {
+                center.setText(String.format("#%06X",
+                        bg.optInt("center_color") & 0xFFFFFF));
+                edge.setText(String.format("#%06X",
+                        bg.optInt("edge_color") & 0xFFFFFF));
+            }
+        } else {
+            rarity.setText("rare"); weight.setText("25");
+            center.setText("#7C4DFF"); edge.setText("#311B92");
+        }
+        shadow();
+        row("حفظ وتفعيل الموديل", null, true,
+                v -> saveCraftModel(recipe, model, name, rarity, weight,
+                        pattern, center, edge, true));
+        row("حفظ وإيقاف الموديل", null, false,
+                v -> saveCraftModel(recipe, model, name, rarity, weight,
+                        pattern, center, edge, false));
+        shadow();
+    }
+
+    private int parseColor(String text, int fallback) {
+        try {
+            String t = text.trim().replace("#", "");
+            return (int) (0xFF000000L | Long.parseLong(t, 16));
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private void saveCraftModel(JSONObject recipe, JSONObject model,
+                                EditTextBoldCursor name,
+                                EditTextBoldCursor rarity,
+                                EditTextBoldCursor weight,
+                                EditTextBoldCursor pattern,
+                                EditTextBoldCursor center,
+                                EditTextBoldCursor edge, boolean active) {
+        String nameV = name.getText().toString().trim();
+        String rarityV = rarity.getText().toString().trim().toLowerCase();
+        if (nameV.isEmpty()
+                || !rarityV.matches("uncommon|rare|epic|legendary")) {
+            toast("اكتب الاسم والندرة صحيحة"); return;
+        }
+        final int weightPermille;
+        try {
+            weightPermille = (int) Math.round(Double.parseDouble(
+                    weight.getText().toString().trim()) * 10);
+        } catch (Exception e) {
+            toast("راجع الوزن"); return;
+        }
+        if (weightPermille < 1 || weightPermille > 1000) {
+            toast("الوزن 0.1-100"); return;
+        }
+        JSONObject backdrop = obj(
+                "name", nameV,
+                "center_color", parseColor(center.getText().toString(),
+                        0xFF7C4DFF),
+                "edge_color", parseColor(edge.getText().toString(),
+                        0xFF311B92),
+                "pattern_color", 0xFF000000,
+                "text_color", 0xFFFFFFFF);
+        JSONObject args = obj(
+                "p_recipe", recipe.optString("id"),
+                "p_name", nameV, "p_rarity", rarityV,
+                "p_weight", weightPermille, "p_backdrop", backdrop,
+                "p_pattern_name", pattern.getText().toString().trim(),
+                "p_animation_url", JSONObject.NULL,
+                "p_preview_url", JSONObject.NULL,
+                "p_active", active);
+        try {
+            args.put("p_model", model == null ? JSONObject.NULL
+                    : model.optString("id"));
+        } catch (Exception ignored) {}
+        rpc("admin_upsert_craft_model", args, (rows, error) -> ui(() -> {
+            toast(error == null ? "تم حفظ الموديل" : friendlyError(error));
+            if (error == null) showCraft();
+        }));
+    }
+
+    private void pickCraftedGift(JSONObject stats) {
+        screen("منح هدية Crafted", true);
+        header("اختر الهدية المصنوعة");
+        JSONArray recipes = stats == null ? null
+                : stats.optJSONArray("recipes");
+        if (recipes == null || recipes.length() == 0) {
+            info("لا توجد وصفات بعد — أنشئ وصفة أولًا.");
+            return;
+        }
+        for (int i = 0; i < recipes.length(); i++) {
+            JSONObject r = recipes.optJSONObject(i);
+            if (r == null) continue;
+            final JSONObject recipe = r;
+            row(r.optString("result_name"),
+                    "مصكوك " + r.optLong("result_minted")
+                            + (r.isNull("result_supply") ? ""
+                                    : " من " + r.optLong("result_supply")),
+                    i < recipes.length() - 1,
+                    v -> pickUserForCrafted(recipe));
+        }
+        shadow();
+        info("المنح يصك نسخة Crafted جديدة برقم تسلسلي تالٍ ويخصم من الكمية، ويُسجَّل في التدقيق.");
+    }
+
+    private void pickUserForCrafted(JSONObject recipe) {
+        final String idempotencyKey = java.util.UUID.randomUUID().toString();
+        screen("منح " + recipe.optString("result_name"), true);
+        header("اختر المستخدم — سيؤكد قبل التنفيذ");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        root.addView(box, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        select("profiles", "select=id,username,display_name,avatar_url,"
+                        + "is_verified,is_official,is_premium,is_scam,"
+                        + "is_fake,is_banned,role"
+                        + "&order=created_at.desc&limit=50",
+                (rows, error) -> ui(() -> {
+                    if (rows == null) return;
+                    LinearLayout saved = root;
+                    root = box;
+                    for (int i = 0; i < rows.length(); i++) {
+                        JSONObject u = rows.optJSONObject(i);
+                        if (u == null) continue;
+                        final JSONObject user = u;
+                        addPeerRow(box, tlUser(user, false),
+                                user.optString("display_name", ""),
+                                userStatus(user), i < rows.length() - 1,
+                                v -> confirmPreview("منح هدية Crafted",
+                                        userPreview(user), null,
+                                        "منح " + recipe.optString("result_name")
+                                                + " إلى "
+                                                + user.optString("display_name", ""),
+                                        false,
+                                        () -> rpcDone("admin_grant_crafted",
+                                                obj("p_gift", recipe.optString(
+                                                                "result_gift_id"),
+                                                        "p_user", user.optString("id"),
+                                                        "p_idempotency_key",
+                                                        idempotencyKey))));
+                    }
+                    root = saved;
+                }));
     }
 
     private void createGift(JSONObject existing) {

@@ -188,9 +188,12 @@ final class FlashEconomy {
             FlashBridge.err(cb, 403, "GIFT_COLLECTIONS_UNAVAILABLE");
             return true;
         }
-        if (request instanceof TL_stars.craftStarGift
-                || request instanceof TL_stars.getCraftStarGifts) {
-            FlashBridge.err(cb, 403, "GIFT_CRAFT_UNAVAILABLE");
+        if (request instanceof TL_stars.getCraftStarGifts) {
+            craftStarGifts((TL_stars.getCraftStarGifts) request, cb);
+            return true;
+        }
+        if (request instanceof TL_stars.craftStarGift) {
+            craftStarGift((TL_stars.craftStarGift) request, cb);
             return true;
         }
         if (request instanceof TL_stars.checkCanSendGift) {
@@ -350,6 +353,9 @@ final class FlashEconomy {
             gift.availability_resale = resaleCount;
             gift.resell_min_stars = resaleMin;
         }
+        gift.crafted = row.optBoolean("is_craft_only", false);
+        gift.craft_chance_permille =
+                row.optInt("craft_chance_permille", 0);
         gift.sticker = giftDocument(row);
         return gift;
     }
@@ -419,6 +425,12 @@ final class FlashEconomy {
     /** Public storage URL -> {bucket, path}, or null. */
     static String[] storageParts(String url) {
         if (url == null || url.isEmpty() || "null".equals(url)) return null;
+        if (url.startsWith("asset://")) {
+            // Artwork bundled in the APK (seeded crafted gifts until
+            // animated artwork is uploaded from the Admin app).
+            return new String[]{"flashassets",
+                    url.substring("asset://".length())};
+        }
         String marker = "/storage/v1/object/public/";
         int at = url.indexOf(marker);
         if (at < 0) return null;
@@ -724,6 +736,14 @@ final class FlashEconomy {
             saved.upgrade_stars = catalog.optLong("upgrade_stars", 0);
             saved.flags |= 1 << 6;
         }
+        // Craft entry: the original sheet shows Craft only when
+        // can_craft_at > 0 on a non-crafted unique gift we own.
+        if (collectible && !row.optBoolean("is_crafted", false)
+                && !row.isNull("can_craft_at")) {
+            saved.can_craft_at = (int) FlashBridge.epochSeconds(
+                    row.optString("can_craft_at", null));
+            if (saved.can_craft_at > 0) saved.flags |= 1 << 20;
+        }
         return saved;
     }
 
@@ -774,16 +794,36 @@ final class FlashEconomy {
             gift.resell_amount.add(TL_stars.StarsAmount.ofStars(
                     own.optLong("resale_stars", 0)));
         }
+        gift.crafted = own.optBoolean("is_crafted", false);
+        int craftChance = own.isNull("craft_chance_permille")
+                ? catalog.optInt("craft_chance_permille", 0)
+                : own.optInt("craft_chance_permille", 0);
+        if (!gift.crafted && craftChance > 0) {
+            gift.craft_chance_permille = craftChance;
+            gift.flags |= 1 << 16; // craft_chance_permille present
+        }
+        if (!own.isNull("value_stars")) {
+            gift.value_amount = own.optLong("value_stars", 0);
+            gift.value_currency = "XTR";
+            gift.flags |= 1 << 8; // value present
+        }
+        JSONObject craftModel = own.optJSONObject("gift_craft_models");
         TL_stars.starGiftAttributeModel model =
                 new TL_stars.starGiftAttributeModel();
-        model.name = gift.title;
+        model.name = craftModel != null
+                ? craftModel.optString("name", gift.title) : gift.title;
+        model.crafted = gift.crafted;
         model.document = gift.sticker;
         TL_stars.TL_starGiftAttributeRarity rarity =
                 new TL_stars.TL_starGiftAttributeRarity();
-        String r = catalog.optString("rarity", "common");
+        String r = craftModel != null
+                ? craftModel.optString("rarity",
+                        catalog.optString("rarity", "common"))
+                : catalog.optString("rarity", "common");
         rarity.permille = "legendary".equals(r) ? 10
                 : "epic".equals(r) ? 50
-                : "rare".equals(r) ? 200 : 1000;
+                : "rare".equals(r) ? 200
+                : "uncommon".equals(r) ? 400 : 1000;
         model.rarity = rarity;
         gift.attributes.add(model);
         // Backdrop + pattern, without which a collectible styles
@@ -803,11 +843,31 @@ final class FlashEconomy {
         backdropAttr.edge_color = backdrop.edge_color;
         backdropAttr.pattern_color = backdrop.pattern_color;
         backdropAttr.text_color = backdrop.text_color;
+        // A crafted copy wears its model's backdrop/pattern (admin-set),
+        // falling back to the deterministic catalog backdrop.
+        JSONObject modelBackdrop = craftModel == null ? null
+                : craftModel.optJSONObject("backdrop");
+        if (modelBackdrop != null && modelBackdrop.length() > 0) {
+            backdropAttr.name = modelBackdrop.optString("name",
+                    backdropAttr.name);
+            backdropAttr.center_color = modelBackdrop.optInt(
+                    "center_color", backdropAttr.center_color);
+            backdropAttr.edge_color = modelBackdrop.optInt(
+                    "edge_color", backdropAttr.edge_color);
+            backdropAttr.pattern_color = modelBackdrop.optInt(
+                    "pattern_color", backdropAttr.pattern_color);
+            backdropAttr.text_color = modelBackdrop.optInt(
+                    "text_color", backdropAttr.text_color);
+        }
+        backdropAttr.crafted = gift.crafted;
         backdropAttr.rarity = rarity;
         gift.attributes.add(backdropAttr);
         TL_stars.starGiftAttributePattern pattern =
                 new TL_stars.starGiftAttributePattern();
-        pattern.name = gift.title;
+        pattern.name = craftModel != null
+                && !craftModel.optString("pattern_name", "").isEmpty()
+                ? craftModel.optString("pattern_name") : gift.title;
+        pattern.crafted = gift.crafted;
         pattern.document = gift.sticker;
         pattern.rarity = rarity;
         gift.attributes.add(pattern);
@@ -821,14 +881,14 @@ final class FlashEconomy {
         // profile-emoji: accent/background/dark + FLAG_11, else
         // peer_color vanished on DB round-trip / colours were black.
         peerColor.background_emoji_id = peerColor.gift_emoji_id;
-        peerColor.accent_color = backdrop.center_color;
-        peerColor.dark_accent_color = backdrop.edge_color;
+        peerColor.accent_color = backdropAttr.center_color;
+        peerColor.dark_accent_color = backdropAttr.edge_color;
         peerColor.flags |= 1;
         peerColor.flags |= 1 << 1;
         peerColor.colors = new ArrayList<>();
-        peerColor.colors.add(backdrop.center_color);
-        peerColor.colors.add(backdrop.edge_color);
-        peerColor.colors.add(backdrop.pattern_color);
+        peerColor.colors.add(backdropAttr.center_color);
+        peerColor.colors.add(backdropAttr.edge_color);
+        peerColor.colors.add(backdropAttr.pattern_color);
         peerColor.dark_colors = new ArrayList<>(peerColor.colors);
         gift.peer_color = peerColor;
         gift.flags |= 1 << 11; // peer_color present
@@ -899,7 +959,7 @@ final class FlashEconomy {
                 : "owner_id=eq." + peer[0])
                 + "&status=eq.owned"
                 + (ownProfile ? "" : "&is_displayed=eq.true")
-                + "&select=*,gifts_catalog(*)"
+                + "&select=*,gifts_catalog(*),gift_craft_models(*)"
                 + "&order=pinned_to_top.desc,pinned_order.asc.nullslast,"
                 + "created_at.desc&limit=200";
         // Channel gift-notification opt-in fetched in parallel
@@ -1035,7 +1095,7 @@ final class FlashEconomy {
             }
             FlashBridge.client().select("gift_ownership",
                     "id=in.(" + in + ")&status=eq.owned"
-                            + "&select=*,gifts_catalog(*)",
+                            + "&select=*,gifts_catalog(*),gift_craft_models(*)",
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             TL_stars.TL_payments_savedStarGifts res =
@@ -1066,7 +1126,7 @@ final class FlashEconomy {
         FlashBridge.client().select("gift_ownership",
                 "serial_number=eq." + parts[1] + "&status=eq.owned"
                         + "&gifts_catalog.slug=eq." + parts[0]
-                        + "&select=*,gifts_catalog!inner(*)",
+                        + "&select=*,gifts_catalog!inner(*),gift_craft_models(*)",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject row = rows.length() > 0
@@ -1204,7 +1264,7 @@ final class FlashEconomy {
                 ? "serial_number." + (sortDesc ? "desc" : "asc")
                 : "resale_stars." + (sortDesc ? "desc" : "asc")
                         + ",listed_at.desc";
-        filter.append("&select=*,gifts_catalog(*)&order=").append(order)
+        filter.append("&select=*,gifts_catalog(*),gift_craft_models(*)&order=").append(order)
                 .append("&limit=").append(page + 1)
                 .append("&offset=").append(from);
         final int fromFinal = from;
@@ -1640,7 +1700,7 @@ final class FlashEconomy {
         }
         FlashBridge.client().select("gift_ownership",
                 "id=eq." + ownershipUuid
-                        + "&select=*,gifts_catalog(*)",
+                        + "&select=*,gifts_catalog(*),gift_craft_models(*)",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject row = rows.length() > 0
@@ -1739,6 +1799,15 @@ final class FlashEconomy {
             action.gift = toUniqueGift(own, catalog);
             action.saved = own.optBoolean("is_displayed", true);
             action.upgrade = upgraded;
+            action.craft = own.optBoolean("is_crafted", false)
+                    || (media != null && media.optBoolean("craft", false));
+            if (action.craft) action.flags |= 1 << 16;
+            if (!own.optBoolean("is_crafted", false)
+                    && !own.isNull("can_craft_at")) {
+                action.can_craft_at = (int) FlashBridge.epochSeconds(
+                        own.optString("can_craft_at", null));
+                if (action.can_craft_at > 0) action.flags |= 1 << 20;
+            }
             action.transferred = transferred;
             action.name_hidden = own.optBoolean("name_hidden", false);
             action.saved_id = FlashBridge.longId(own.optString("id"));
@@ -1802,7 +1871,111 @@ final class FlashEconomy {
         if (m.contains("not_collectible")) return "STARGIFT_NOT_COLLECTIBLE";
         if (m.contains("own_gift")) return "STARGIFT_OWN_GIFT";
         if (m.contains("pin_limit")) return "STARGIFT_PIN_LIMIT";
+        if (m.contains("craft_unavailable")
+                || m.contains("craft_sold_out")) {
+            return "STARGIFT_CRAFT_UNAVAILABLE";
+        }
+        if (m.contains("craft_input_unavailable")
+                || m.contains("craft_mixed")
+                || m.contains("craft_bad_count")
+                || m.contains("craft_duplicate")) {
+            return "STARGIFT_CRAFT_UNAVAILABLE";
+        }
         return "GIFT_ACTION_FAILED";
+    }
+
+
+    /** getCraftStarGifts: my eligible unique copies of one collection. */
+    private static void craftStarGifts(TL_stars.getCraftStarGifts req,
+                                       RequestDelegate cb) {
+        String giftUuid = FlashBridge.uuidForLong(req.gift_id);
+        if (giftUuid == null) {
+            FlashBridge.ok(cb, new TL_stars.TL_payments_savedStarGifts());
+            return;
+        }
+        try {
+            JSONObject args = new JSONObject().put("p_gift_id", giftUuid);
+            FlashBridge.client().rpc("flash_craft_gifts", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            TL_stars.TL_payments_savedStarGifts res =
+                                    new TL_stars.TL_payments_savedStarGifts();
+                            // RPC returns one jsonb array row.
+                            JSONArray list = rows.length() > 0
+                                    && rows.optJSONArray(0) != null
+                                    ? rows.optJSONArray(0) : rows;
+                            for (int i = 0; i < list.length(); i++) {
+                                JSONObject row = list.optJSONObject(i);
+                                if (row != null) {
+                                    res.gifts.add(toSavedGift(row));
+                                }
+                            }
+                            res.count = res.gifts.size();
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.ok(cb,
+                                    new TL_stars.TL_payments_savedStarGifts());
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.ok(cb, new TL_stars.TL_payments_savedStarGifts());
+        }
+    }
+
+    /**
+     * craftStarGift: 1..4 unique copies of one collection -> chance roll
+     * on our server (craft_gift RPC, idempotent, inputs consumed either
+     * way as the original sheet states). Success returns Updates with
+     * the crafted gift service message; failure returns empty Updates,
+     * which the original sheet renders as "Crafting Failed".
+     */
+    private static void craftStarGift(TL_stars.craftStarGift req,
+                                      RequestDelegate cb) {
+        ArrayList<String> uuids = new ArrayList<>();
+        resolveOwnerships(req.stargift, 0, uuids, () -> {
+            if (uuids.isEmpty() || uuids.size() > 4) {
+                FlashBridge.err(cb, 400, "STARGIFT_CRAFT_UNAVAILABLE");
+                return;
+            }
+            try {
+                JSONArray ids = new JSONArray();
+                for (String uuid : uuids) ids.put(uuid);
+                JSONObject args = new JSONObject()
+                        .put("p_ownership_ids", ids)
+                        .put("p_idempotency_key",
+                                "craft-" + java.util.UUID.randomUUID());
+                FlashBridge.client().rpc("craft_gift", args,
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override
+                            public void onSuccess(JSONArray rows) {
+                                JSONObject result = rows.length() > 0
+                                        ? rows.optJSONObject(0) : null;
+                                boolean success = result != null
+                                        && result.optBoolean("success",
+                                                false);
+                                if (!success) {
+                                    // Failed roll: inputs consumed,
+                                    // original sheet shows the failure.
+                                    FlashBridge.ok(cb,
+                                            new TLRPC.TL_updates());
+                                    return;
+                                }
+                                giftUpdates(result.optString(
+                                                "ownership_id", null),
+                                        result,
+                                        updates -> FlashBridge.ok(cb,
+                                                updates));
+                            }
+                            @Override
+                            public void onError(int code, String msg) {
+                                FlashBridge.err(cb, 400, giftError(msg));
+                            }
+                        });
+            } catch (Exception e) {
+                FlashBridge.err(cb, 500, "FLASH_ERROR");
+            }
+        });
     }
 
     private static void giftAction(TLObject request, RequestDelegate cb) {
