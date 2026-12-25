@@ -1949,31 +1949,11 @@ public class AlertsCreator {
     private static void performAskAQuestion(BaseFragment fragment) {
         int currentAccount = fragment.getCurrentAccount();
         final SharedPreferences preferences = MessagesController.getMainSettings(currentAccount);
-        long uid = AndroidUtilities.getPrefIntOrLong(preferences, "support_id2", 0);
-        TLRPC.User supportUser = null;
-        if (uid != 0) {
-            supportUser = MessagesController.getInstance(currentAccount).getUser(uid);
-            if (supportUser == null) {
-                String userString = preferences.getString("support_user", null);
-                if (userString != null) {
-                    try {
-                        byte[] datacentersBytes = Base64.decode(userString, Base64.DEFAULT);
-                        if (datacentersBytes != null) {
-                            SerializedData data = new SerializedData(datacentersBytes);
-                            supportUser = TLRPC.User.TLdeserialize(data, data.readInt32(false), false);
-                            if (supportUser != null && supportUser.id == 333000) {
-                                supportUser = null;
-                            }
-                            data.cleanup();
-                        }
-                    } catch (Exception e) {
-                        FileLog.e(e);
-                        supportUser = null;
-                    }
-                }
-            }
-        }
-        if (supportUser == null) {
+        // Flash server: the support account is Admin-configured and
+        // can change realtime, so always ask the server instead of
+        // trusting the cached support_id2 (a stale cache opened the
+        // signed-in user's own chat). Same original dialog/progress.
+        {
             final AlertDialog progressDialog = new AlertDialog(fragment.getParentActivity(), AlertDialog.ALERT_TYPE_SPINNER);
             progressDialog.setCanCancel(false);
             progressDialog.show();
@@ -2012,11 +1992,6 @@ public class AlertsCreator {
                     });
                 }
             });
-        } else {
-            MessagesController.getInstance(currentAccount).putUser(supportUser, true);
-            Bundle args = new Bundle();
-            args.putLong("user_id", supportUser.id);
-            fragment.presentFragment(new ChatActivity(args));
         }
     }
 

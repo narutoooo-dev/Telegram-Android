@@ -1113,11 +1113,35 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TLRPC.TL_help_getSupport) {
-            TLRPC.TL_help_support res = new TLRPC.TL_help_support();
-            res.phone_number = "";
-            res.user = FlashBridge.selfProfile() == null ? new TLRPC.TL_userEmpty()
-                    : FlashBridge.toUser(FlashBridge.selfProfile(), true);
-            FlashBridge.ok(cb, res);
+            // Ask a volunteer opens the server-configured support
+            // account (@xxx today, Admin-changeable realtime), never
+            // the signed-in user. The account carries is_support, so
+            // the original "support" status shows in the chat.
+            FlashBridge.client().rpc("get_support_account",
+                    new JSONObject(),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject row = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            if (row == null) {
+                                FlashBridge.err(cb, 404,
+                                        "SUPPORT_NOT_CONFIGURED");
+                                return;
+                            }
+                            TLRPC.TL_help_support res =
+                                    new TLRPC.TL_help_support();
+                            res.phone_number = "";
+                            TLRPC.TL_user support =
+                                    FlashBridge.toUser(row, false);
+                            support.support = true;
+                            res.user = support;
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int code,
+                                                      String msg) {
+                            FlashBridge.errSilent(cb, "FLASH_ERROR");
+                        }
+                    });
             return true;
         }
         if (request instanceof TLRPC.TL_help_getTermsOfServiceUpdate) {

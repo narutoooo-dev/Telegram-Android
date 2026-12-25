@@ -563,6 +563,7 @@ public class MainActivity extends Activity {
         sb.append(username.isEmpty() || "null".equals(username)
                 ? "بدون يوزرنيم" : "@" + username);
         if (u.optBoolean("is_official")) sb.append(" • توثيق رسمي من ممثلي التطبيق");
+        if (u.optBoolean("is_support")) sb.append(" • support");
         if ("owner".equals(u.optString("role"))) sb.append(" • المالك");
         else if ("admin".equals(u.optString("role"))) sb.append(" • مسؤول");
         if (u.optBoolean("is_premium")) sb.append(" • بريميوم");
@@ -603,6 +604,7 @@ public class MainActivity extends Activity {
         user.premium = u.optBoolean("is_premium");
         user.scam = u.optBoolean("is_scam");
         user.fake = u.optBoolean("is_fake");
+        user.support = u.optBoolean("is_support");
         user.bot = bot;
         return user;
     }
@@ -2025,7 +2027,7 @@ public class MainActivity extends Activity {
                     .replace("+", "%20");
         } catch (Exception ignored) {}
         String query = "select=id,username,display_name,first_name,last_name,"
-                + "avatar_url,is_verified,is_official,is_premium,premium_until,"
+                + "avatar_url,is_verified,is_official,is_support,is_premium,premium_until,"
                 + "role,is_banned,is_scam,is_fake,created_at"
                 + "&order=created_at.desc&limit=100"
                 + (q.isEmpty() ? "" : "&or=(display_name.ilike.*" + encoded
@@ -2067,6 +2069,24 @@ public class MainActivity extends Activity {
         officialToggleRow(u.optBoolean("is_official"), true,
                 v -> confirmUserFlag(u, "is_official", !u.optBoolean("is_official"),
                         "توثيق رسمي من ممثلي التطبيق"));
+        row(u.optBoolean("is_support") ? "إلغاء شارة Support" : "شارة Support (الدعم)", null, true,
+                v -> confirmUserFlag(u, "is_support", !u.optBoolean("is_support"),
+                        u.optBoolean("is_support") ? "إلغاء شارة Support" : "شارة Support"));
+        info("شارة Support الأصلية: تظهر كلمة support تحت الاسم في البروفايل والشات والبحث وقائمة الشاتات. مستقلة عن الشارة الزرقاء والتوثيق الرسمي والبريميوم، وتصل للمستخدمين realtime.");
+        row("تعيينه حساب الدعم (زر Ask a volunteer)", null, true,
+                v -> {
+                    String name = u.optString("username", "");
+                    if (name.isEmpty() || "null".equals(name)) {
+                        toast("الحساب بدون يوزرنيم؛ عيّن له يوزرنيم أولًا");
+                        return;
+                    }
+                    confirmPreview("حساب الدعم", userPreview(u),
+                            userPreview(cloneWith(u, "is_support", true)),
+                            "تعيينه حساب الدعم", false,
+                            () -> rpcDone("admin_set_support_account",
+                                    obj("p_username", name)));
+                });
+        info("زر Ask a volunteer في شاشة Ask a Question سيفتح شات هذا الحساب مباشرة عند كل المستخدمين realtime.");
         row("منح بريميوم 30 يومًا", null, true, v -> confirmPreview(
                 "منح بريميوم", userPreview(u),
                 userPreview(cloneWith(u, "is_premium", true)),
@@ -2343,7 +2363,7 @@ public class MainActivity extends Activity {
                 + "reporter:profiles!reports_reporter_id_fkey"
                 + "(id,display_name,username),"
                 + "target_user:profiles!reports_target_user_id_fkey"
-                + "(id,display_name,username,is_verified,is_official,"
+                + "(id,display_name,username,is_verified,is_official,is_support,"
                 + "is_premium,is_scam,is_fake,is_banned),"
                 + "target_chat:chats!reports_target_chat_id_fkey"
                 + "(id,title,type,username,is_verified,is_scam,is_fake,"

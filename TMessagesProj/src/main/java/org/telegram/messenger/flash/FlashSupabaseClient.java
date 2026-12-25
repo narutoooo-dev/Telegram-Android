@@ -1082,7 +1082,7 @@ public final class FlashSupabaseClient {
     // safe columns explicitly or Postgres denies the whole request.
     static final String PROFILE_SAFE_SELECT =
             "id,username,display_name,first_name,last_name,bio,avatar_url,"
-            + "is_verified,is_official,is_premium,premium_until,role,is_banned,"
+            + "is_verified,is_official,is_support,is_premium,premium_until,role,is_banned,"
             + "created_at,updated_at,last_seen_at,is_scam,is_fake,is_frozen,birthday,"
             + "color_index,profile_color_index,emoji_status_document_id,"
             + "background_emoji_id,profile_background_emoji_id,"

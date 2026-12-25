@@ -4163,7 +4163,7 @@ public final class FlashBridge {
 
     static final String PROFILE_SELECT =
             "id,username,display_name,first_name,last_name,bio,avatar_url,"
-            + "is_verified,is_official,is_premium,premium_until,role,is_banned,"
+            + "is_verified,is_official,is_support,is_premium,premium_until,role,is_banned,"
             + "is_scam,is_fake,is_frozen,last_seen_at,birthday,color_index,profile_color_index,"
             + "emoji_status_document_id,background_emoji_id,"
             + "profile_background_emoji_id,personal_channel_id,"
@@ -4588,6 +4588,11 @@ public final class FlashBridge {
         user.premium = premium;
         user.scam = profile.optBoolean("is_scam", false);
         user.fake = profile.optBoolean("is_fake", false);
+        // Original Support badge: server flag is_support, separate
+        // from verified/official/premium. Original screens render
+        // the "support" status from user.support (chat header,
+        // profile, search, chat list) with no new UI.
+        user.support = profile.optBoolean("is_support", false);
         // Never mark BotFather self: that swapped the original bot
         // profile menu for the own-profile menu and still showed no
         // pencil (myProfile is dialog-id based). The pencil is
@@ -4714,6 +4719,7 @@ public final class FlashBridge {
             boolean needPhoto = !profile.has("avatar_url");
             boolean needBadges = !profile.has("is_verified")
                     || !profile.has("is_premium")
+                    || !profile.has("is_support")
                     || !profile.has("is_official");
             boolean needEmoji = !profile.has("emoji_status_document_id")
                     && !profile.has("collectible_style");
@@ -4772,6 +4778,7 @@ public final class FlashBridge {
             }
             if (!profile.has("is_verified")) user.verified = cached.verified;
             if (!profile.has("is_premium")) user.premium = cached.premium;
+            if (!profile.has("is_support")) user.support = cached.support;
             if (!profile.has("is_official")) {
                 user.bot_verification_icon = cached.bot_verification_icon;
             }

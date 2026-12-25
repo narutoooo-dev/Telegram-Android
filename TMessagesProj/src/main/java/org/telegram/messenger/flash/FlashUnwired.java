@@ -118,8 +118,9 @@ public final class FlashUnwired {
     }
 
     private static void supportName(RequestDelegate cb) {
-        FlashBridge.client().select("profiles",
-                "is_official=eq.true&select=username,display_name&limit=1",
+        // Name of the server-configured support account (@xxx today),
+        // the same account Ask a volunteer opens.
+        FlashBridge.client().rpc("get_support_account", new JSONObject(),
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject row = rows.length() > 0
