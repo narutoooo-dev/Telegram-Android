@@ -1005,10 +1005,27 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TLRPC.TL_help_getAppConfig) {
-            TLRPC.TL_help_appConfig res = new TLRPC.TL_help_appConfig();
-            res.hash = 2;
-            res.config = appConfigJson();
-            FlashBridge.ok(cb, res);
+            // Admin limits (app_limits) drive the original config:
+            // free/Premium values the owner edits in Admin reach the
+            // client instead of the hardcoded defaults below.
+            FlashBridge.client().select("app_limits",
+                    "select=key,free_value,premium_value",
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    TLRPC.TL_help_appConfig res =
+                            new TLRPC.TL_help_appConfig();
+                    res.hash = 3;
+                    res.config = appConfigJson(rows);
+                    FlashBridge.ok(cb, res);
+                }
+                @Override public void onError(int code, String msg) {
+                    TLRPC.TL_help_appConfig res =
+                            new TLRPC.TL_help_appConfig();
+                    res.hash = 3;
+                    res.config = appConfigJson(null);
+                    FlashBridge.ok(cb, res);
+                }
+            });
             return true;
         }
         if (request instanceof TLRPC.TL_help_getAppUpdate) {
@@ -3292,7 +3309,25 @@ final class FlashExtra {
         return res;
     }
 
-    private static TLRPC.JSONValue appConfigJson() {
+    private static double limitValue(JSONArray rows, String key,
+            boolean premium, double fallback) {
+        if (rows != null) {
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.optJSONObject(i);
+                if (row != null && key.equals(row.optString("key"))) {
+                    String field = premium
+                            ? "premium_value" : "free_value";
+                    if (!row.isNull(field)) {
+                        return row.optDouble(field, fallback);
+                    }
+                    return fallback;
+                }
+            }
+        }
+        return fallback;
+    }
+
+    private static TLRPC.JSONValue appConfigJson(JSONArray limits) {
         TLRPC.TL_jsonObject res = new TLRPC.TL_jsonObject();
         // Star gifts run on our server (gifts_catalog + buy_gift_v2).
         // AppGlobalConfig defaults stargifts_blocked=true and GiftSheet
@@ -3311,29 +3346,29 @@ final class FlashExtra {
         addJson(res, "edit_time_limit", 172800);
         addJson(res, "revoke_time_limit", 172800);
         addJson(res, "revoke_pm_time_limit", 172800);
-        addJson(res, "caption_length_max_default", 1024);
-        addJson(res, "caption_length_max_premium", 4096);
+        addJson(res, "caption_length_max_default", limitValue(limits, "caption_chars", false, 1024));
+        addJson(res, "caption_length_max_premium", limitValue(limits, "caption_chars", true, 4096));
         addJson(res, "message_length_max", 4096);
-        addJson(res, "story_caption_length_max_default", 200);
-        addJson(res, "story_caption_length_max_premium", 2048);
-        addJson(res, "about_length_limit_default", 70);
-        addJson(res, "about_length_limit_premium", 140);
-        addJson(res, "channels_limit_default", 500);
-        addJson(res, "channels_limit_premium", 1000);
-        addJson(res, "saved_gifs_limit_default", 200);
-        addJson(res, "saved_gifs_limit_premium", 400);
-        addJson(res, "stickers_faved_limit_default", 5);
-        addJson(res, "stickers_faved_limit_premium", 10);
-        addJson(res, "dialog_filters_limit_default", 10);
-        addJson(res, "dialog_filters_limit_premium", 30);
-        addJson(res, "dialog_filters_chats_limit_default", 100);
-        addJson(res, "dialog_filters_chats_limit_premium", 200);
-        addJson(res, "dialogs_pinned_limit_default", 5);
-        addJson(res, "dialogs_pinned_limit_premium", 10);
-        addJson(res, "dialogs_folder_pinned_limit_default", 100);
-        addJson(res, "dialogs_folder_pinned_limit_premium", 200);
-        addJson(res, "reactions_user_max_default", 1);
-        addJson(res, "reactions_user_max_premium", 3);
+        addJson(res, "story_caption_length_max_default", limitValue(limits, "story_caption_chars", false, 200));
+        addJson(res, "story_caption_length_max_premium", limitValue(limits, "story_caption_chars", true, 2048));
+        addJson(res, "about_length_limit_default", limitValue(limits, "bio_chars", false, 70));
+        addJson(res, "about_length_limit_premium", limitValue(limits, "bio_chars", true, 140));
+        addJson(res, "channels_limit_default", limitValue(limits, "join_groups_channels", false, 500));
+        addJson(res, "channels_limit_premium", limitValue(limits, "join_groups_channels", true, 1000));
+        addJson(res, "saved_gifs_limit_default", limitValue(limits, "saved_gifs", false, 200));
+        addJson(res, "saved_gifs_limit_premium", limitValue(limits, "saved_gifs", true, 400));
+        addJson(res, "stickers_faved_limit_default", limitValue(limits, "favorite_stickers", false, 5));
+        addJson(res, "stickers_faved_limit_premium", limitValue(limits, "favorite_stickers", true, 10));
+        addJson(res, "dialog_filters_limit_default", limitValue(limits, "folders", false, 10));
+        addJson(res, "dialog_filters_limit_premium", limitValue(limits, "folders", true, 30));
+        addJson(res, "dialog_filters_chats_limit_default", limitValue(limits, "chats_per_folder", false, 100));
+        addJson(res, "dialog_filters_chats_limit_premium", limitValue(limits, "chats_per_folder", true, 200));
+        addJson(res, "dialogs_pinned_limit_default", limitValue(limits, "pinned_main", false, 5));
+        addJson(res, "dialogs_pinned_limit_premium", limitValue(limits, "pinned_main", true, 10));
+        addJson(res, "dialogs_folder_pinned_limit_default", limitValue(limits, "pinned_in_folder", false, 100));
+        addJson(res, "dialogs_folder_pinned_limit_premium", limitValue(limits, "pinned_in_folder", true, 200));
+        addJson(res, "reactions_user_max_default", limitValue(limits, "reactions_per_message", false, 1));
+        addJson(res, "reactions_user_max_premium", limitValue(limits, "reactions_per_message", true, 3));
         addJson(res, "upload_max_fileparts_default", 4000);
         addJson(res, "upload_max_fileparts_premium", 8000);
         return res;

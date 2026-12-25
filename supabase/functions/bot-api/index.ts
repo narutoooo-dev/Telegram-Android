@@ -265,10 +265,73 @@ Deno.serve(async (req) => {
       });
       return ok(true);
 
+    case "getBusinessConnection": {
+      const connectionId = String(params.business_connection_id ?? "");
+      if (!connectionId) {
+        return fail(400, "Bad Request: business_connection_id not specified");
+      }
+      const { json: rows } = await rest(
+        "/rest/v1/user_settings?select=user_id,business", "GET");
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const bots = row.business?.connected_bots ?? [];
+        const cfg = bots.find((b: any) =>
+          b.bot_id === bot.id &&
+          (b.connection_id ?? `${row.user_id}:${bot.id}`) === connectionId);
+        if (cfg) {
+          const { json: owners } = await rest(
+            `/rest/v1/profiles?id=eq.${row.user_id}` +
+              "&select=numeric_id,first_name,display_name,username",
+            "GET");
+          const owner = Array.isArray(owners) ? owners[0] : null;
+          return ok({
+            id: connectionId,
+            user: {
+              id: owner?.numeric_id,
+              is_bot: false,
+              first_name: owner?.first_name ?? owner?.display_name ?? "",
+              username: owner?.username ?? undefined,
+            },
+            user_chat_id: owner?.numeric_id,
+            date: cfg.date ?? 0,
+            rights: cfg.rights ?? { reply: cfg.can_reply !== false },
+            is_enabled: true,
+          });
+        }
+      }
+      return fail(400, "Bad Request: business connection not found");
+    }
+
     case "sendMessage": {
       const text = String(params.text ?? "");
       if (!text) return fail(400, "Bad Request: message text is empty");
       if (text.length > 4096) return fail(400, "Bad Request: message is too long");
+      // Business bot replying on behalf of the Premium owner: the
+      // server RPC enforces connection, reply right, recipients,
+      // paused peers and Premium; chat_id is the customer's id.
+      if (params.business_connection_id) {
+        const { status, json } = await rest(
+          "/rest/v1/rpc/flash_business_bot_send", "POST", {
+            p_bot: bot.id,
+            p_connection_id: String(params.business_connection_id),
+            p_chat_numeric: Number(params.chat_id ?? 0),
+            p_text: text,
+          });
+        if (status >= 300 || !json?.message_uuid) {
+          const detail = String(json?.message ?? "send failed");
+          return fail(400, `Bad Request: ${detail}`);
+        }
+        await rest(`/rest/v1/bots?id=eq.${bot.id}`, "PATCH", {
+          last_used_at: new Date().toISOString(),
+        });
+        return ok({
+          message_id: json.message_id,
+          message_uuid: json.message_uuid,
+          business_connection_id: String(params.business_connection_id),
+          chat: { id: Number(params.chat_id), type: "private" },
+          date: json.date,
+          text: json.text,
+        });
+      }
       const chat = await resolveChat(bot, params.chat_id);
       if (!chat) return fail(400, "Bad Request: chat not found");
       // message_thread_id (forum topic root seq) / reply_parameters:

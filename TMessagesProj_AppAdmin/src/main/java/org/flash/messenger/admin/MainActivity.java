@@ -1359,6 +1359,7 @@ public class MainActivity extends Activity {
         iconRow("إعلان رسمي", R.drawable.msg_channel, true, v -> showAnnounce());
         iconRow("مفاتيح الميزات والتوزيع", R.drawable.msg_settings, true, v -> showFlags());
         iconRow("حدود التطبيق (عادي / بريميوم)", R.drawable.msg_premium_limits, true, v -> showLimits());
+        iconRow("إعدادات الأعمال والبريميوم", R.drawable.settings_business, true, v -> showBusiness());
         iconRow("الحد الأدنى للإصدار", R.drawable.msg_info, true, v -> showMinVersion());
         iconRow("المكالمات واللايف والتفريغ والترجمة", R.drawable.msg_calls, true, v -> showCallsAi());
         iconRow("حالة السيرفر والإيرادات والتخزين", R.drawable.msg_recent, true, v -> showStatus());
@@ -1402,6 +1403,165 @@ public class MainActivity extends Activity {
                 detailRowInto(statsBox, "الإحصائيات", "غير متاحة الآن", false);
             }
         }));
+    }
+
+    // ---------- Business + Premium: stats, per-user config, disable ----------
+    private void showBusiness() {
+        screen("إعدادات الأعمال والبريميوم", true);
+        header("الإحصائيات");
+        LinearLayout statsBox = new LinearLayout(this);
+        statsBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(statsBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        detailRowInto(statsBox, "الإحصائيات", "…", false);
+        shadow();
+        header("الحسابات ذات إعدادات الأعمال");
+        LinearLayout usersBox = new LinearLayout(this);
+        usersBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(usersBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        detailRowInto(usersBox, "الحسابات", "…", false);
+        shadow();
+        info("رسالة الغياب تُرسل من السيرفر خارج ساعات العمل فقط عند "
+                + "اختيار هذا الجدول، مع استثناء الشاتات المحددة، "
+                + "وبحد أقصى رد واحد لكل شات في الساعة. إعدادات "
+                + "الأعمال متاحة لحسابات البريميوم فقط، ويفرضها السيرفر.");
+        rpc("admin_business_stats", new JSONObject(), (rows, error) ->
+                ui(() -> {
+            statsBox.removeAllViews();
+            JSONObject st = rows != null && rows.length() > 0
+                    ? rows.optJSONObject(0) : null;
+            if (st == null) {
+                detailRowInto(statsBox, "الإحصائيات",
+                        "غير متاحة الآن", false);
+                return;
+            }
+            detailRowInto(statsBox, "حسابات البريميوم",
+                    String.valueOf(st.optLong("premium_users")), true);
+            detailRowInto(statsBox, "ساعات عمل مضبوطة",
+                    String.valueOf(st.optLong("work_hours_profiles")), true);
+            detailRowInto(statsBox, "رسائل غياب مفعّلة",
+                    String.valueOf(st.optLong("away_configs")), true);
+            detailRowInto(statsBox, "غياب خارج ساعات العمل",
+                    String.valueOf(st.optLong(
+                            "away_outside_work_hours")), true);
+            detailRowInto(statsBox, "غياب دائم / مخصص",
+                    st.optLong("away_always") + " / "
+                            + st.optLong("away_custom"), true);
+            detailRowInto(statsBox, "غياب عند عدم الاتصال فقط",
+                    String.valueOf(st.optLong("away_offline_only")), true);
+            detailRowInto(statsBox, "رسائل ترحيب مفعّلة",
+                    String.valueOf(st.optLong("greeting_configs")), true);
+            detailRowInto(statsBox, "ردود سريعة / روابط محادثة / بوتات",
+                    st.optLong("quick_reply_users") + " / "
+                            + st.optLong("chat_link_users") + " / "
+                            + st.optLong("connected_bot_users"), true);
+            detailRowInto(statsBox, "شاتات تلقت ردًا تلقائيًا (غياب/ترحيب)",
+                    st.optLong("auto_reply_away_chats") + " / "
+                            + st.optLong("auto_reply_greeting_chats"), true);
+            String last = st.optString("auto_reply_last_at", "");
+            detailRowInto(statsBox, "آخر رد تلقائي",
+                    last.isEmpty() || "null".equals(last)
+                            ? "لا يوجد بعد" : last, false);
+        }));
+        rpc("admin_business_users", new JSONObject(), (rows, error) ->
+                ui(() -> {
+            usersBox.removeAllViews();
+            if (rows == null || rows.length() == 0) {
+                detailRowInto(usersBox, "الحسابات",
+                        error != null ? "تعذّر التحميل"
+                                : "لا توجد إعدادات أعمال بعد", false);
+                return;
+            }
+            LinearLayout saved = root;
+            root = usersBox;
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject u = rows.optJSONObject(i);
+                if (u == null) continue;
+                final JSONObject user = u;
+                String schedule = u.optString("away_schedule", "");
+                StringBuilder value = new StringBuilder();
+                value.append(u.optBoolean("is_premium")
+                        ? "بريميوم" : "مجاني");
+                if (u.optBoolean("has_work_hours")) {
+                    value.append(" • ساعات عمل");
+                    String tz = u.optString("timezone_id", "");
+                    if (!tz.isEmpty() && !"null".equals(tz)) {
+                        value.append(" (").append(tz).append(")");
+                    }
+                }
+                if (!schedule.isEmpty() && !"null".equals(schedule)) {
+                    value.append(" • غياب: ").append(
+                            "outside_work_hours".equals(schedule)
+                                    ? "خارج ساعات العمل"
+                                    : "custom".equals(schedule)
+                                            ? "مخصص" : "دائم");
+                    if (u.optBoolean("away_offline_only")) {
+                        value.append("، عند عدم الاتصال فقط");
+                    }
+                }
+                if (u.optBoolean("has_greeting")) {
+                    value.append(" • ترحيب");
+                }
+                value.append(" • ردود سريعة ")
+                        .append(u.optLong("quick_replies"))
+                        .append(" • روابط ")
+                        .append(u.optLong("chat_links"))
+                        .append(" • بوتات ")
+                        .append(u.optLong("connected_bots"))
+                        .append(" • ردود تلقائية ")
+                        .append(u.optLong("auto_replies"));
+                String name = u.optString("display_name", "");
+                String username = u.optString("username", "");
+                detailRow(name.isEmpty() ? username : name,
+                        value.toString(), i < rows.length() - 1,
+                        v -> businessUserActions(user));
+            }
+            root = saved;
+        }));
+    }
+
+    private void businessUserActions(JSONObject u) {
+        String name = u.optString("display_name", "");
+        if (name.isEmpty()) name = u.optString("username", "");
+        final String label = name;
+        String[] actions = {
+                "تعطيل رسالة الغياب",
+                "تعطيل رسالة الترحيب",
+                "مسح كل إعدادات الأعمال"};
+        String[] whats = {"away", "greeting", "all"};
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        final BottomSheet[] holder = new BottomSheet[1];
+        for (int i = 0; i < actions.length; i++) {
+            final String action = actions[i];
+            final String what = whats[i];
+            TextSettingsCell cell = new TextSettingsCell(this);
+            cell.setBackgroundColor(
+                    Theme.getColor(Theme.key_windowBackgroundWhite));
+            cell.setText(action, i < actions.length - 1);
+            cell.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                confirmSummary(action,
+                        new String[]{"الحساب", "الإجراء"},
+                        new String[]{label, action},
+                        action, true,
+                        () -> rpc("admin_business_disable",
+                                obj("p_user", u.optString("user_id"),
+                                        "p_what", what),
+                                (rows, error) -> ui(() -> {
+                                    toast(error == null
+                                            ? "تم التنفيذ على السيرفر"
+                                            : friendlyError(error));
+                                    if (error == null) showBusiness();
+                                })));
+            });
+            addTo(box, cell);
+        }
+        holder[0] = new BottomSheet.Builder(this)
+                .setTitle(label.isEmpty() ? "إعدادات الأعمال" : label)
+                .setCustomView(box).show();
     }
 
     private void detailRowInto(LinearLayout parent, String text, String value,

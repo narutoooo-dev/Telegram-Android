@@ -4117,6 +4117,10 @@ public final class FlashBridge {
                 && !"null".equals(premiumUntil)) {
             premium = epochSeconds(premiumUntil) > System.currentTimeMillis() / 1000;
         }
+        // Owner is Premium on the server (flash_is_premium), so the
+        // original Premium/Business screens must open for the owner
+        // even without an is_premium flag row.
+        if ("owner".equals(profile.optString("role"))) premium = true;
         user.premium = premium;
         user.scam = profile.optBoolean("is_scam", false);
         user.fake = profile.optBoolean("is_fake", false);

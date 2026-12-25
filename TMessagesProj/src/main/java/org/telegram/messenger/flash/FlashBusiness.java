@@ -225,6 +225,108 @@ final class FlashBusiness {
         return r;
     }
 
+    private static JSONObject botRecipientsJson(
+            TL_account.TL_inputBusinessBotRecipients r) throws Exception {
+        JSONObject json = new JSONObject();
+        if (r == null) return json;
+        json.put("existing_chats", r.existing_chats)
+                .put("new_chats", r.new_chats)
+                .put("contacts", r.contacts)
+                .put("non_contacts", r.non_contacts)
+                .put("exclude_selected", r.exclude_selected);
+        JSONArray users = new JSONArray();
+        if (r.users != null) {
+            for (TLRPC.InputUser u : r.users) {
+                String uuid = u instanceof TLRPC.TL_inputUserSelf
+                        ? FlashBridge.client().getUserId()
+                        : FlashBridge.uuidForLong(u.user_id);
+                if (uuid != null) users.put(uuid);
+            }
+        }
+        JSONArray excluded = new JSONArray();
+        if (r.exclude_users != null) {
+            for (TLRPC.InputUser u : r.exclude_users) {
+                String uuid = FlashBridge.uuidForLong(u.user_id);
+                if (uuid != null) excluded.put(uuid);
+            }
+        }
+        return json.put("users", users).put("exclude_users", excluded);
+    }
+
+    private static TL_account.TL_businessBotRecipients botRecipientsFromJson(
+            JSONObject json) {
+        TL_account.TL_businessBotRecipients r =
+                new TL_account.TL_businessBotRecipients();
+        if (json == null) return r;
+        r.existing_chats = json.optBoolean("existing_chats");
+        r.new_chats = json.optBoolean("new_chats");
+        r.contacts = json.optBoolean("contacts");
+        r.non_contacts = json.optBoolean("non_contacts");
+        r.exclude_selected = json.optBoolean("exclude_selected");
+        JSONArray users = json.optJSONArray("users");
+        if (users != null) {
+            for (int i = 0; i < users.length(); i++) {
+                r.users.add(FlashBridge.longId(users.optString(i)));
+            }
+        }
+        JSONArray excluded = json.optJSONArray("exclude_users");
+        if (excluded != null) {
+            for (int i = 0; i < excluded.length(); i++) {
+                r.exclude_users.add(
+                        FlashBridge.longId(excluded.optString(i)));
+            }
+        }
+        return r;
+    }
+
+    private static JSONObject rightsJson(
+            TL_account.TL_businessBotRights r) throws Exception {
+        if (r == null) r = new TL_account.TL_businessBotRights();
+        return new JSONObject()
+                .put("reply", r.reply)
+                .put("read_messages", r.read_messages)
+                .put("delete_sent_messages", r.delete_sent_messages)
+                .put("delete_received_messages", r.delete_received_messages)
+                .put("edit_name", r.edit_name)
+                .put("edit_bio", r.edit_bio)
+                .put("edit_profile_photo", r.edit_profile_photo)
+                .put("edit_username", r.edit_username)
+                .put("view_gifts", r.view_gifts)
+                .put("sell_gifts", r.sell_gifts)
+                .put("change_gift_settings", r.change_gift_settings)
+                .put("transfer_and_upgrade_gifts",
+                        r.transfer_and_upgrade_gifts)
+                .put("transfer_stars", r.transfer_stars)
+                .put("manage_stories", r.manage_stories);
+    }
+
+    private static TL_account.TL_businessBotRights rightsFromJson(
+            JSONObject json, boolean legacyCanReply) {
+        TL_account.TL_businessBotRights r =
+                new TL_account.TL_businessBotRights();
+        if (json == null) {
+            r.reply = legacyCanReply;
+            return r;
+        }
+        r.reply = json.optBoolean("reply", legacyCanReply);
+        r.read_messages = json.optBoolean("read_messages");
+        r.delete_sent_messages = json.optBoolean("delete_sent_messages");
+        r.delete_received_messages =
+                json.optBoolean("delete_received_messages");
+        r.edit_name = json.optBoolean("edit_name");
+        r.edit_bio = json.optBoolean("edit_bio");
+        r.edit_profile_photo = json.optBoolean("edit_profile_photo");
+        r.edit_username = json.optBoolean("edit_username");
+        r.view_gifts = json.optBoolean("view_gifts");
+        r.sell_gifts = json.optBoolean("sell_gifts");
+        r.change_gift_settings = json.optBoolean("change_gift_settings");
+        r.transfer_and_upgrade_gifts =
+                json.optBoolean("transfer_and_upgrade_gifts");
+        r.transfer_stars = json.optBoolean("transfer_stars");
+        r.manage_stories = json.optBoolean("manage_stories");
+        return r;
+    }
+
     private static TL_account.TL_businessGreetingMessage greetingFromJson(
             JSONObject json) {
         TL_account.TL_businessGreetingMessage g =
@@ -298,6 +400,19 @@ final class FlashBusiness {
         from.user_id = peer.user_id;
         message.from_id = from;
         message.quick_reply_shortcut_id = msg.optInt("shortcut_id");
+        JSONArray entities = msg.optJSONArray("entities");
+        if (entities != null) {
+            for (int i = 0; i < entities.length(); i++) {
+                TLRPC.MessageEntity entity = FlashBridge.parseEntity(
+                        entities.optJSONObject(i));
+                if (entity != null) message.entities.add(entity);
+            }
+        }
+        JSONObject media = msg.optJSONObject("media");
+        if (media != null) {
+            message.media = FlashFiles.messageMedia(
+                    media, msg.optString("kind", "text"));
+        }
         return message;
     }
 
@@ -307,91 +422,192 @@ final class FlashBusiness {
      *  the request was a quick-reply template. */
     static boolean handleQuickReplySend(TLObject request, RequestDelegate cb) {
         TLRPC.InputQuickReplyShortcut shortcut = null;
-        String text = "";
+        // Each template message: [text, entities, InputMedia or null].
+        ArrayList<Object[]> templates = new ArrayList<>();
         if (request instanceof TLRPC.TL_messages_sendMessage) {
             TLRPC.TL_messages_sendMessage req =
                     (TLRPC.TL_messages_sendMessage) request;
             shortcut = req.quick_reply_shortcut;
-            text = req.message == null ? "" : req.message;
+            templates.add(new Object[]{
+                    req.message == null ? "" : req.message,
+                    req.entities, null});
         } else if (request instanceof TLRPC.TL_messages_sendMedia) {
             TLRPC.TL_messages_sendMedia req =
                     (TLRPC.TL_messages_sendMedia) request;
             shortcut = req.quick_reply_shortcut;
-            text = req.message == null ? "" : req.message;
+            templates.add(new Object[]{
+                    req.message == null ? "" : req.message,
+                    req.entities, req.media});
         } else if (request instanceof TLRPC.TL_messages_sendMultiMedia) {
-            shortcut = ((TLRPC.TL_messages_sendMultiMedia) request)
-                    .quick_reply_shortcut;
+            TLRPC.TL_messages_sendMultiMedia req =
+                    (TLRPC.TL_messages_sendMultiMedia) request;
+            shortcut = req.quick_reply_shortcut;
+            if (req.multi_media != null) {
+                for (TLRPC.TL_inputSingleMedia single : req.multi_media) {
+                    templates.add(new Object[]{
+                            single.message == null ? "" : single.message,
+                            single.entities, single.media});
+                }
+            }
         }
         if (shortcut == null) return false;
-        final String templateText = text;
         final TLRPC.InputQuickReplyShortcut sc = shortcut;
-        getBiz(biz -> {
-            try {
-                JSONArray replies = quickReplies(biz);
-                JSONObject reply = null;
-                if (sc instanceof TLRPC.TL_inputQuickReplyShortcutId) {
-                    reply = findReply(replies,
-                            ((TLRPC.TL_inputQuickReplyShortcutId) sc)
-                                    .shortcut_id);
-                } else if (sc instanceof TLRPC.TL_inputQuickReplyShortcut) {
-                    String name = ((TLRPC.TL_inputQuickReplyShortcut) sc)
-                            .shortcut;
-                    for (int i = 0; i < replies.length(); i++) {
-                        JSONObject candidate = replies.optJSONObject(i);
-                        if (candidate != null && name != null
-                                && name.equals(candidate.optString("name"))) {
-                            reply = candidate;
-                            break;
+        // Upload template media first (same pipeline as a real send),
+        // so a photo/video/file quick reply keeps its media instead
+        // of degrading to an empty text template.
+        ArrayList<JSONObject> storedTemplates = new ArrayList<>();
+        uploadTemplates(templates, 0, storedTemplates, () -> {
+            getBiz(biz -> {
+                try {
+                    JSONArray replies = quickReplies(biz);
+                    JSONObject reply = null;
+                    if (sc instanceof TLRPC.TL_inputQuickReplyShortcutId) {
+                        reply = findReply(replies,
+                                ((TLRPC.TL_inputQuickReplyShortcutId) sc)
+                                        .shortcut_id);
+                    } else if (sc instanceof TLRPC.TL_inputQuickReplyShortcut) {
+                        String name = ((TLRPC.TL_inputQuickReplyShortcut) sc)
+                                .shortcut;
+                        for (int i = 0; i < replies.length(); i++) {
+                            JSONObject candidate = replies.optJSONObject(i);
+                            if (candidate != null && name != null
+                                    && name.equals(candidate.optString("name"))) {
+                                reply = candidate;
+                                break;
+                            }
+                        }
+                        if (reply == null) {
+                            reply = new JSONObject()
+                                    .put("id", nextReplyId(replies))
+                                    .put("name", name == null ? "" : name)
+                                    .put("messages", new JSONArray());
+                            replies.put(reply);
                         }
                     }
                     if (reply == null) {
-                        reply = new JSONObject()
-                                .put("id", nextReplyId(replies))
-                                .put("name", name == null ? "" : name)
-                                .put("messages", new JSONArray());
-                        replies.put(reply);
+                        FlashBridge.err(cb, 400, "QUICK_REPLY_INVALID");
+                        return;
                     }
+                    JSONArray messages = reply.optJSONArray("messages");
+                    if (messages == null) {
+                        messages = new JSONArray();
+                        reply.put("messages", messages);
+                    }
+                    int lastMsgId = 0;
+                    for (JSONObject stored : storedTemplates) {
+                        int msgId = (int) (System.currentTimeMillis() / 1000)
+                                + messages.length();
+                        stored.put("id", msgId)
+                                .put("shortcut_id", reply.optInt("id"))
+                                .put("date", (int) (System
+                                        .currentTimeMillis() / 1000));
+                        messages.put(stored);
+                        lastMsgId = msgId;
+                    }
+                    final int messageCount = messages.length();
+                    final int topMsgId = lastMsgId;
+                    biz.put("quick_replies", replies);
+                    saveBiz(biz, () -> {
+                        TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                        org.telegram.tgnet.tl.TL_update
+                                .TL_updateNewQuickReply update =
+                                new org.telegram.tgnet.tl.TL_update
+                                        .TL_updateNewQuickReply();
+                        TLRPC.TL_quickReply tlReply = new TLRPC.TL_quickReply();
+                        tlReply.shortcut_id = reply.optInt("id");
+                        tlReply.top_message = topMsgId;
+                        tlReply.count = messageCount;
+                        update.quick_reply = tlReply;
+                        updates.updates.add(update);
+                        FlashBridge.ok(cb, updates);
+                    }, cb);
+                } catch (Exception e) {
+                    FlashBridge.err(cb, 500, "FLASH_ERROR");
                 }
-                if (reply == null) {
-                    FlashBridge.err(cb, 400, "QUICK_REPLY_INVALID");
-                    return;
-                }
-                JSONArray messages = reply.optJSONArray("messages");
-                if (messages == null) {
-                    messages = new JSONArray();
-                    reply.put("messages", messages);
-                }
-                int msgId = (int) (System.currentTimeMillis() / 1000)
-                        + messages.length();
-                JSONObject stored = new JSONObject()
-                        .put("id", msgId)
-                        .put("shortcut_id", reply.optInt("id"))
-                        .put("text", templateText)
-                        .put("date",
-                                (int) (System.currentTimeMillis() / 1000));
-                messages.put(stored);
-                final int messageCount = messages.length();
-                biz.put("quick_replies", replies);
-                String me = FlashBridge.client().getUserId();
-                saveBiz(biz, () -> {
-                    TLRPC.TL_updates updates = new TLRPC.TL_updates();
-                    org.telegram.tgnet.tl.TL_update
-                            .TL_updateNewQuickReply update =
-                            new org.telegram.tgnet.tl.TL_update
-                                    .TL_updateNewQuickReply();
-                    TLRPC.TL_quickReply tlReply = new TLRPC.TL_quickReply();
-                    tlReply.shortcut_id = stored.optInt("shortcut_id");
-                    tlReply.top_message = msgId;
-                    tlReply.count = messageCount;
-                    update.quick_reply = tlReply;
-                    updates.updates.add(update);
-                    FlashBridge.ok(cb, updates);
-                }, cb);
-            } catch (Exception e) {
-                FlashBridge.err(cb, 500, "FLASH_ERROR");
-            }
-        });
+            });
+        }, cb);
         return true;
+    }
+
+    private static void uploadTemplates(ArrayList<Object[]> templates,
+            int index, ArrayList<JSONObject> out, Runnable done,
+            RequestDelegate cb) {
+        if (index >= templates.size()) {
+            done.run();
+            return;
+        }
+        Object[] template = templates.get(index);
+        String text = (String) template[0];
+        @SuppressWarnings("unchecked")
+        ArrayList<TLRPC.MessageEntity> entities =
+                (ArrayList<TLRPC.MessageEntity>) template[1];
+        TLRPC.InputMedia media = (TLRPC.InputMedia) template[2];
+        try {
+            JSONObject stored = new JSONObject()
+                    .put("text", text)
+                    .put("entities", FlashBridge.entitiesJson(entities))
+                    .put("kind", "text");
+            if (media == null) {
+                out.add(stored);
+                uploadTemplates(templates, index + 1, out, done, cb);
+                return;
+            }
+            String me = FlashBridge.client().getUserId();
+            FlashBridge.uploadInputMedia(media, "media",
+                    "quick-replies/" + me, (mediaJson, kind) -> {
+                        try {
+                            if (mediaJson != null) {
+                                stored.put("media", mediaJson)
+                                        .put("kind", kind == null
+                                                ? "text" : kind);
+                            }
+                            out.add(stored);
+                            uploadTemplates(templates, index + 1, out,
+                                    done, cb);
+                        } catch (Exception e) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static void sendTemplates(String chatUuid,
+            ArrayList<JSONObject> templates, int index,
+            RequestDelegate cb) {
+        if (index >= templates.size()) {
+            FlashBridge.loadDialogs(null);
+            FlashBridge.ok(cb, new TLRPC.TL_updates());
+            return;
+        }
+        JSONObject msg = templates.get(index);
+        try {
+            JSONObject row = new JSONObject()
+                    .put("chat_id", chatUuid)
+                    .put("sender_id", FlashBridge.client().getUserId())
+                    .put("text", msg.optString("text", ""))
+                    .put("kind", msg.optString("kind", "text"))
+                    .put("media", msg.optJSONObject("media") == null
+                            ? new JSONObject()
+                            : msg.optJSONObject("media"))
+                    .put("entities", msg.optJSONArray("entities") == null
+                            ? new JSONArray()
+                            : msg.optJSONArray("entities"));
+            FlashBridge.client().insert("messages", row,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                @Override public void onSuccess(JSONArray rows) {
+                    sendTemplates(chatUuid, templates, index + 1, cb);
+                }
+                @Override public void onError(int code, String message) {
+                    FlashBridge.err(cb, code == 401 ? 401 : 500,
+                            code == 401 ? "AUTH_KEY_UNREGISTERED"
+                                    : "FLASH_ERROR");
+                }
+            });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
     }
 
     // ---------- dispatch ----------
@@ -781,7 +997,7 @@ final class FlashBusiness {
                     return;
                 }
                 JSONArray messages = reply.optJSONArray("messages");
-                StringBuilder text = new StringBuilder();
+                ArrayList<JSONObject> chosen = new ArrayList<>();
                 if (messages != null) {
                     for (int i = 0; i < messages.length(); i++) {
                         JSONObject msg = messages.optJSONObject(i);
@@ -790,16 +1006,29 @@ final class FlashBusiness {
                                 && !req.id.contains(msg.optInt("id"))) {
                             continue;
                         }
-                        if (text.length() > 0) text.append("\n");
-                        text.append(msg.optString("text", ""));
+                        if (msg.optString("text", "").isEmpty()
+                                && msg.optJSONObject("media") == null) {
+                            continue;
+                        }
+                        chosen.add(msg);
                     }
                 }
-                if (text.length() == 0) {
+                if (chosen.isEmpty()) {
                     FlashBridge.err(cb, 400, "QUICK_REPLY_INVALID");
                     return;
                 }
-                FlashBridge.sendMessageFull(req.peer, text.toString(),
-                        null, null, false, 0, cb);
+                // Send every template as its own message (media and
+                // entities intact) instead of one merged text blob.
+                FlashBridge.resolveChat(req.peer,
+                        new FlashBridge.ChatResolver() {
+                    @Override public void onChat(String chatUuid,
+                            TLRPC.Peer peer) {
+                        sendTemplates(chatUuid, chosen, 0, cb);
+                    }
+                    @Override public void onError() {
+                        FlashBridge.err(cb, 400, "PEER_ID_INVALID");
+                    }
+                });
             });
             return true;
         }
@@ -957,12 +1186,11 @@ final class FlashBusiness {
                         connected.date = bot.optInt("date");
                         connected.device = "Android";
                         connected.location = "";
-                        connected.recipients =
-                                new TL_account.TL_businessBotRecipients();
-                        connected.rights =
-                                new TL_account.TL_businessBotRights();
-                        connected.rights.reply =
-                                bot.optBoolean("can_reply", true);
+                        connected.recipients = botRecipientsFromJson(
+                                bot.optJSONObject("recipients"));
+                        connected.rights = rightsFromJson(
+                                bot.optJSONObject("rights"),
+                                bot.optBoolean("can_reply", true));
                         res.connected_bots.add(connected);
                     }
                 }
@@ -994,22 +1222,42 @@ final class FlashBusiness {
                                             "connected_bots");
                                     if (bots == null) bots = new JSONArray();
                                     JSONArray kept = new JSONArray();
+                                    String connectionId = null;
+                                    int connectedDate = (int) (System
+                                            .currentTimeMillis() / 1000);
                                     for (int i = 0; i < bots.length(); i++) {
                                         JSONObject bot = bots.optJSONObject(i);
-                                        if (bot != null && !botUuid.equals(
+                                        if (bot != null && botUuid.equals(
                                                 bot.optString("bot_id"))) {
+                                            connectionId = bot.optString(
+                                                    "connection_id", null);
+                                            if (bot.optInt("date") > 0) {
+                                                connectedDate =
+                                                        bot.optInt("date");
+                                            }
+                                        } else if (bot != null) {
                                             kept.put(bot);
                                         }
                                     }
                                     if (!req.deleted) {
+                                        if (connectionId == null
+                                                || connectionId.isEmpty()) {
+                                            connectionId = UUID.randomUUID()
+                                                    .toString();
+                                        }
                                         kept.put(new JSONObject()
                                                 .put("bot_id", botUuid)
+                                                .put("connection_id",
+                                                        connectionId)
                                                 .put("can_reply", req.rights
                                                         == null
                                                         || req.rights.reply)
-                                                .put("date", (int) (System
-                                                        .currentTimeMillis()
-                                                        / 1000)));
+                                                .put("rights", rightsJson(
+                                                        req.rights))
+                                                .put("recipients",
+                                                        botRecipientsJson(
+                                                                req.recipients))
+                                                .put("date", connectedDate));
                                     }
                                     biz.put("connected_bots", kept);
                                     saveBiz(biz, () -> FlashBridge.ok(cb,
