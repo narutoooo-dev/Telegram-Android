@@ -13015,6 +13015,14 @@ public final class FlashBridge {
                         ? JSONObject.NULL : fromMessage);
                 args.put("p_forward_from_chat", fromChat == null
                         ? JSONObject.NULL : fromChat);
+                // Explicit p_before_after: with two send_message
+                // overloads differing only by this defaulted param,
+                // PostgREST named calls were ambiguous and every
+                // send went red (2026-12-25 "@xxx" bot chat). The
+                // server dropped the old overload; sending it keeps
+                // the call unambiguous forever.
+                args.put("p_before_after",
+                        mediaJson.optBoolean("before_after", false));
             }
             client().rpc("send_message", args,
                     new FlashSupabaseClient.Callback<JSONArray>() {
@@ -14557,6 +14565,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 
