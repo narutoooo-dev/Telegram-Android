@@ -1077,7 +1077,12 @@ public final class FlashSupabaseClient {
                     + (auth && accessToken != null ? accessToken
                        : FlashServerConfig.SUPABASE_PUBLISHABLE_KEY));
         }
-        if (range != null) conn.setRequestProperty("Range", range);
+        if (range != null) {
+            conn.setRequestProperty("Range", range);
+            // A gzipped range is not byte-addressable; ask identity
+            // so offsets stay truthful for the player.
+            conn.setRequestProperty("Accept-Encoding", "identity");
+        }
         if (body != null) {
             conn.setDoOutput(true);
             if (contentType != null) conn.setRequestProperty("Content-Type", contentType);
@@ -1085,6 +1090,32 @@ public final class FlashSupabaseClient {
             try (OutputStream out = conn.getOutputStream()) { out.write(body); }
         }
         int code = conn.getResponseCode();
+        if (range != null && code == 206) {
+            // Verify the partial content really starts where the
+            // player asked; a shifted 206 written at the requested
+            // offset is exactly the random-segment playback bug.
+            String contentRange = conn.getHeaderField("Content-Range");
+            long wantStart = -1;
+            try {
+                String spec = range.startsWith("bytes=")
+                        ? range.substring(6) : range;
+                wantStart = Long.parseLong(
+                        spec.split("-")[0].trim());
+            } catch (Exception ignored) {}
+            if (contentRange != null && wantStart >= 0) {
+                long gotStart = -1;
+                try {
+                    String v = contentRange.trim();
+                    if (v.startsWith("bytes ")) v = v.substring(6);
+                    gotStart = Long.parseLong(
+                            v.split("-")[0].trim());
+                } catch (Exception ignored) {}
+                if (gotStart >= 0 && gotStart != wantStart) {
+                    throw new HttpError(416,
+                            "range start mismatch");
+                }
+            }
+        }
         InputStream in = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
         if (in != null && "gzip".equalsIgnoreCase(conn.getContentEncoding())) {
             in = new java.util.zip.GZIPInputStream(in);

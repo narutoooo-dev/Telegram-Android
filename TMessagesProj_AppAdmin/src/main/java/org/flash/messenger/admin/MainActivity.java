@@ -1841,8 +1841,8 @@ public class MainActivity extends Activity {
 
     private void showMinVersion() {
         screen("الحد الأدنى للإصدار", true);
-        info("أقل إصدار مسموح به. من دونه يظهر التحديث في الشاشة الأصلية. للمالك فقط.");
-        EditTextBoldCursor code = field("رقم الإصدار (versionCode)", false);
+        info("أقل إصدار مسموح به. من دونه يظهر التحديث في الشاشة الأصلية. رقم الإصدار هو الرقم المعروض في الإعدادات (مثال: 7423 لنسخة 13.4.8). للمالك فقط.");
+        EditTextBoldCursor code = field("رقم الإصدار المعروض (مثال: 7423)", false);
         code.setInputType(InputType.TYPE_CLASS_NUMBER);
         EditTextBoldCursor name = field("اسم الإصدار (مثال: 1.2.0)", false);
         EditTextBoldCursor url = field("رابط التحديث https://", false);
@@ -1850,7 +1850,7 @@ public class MainActivity extends Activity {
         row("حفظ مع تحديث إجباري", null, true, v -> confirmMinVersion(code, name, url, message, true));
         row("حفظ بدون إجبار", null, false, v -> confirmMinVersion(code, name, url, message, false));
         shadow();
-        select("app_config", "select=key,value&key=in.(min_app_version,min_version_name,update_url,force_update)",
+        select("app_config", "select=key,value&key=in.(min_app_version,min_version_name,update_url,force_update,force_update_message)",
                 (rows, error) -> ui(() -> {
                     if (rows != null) for (int i = 0; i < rows.length(); i++) {
                         JSONObject c = rows.optJSONObject(i);
@@ -1860,9 +1860,11 @@ public class MainActivity extends Activity {
                         if ("min_app_version".equals(k)) code.setText(val);
                         else if ("min_version_name".equals(k)) name.setText(val);
                         else if ("update_url".equals(k)) url.setText(val);
+                        else if ("force_update_message".equals(k)) message.setText(val);
                         row("min_app_version".equals(k) ? "رقم الإصدار الحالي"
                                 : "min_version_name".equals(k) ? "اسم الإصدار الحالي"
                                 : "update_url".equals(k) ? "رابط التحديث الحالي"
+                                : "force_update_message".equals(k) ? "رسالة التحديث الحالية"
                                 : "التحديث الإجباري",
                                 "force_update".equals(k)
                                         ? ("true".equals(val) ? "مفعّل" : "متوقف") : val,
@@ -1893,8 +1895,8 @@ public class MainActivity extends Activity {
         try {
             int codeValue = Integer.parseInt(code.getText().toString().trim());
             if (codeValue <= 0) { toast("رقم الإصدار يجب أن يكون أكبر من صفر"); return; }
-            if (force && !url.getText().toString().trim().startsWith("https://")) {
-                toast("التحديث الإجباري يحتاج رابط تحديث يبدأ بـ https://"); return;
+            if (!url.getText().toString().trim().startsWith("https://")) {
+                toast("التحديث يحتاج رابط APK يبدأ بـ https://"); return;
             }
             rpcDone("admin_set_min_version_v2", obj(
                     "p_code", codeValue,

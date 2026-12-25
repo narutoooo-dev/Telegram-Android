@@ -1043,19 +1043,43 @@ final class FlashExtra {
                                     .ApplicationLoader.applicationContext
                                     .getPackageName(), 0).versionCode;
                 } catch (Exception ignored) {}
-                // Settings shows v13.4.7 (7422); raw APK versionCode
-                // appends a flavor digit (74229). Admin may store
-                // either scale (7422 or 74220/74229): normalize
-                // both sides to the displayed scale and compare.
+                // Displayed versionCode is the base code (7422 for
+                // 13.4.7); the raw APK code appends an ABI digit
+                // (74229). Admin may store either scale, so both
+                // sides normalize to the displayed scale. An update
+                // is offered when the displayed code OR the version
+                // name is newer: Admin set 74223 + 13.4.8 over a
+                // 7422 / 13.4.7 install and code-only comparison
+                // hid the sheet entirely (2026-12-25). After the
+                // 13.4.8 / 7423 install neither side is newer, so
+                // there is no update loop.
                 int displayedCode = currentCode > 9999
                         ? currentCode / 10 : currentCode;
                 int minCode = FlashBridge.minAppVersionCode;
                 int minDisplayed = minCode > 9999 ? minCode / 10 : minCode;
-                if (minDisplayed > 0 && displayedCode < minDisplayed) {
+                String currentName = "";
+                try {
+                    currentName = org.telegram.messenger.ApplicationLoader
+                            .applicationContext.getPackageManager()
+                            .getPackageInfo(org.telegram.messenger
+                                    .ApplicationLoader.applicationContext
+                                    .getPackageName(), 0).versionName;
+                } catch (Exception ignored) {}
+                if (currentName == null) currentName = "";
+                boolean codeNewer = minDisplayed > 0
+                        && displayedCode < minDisplayed;
+                boolean nameNewer = FlashBridge.minVersionName != null
+                        && !FlashBridge.minVersionName.isEmpty()
+                        && compareVersionNames(currentName,
+                                FlashBridge.minVersionName) < 0;
+                String url = FlashBridge.updateUrl == null
+                        ? "" : FlashBridge.updateUrl.trim();
+                if ((codeNewer || nameNewer)
+                        && url.startsWith("https://")) {
                     TLRPC.TL_help_appUpdate update =
                             new TLRPC.TL_help_appUpdate();
                     update.can_not_skip = FlashBridge.forceUpdate;
-                    update.id = minDisplayed;
+                    update.id = Math.max(minDisplayed, displayedCode + 1);
                     update.version = FlashBridge.minVersionName == null
                             || FlashBridge.minVersionName.isEmpty()
                             ? String.valueOf(minDisplayed)
@@ -1064,8 +1088,7 @@ final class FlashExtra {
                             || FlashBridge.forceUpdateMessage.isEmpty()
                             ? "A new version is available. Please update."
                             : FlashBridge.forceUpdateMessage;
-                    update.url = FlashBridge.updateUrl == null
-                            ? "" : FlashBridge.updateUrl;
+                    update.url = url;
                     FlashBridge.ok(cb, update);
                 } else {
                     FlashBridge.ok(cb, new TLRPC.TL_help_noAppUpdate());
@@ -3327,6 +3350,24 @@ final class FlashExtra {
         return fallback;
     }
 
+    /** Dotted numeric version compare; non-numeric parts count 0. */
+    private static int compareVersionNames(String a, String b) {
+        String[] pa = (a == null ? "" : a).split("\\.");
+        String[] pb = (b == null ? "" : b).split("\\.");
+        int n = Math.max(pa.length, pb.length);
+        for (int i = 0; i < n; i++) {
+            int va = 0, vb = 0;
+            try { if (i < pa.length) va = Integer.parseInt(
+                    pa[i].replaceAll("[^0-9]", "")); }
+            catch (Exception ignored) {}
+            try { if (i < pb.length) vb = Integer.parseInt(
+                    pb[i].replaceAll("[^0-9]", "")); }
+            catch (Exception ignored) {}
+            if (va != vb) return va < vb ? -1 : 1;
+        }
+        return 0;
+    }
+
     private static TLRPC.JSONValue appConfigJson(JSONArray limits) {
         TLRPC.TL_jsonObject res = new TLRPC.TL_jsonObject();
         // Star gifts run on our server (gifts_catalog + buy_gift_v2).
@@ -3334,6 +3375,10 @@ final class FlashExtra {
         // hides the whole gift catalog while it is true, so our server
         // must explicitly unblock it or no gift entry point shows gifts.
         addJsonBool(res, "stargifts_blocked", false);
+        // Server-driven updates: check hourly on open (realtime
+        // app_config changes force an immediate check), not the
+        // upstream 24 h Play-store cadence.
+        addJson(res, "inapp_update_check_delay", 3600);
         addJsonBool(res, "stars_gifts_enabled", true);
         addJsonBool(res, "enable_gifts_in_profile", true);
         addJson(res, "chat_read_mark_size_threshold", 100);

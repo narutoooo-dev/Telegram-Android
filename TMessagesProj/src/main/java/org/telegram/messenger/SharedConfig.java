@@ -610,7 +610,9 @@ public class SharedConfig {
                     if (updateVersionString == null) {
                         updateVersionString = BuildVars.BUILD_VERSION_STRING;
                     }
-                    if (pendingAppUpdateBuildVersion != updateVersion || pendingAppUpdate.version == null || updateVersionString.compareTo(pendingAppUpdate.version) >= 0 || BuildVars.DEBUG_PRIVATE_VERSION) {
+                    int displayedNow = updateVersion > 9999
+                            ? updateVersion / 10 : updateVersion;
+                    if (pendingAppUpdateBuildVersion != updateVersion || pendingAppUpdate.version == null || (pendingAppUpdate.id <= displayedNow && versionBiggerOrEqual(updateVersionString, pendingAppUpdate.version)) || BuildVars.DEBUG_PRIVATE_VERSION) {
                         pendingAppUpdate = null;
                         AndroidUtilities.runOnUIThread(SharedConfig::saveConfig);
                     }
@@ -815,7 +817,10 @@ public class SharedConfig {
     }
 
     public static boolean isAppUpdateAvailable() {
-        if (pendingAppUpdate == null || pendingAppUpdate.document == null || !ApplicationLoader.isStandaloneBuild()) {
+        if (pendingAppUpdate == null
+                || (pendingAppUpdate.document == null
+                    && (pendingAppUpdate.url == null
+                        || pendingAppUpdate.url.isEmpty()))) {
             return false;
         }
         int currentVersion;
@@ -845,7 +850,12 @@ public class SharedConfig {
         if (updateVersionString == null) {
             updateVersionString = BuildVars.BUILD_VERSION_STRING;
         }
-        if (update.version == null || versionBiggerOrEqual(updateVersionString, update.version)) {
+        int displayedCode = versionCode > 9999
+                ? versionCode / 10 : versionCode;
+        boolean codeNewer = update.id > displayedCode;
+        if (update.version == null
+                || (!codeNewer && versionBiggerOrEqual(
+                        updateVersionString, update.version))) {
             return false;
         }
         pendingAppUpdate = update;
@@ -859,8 +869,13 @@ public class SharedConfig {
         String[] partsA = a.split("\\.");
         String[] partsB = b.split("\\.");
         for (int i = 0; i < Math.min(partsA.length, partsB.length); ++i) {
-            int numA = Integer.parseInt(partsA[i]);
-            int numB = Integer.parseInt(partsB[i]);
+            int numA = 0, numB = 0;
+            try { numA = Integer.parseInt(
+                    partsA[i].replaceAll("[^0-9]", "")); }
+            catch (Exception ignored) {}
+            try { numB = Integer.parseInt(
+                    partsB[i].replaceAll("[^0-9]", "")); }
+            catch (Exception ignored) {}
             if (numA < numB) {
                 return false;
             } else if (numA > numB) {

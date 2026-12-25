@@ -110,6 +110,7 @@ public final class FlashStartupHeal {
             }
             SharedPreferences p = prefs();
             if (p == null) return false;
+            purgeCorruptAudioCacheOnce(p);
             boolean previousDied = boolPref(p, "startup_in_progress");
             int incomplete = previousDied
                     ? intPref(p, "incomplete_starts", 0) + 1 : 0;
@@ -202,6 +203,78 @@ public final class FlashStartupHeal {
      * before the 3 s stable marker as deaths and quarantined
      * healthy cache, resetting avatars to initials.)
      */
+    /**
+     * One-time purge of audio cache written by the range bug
+     * (2026-12-25): chunks sliced from byte 0 near EOF and premium
+     * parallel halves joined unsliced left songs on disk with
+     * random segments, and FileLoader trusted the finished file
+     * forever. Only rebuildable cache goes: audio finals plus the
+     * .temp/.pt partial-download state in the cache dir. Session,
+     * chats, settings and downloaded documents of other types are
+     * untouched; songs re-download cleanly on next play.
+     */
+    private static void purgeCorruptAudioCacheOnce(
+            SharedPreferences p) {
+        if (boolPref(p, "audio_range_cache_purged_v1")) return;
+        Thread thread = new Thread(() -> {
+            try {
+                java.io.File cache = null;
+                java.io.File audio = null;
+                for (int i = 0; i < 50; i++) {
+                    cache = org.telegram.messenger.FileLoader
+                            .checkDirectory(org.telegram.messenger
+                                    .FileLoader.MEDIA_DIR_CACHE);
+                    audio = org.telegram.messenger.FileLoader
+                            .checkDirectory(org.telegram.messenger
+                                    .FileLoader.MEDIA_DIR_AUDIO);
+                    if (cache != null) break;
+                    Thread.sleep(200);
+                }
+                if (cache == null) return;
+                String[] audioExt = {".mp3", ".m4a", ".aac", ".flac",
+                        ".wav", ".ogg", ".opus"};
+                java.io.File[] dirs = {cache, audio};
+                for (java.io.File dir : dirs) {
+                    if (dir == null || !dir.isDirectory()) continue;
+                    java.io.File[] files = dir.listFiles();
+                    if (files == null) continue;
+                    for (java.io.File f : files) {
+                        if (!f.isFile()) continue;
+                        String name = f.getName().toLowerCase();
+                        boolean drop = name.endsWith(".temp")
+                                || name.endsWith("_64.pt")
+                                || name.endsWith("_64.preload");
+                        if (!drop) {
+                            for (String ext : audioExt) {
+                                if (name.endsWith(ext)) {
+                                    drop = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (drop) {
+                            try { f.delete(); }
+                            catch (Throwable ignored) {}
+                        }
+                    }
+                }
+                SharedPreferences hp = prefs();
+                if (hp != null) {
+                    hp.edit().putBoolean(
+                            "audio_range_cache_purged_v1", true)
+                            .commit();
+                }
+            } catch (Throwable e) {
+                if (e instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) e;
+                }
+                FileLog.e(e);
+            }
+        }, "flash-audio-cache-heal");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
     public static void markBackgrounded() {
         // v5: a pause inside the first seconds (finish/redirect/
         // crash-after-pause, splash still up) must NOT erase loop

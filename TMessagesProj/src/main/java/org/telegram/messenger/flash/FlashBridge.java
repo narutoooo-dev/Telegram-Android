@@ -1940,6 +1940,20 @@ public final class FlashBridge {
                 lastSelfProfileFetchAt = 0;
                 ensureSelfProfile(null);
                 loadDialogs(null);
+            } else if ("saved_music".equals(table)) {
+                // Profile song saved/unsaved/reordered (own rows via
+                // RLS): refresh the original profile music surface
+                // realtime instead of on next profile open.
+                try {
+                    org.telegram.messenger.NotificationCenter
+                            .getInstance(org.telegram.messenger
+                                    .UserConfig.selectedAccount)
+                            .postNotificationName(
+                                    org.telegram.messenger
+                                            .NotificationCenter
+                                            .profileMusicUpdated);
+                } catch (Throwable ignored) {}
+                loadDialogs(null);
             } else if ("reports".equals(table)
                     || "user_settings".equals(table)
                     || "sticker_packs".equals(table)
@@ -3742,6 +3756,15 @@ public final class FlashBridge {
         client().select("app_config", "select=key,value",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
+                        // Reset first: a key the Admin cleared or a
+                        // force flag turned off must stop applying;
+                        // stale values kept a dead update sheet (or
+                        // a blocking one) alive forever.
+                        minAppVersionCode = 0;
+                        minVersionName = "";
+                        updateUrl = "";
+                        forceUpdateMessage = "";
+                        forceUpdate = false;
                         for (int i = 0; i < rows.length(); i++) {
                             JSONObject row = rows.optJSONObject(i);
                             if (row == null) continue;
@@ -11839,7 +11862,7 @@ public final class FlashBridge {
         String rawMime = FlashFiles.mime(file.name, input.mime_type);
         String mime = rawMime == null ? "application/octet-stream"
                 : rawMime.split(";")[0].trim().toLowerCase();
-        String kind = kindFor(input, mime);
+        String kind = kindFor(input, mime, file.name);
         int width = 0, height = 0;
         long durationMs = 0;
         String waveform = null;
@@ -11893,7 +11916,10 @@ public final class FlashBridge {
                     // mp4/webm GIFs (kindFor alone typed them video).
                     kind = "gif";
                 }
-                if (attribute.voice) kind = "voice";
+                if (attribute instanceof
+                        TLRPC.TL_documentAttributeAudio) {
+                    kind = attribute.voice ? "voice" : "audio";
+                } else if (attribute.voice) kind = "voice";
                 if (attribute.round_message) kind = "video_note";
                 // Waveform/title/performer were dropped here, so the
                 // receiver's voice bubble had no waveform/progress
@@ -12083,10 +12109,22 @@ public final class FlashBridge {
         try { return Long.parseLong(value); } catch (Exception e) { return 0; }
     }
 
-    private static String kindFor(TLRPC.InputMedia input, String mime) {
+    private static String kindFor(TLRPC.InputMedia input, String mime,
+                                  String name) {
         if (input instanceof TLRPC.TL_inputMediaUploadedPhoto
                 || input instanceof TLRPC.TL_inputMediaPhoto) return "photo";
-        if (mime == null) return "file";
+        if (mime == null || "application/octet-stream".equals(mime)) {
+            // Pickers hand some mp3/m4a files over as octet-stream;
+            // the extension is the truth the original cell uses.
+            String ext = FlashFiles.extension(name, null);
+            if (".mp3".equals(ext) || ".m4a".equals(ext)
+                    || ".aac".equals(ext) || ".flac".equals(ext)
+                    || ".wav".equals(ext) || ".ogg".equals(ext)
+                    || ".opus".equals(ext)) return "audio";
+            if (".mp4".equals(ext) || ".mkv".equals(ext)
+                    || ".webm".equals(ext)) return "video";
+            return "file";
+        }
         if (mime.contains("tgsticker") || mime.contains("tgsdice")) {
             return "sticker";
         }

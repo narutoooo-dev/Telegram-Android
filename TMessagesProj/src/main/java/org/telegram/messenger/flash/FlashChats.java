@@ -5190,7 +5190,11 @@ final class FlashChats {
             return "&kind=eq.video_note";
         }
         if (filter instanceof TLRPC.TL_inputMessagesFilterMusic) {
-            return "&kind=eq.audio";
+            // Songs stored as generic files (kind=file, audio mime)
+            // belong in the Music tab and the player playlist too;
+            // voice notes (kind=voice, audio mime) never do.
+            return "&or=(kind.eq.audio,media->>kind.eq.audio,"
+                    + "and(kind.eq.file,media->>mime.like.audio*))";
         }
         if (filter instanceof TLRPC.TL_inputMessagesFilterGeo) {
             return "&kind=eq.location";

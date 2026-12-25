@@ -141,7 +141,17 @@ public class BlockingUpdateView extends FrameLayout implements NotificationCente
         acceptButton.setPadding(AndroidUtilities.dp(34), 0, AndroidUtilities.dp(34), 0);
         addView(acceptButton, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 46, Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM, 0, 0, 0, 45));
         acceptButton.setOnClickListener(view1 -> {
-            if (ApplicationLoader.isStandaloneBuild() || BuildVars.DEBUG_VERSION) {
+            // Flash: the update APK link comes from Admin config in
+            // every variant. Release used to fall through to the
+            // empty Play-store URL, so the forced-update button did
+            // nothing at all.
+            if (appUpdate != null && appUpdate.document == null
+                    && appUpdate.url != null
+                    && appUpdate.url.startsWith("https://")) {
+                Browser.openUrl(getContext(), appUpdate.url);
+            } else if (ApplicationLoader.isStandaloneBuild() || BuildVars.DEBUG_VERSION
+                    || appUpdate != null
+                    && appUpdate.document instanceof TLRPC.TL_document) {
                 if (!ApplicationLoader.applicationLoaderInstance.checkApkInstallPermissions(getContext())) {
                     return;
                 }
@@ -302,7 +312,7 @@ public class BlockingUpdateView extends FrameLayout implements NotificationCente
         NotificationCenter.getInstance(accountNum).addWeakObserver(this, NotificationCenter.fileLoaded);
         NotificationCenter.getInstance(accountNum).addWeakObserver(this, NotificationCenter.fileLoadFailed);
         NotificationCenter.getInstance(accountNum).addWeakObserver(this, NotificationCenter.fileLoadProgressChanged);
-        if (check && ApplicationLoader.isStandaloneBuild()) {
+        if (check) {
             TLRPC.TL_help_getAppUpdate req = new TLRPC.TL_help_getAppUpdate();
             try {
                 req.source = ApplicationLoader.applicationContext.getPackageManager().getInstallerPackageName(ApplicationLoader.applicationContext.getPackageName());
@@ -320,6 +330,13 @@ public class BlockingUpdateView extends FrameLayout implements NotificationCente
                         SharedConfig.pendingAppUpdate = null;
                         SharedConfig.saveConfig();
                     }
+                } else if (response instanceof TLRPC.TL_help_noAppUpdate) {
+                    // Installed the new version (or Admin turned the
+                    // update off): never keep blocking on a stale
+                    // pending update.
+                    setVisibility(GONE);
+                    SharedConfig.pendingAppUpdate = null;
+                    SharedConfig.saveConfig();
                 }
             }));
         }

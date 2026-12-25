@@ -970,11 +970,48 @@ public class ApplicationLoader extends Application {
     }
 
     public boolean checkApkInstallPermissions(final Context context) {
-        return false;
+        // Flash: server-driven APK updates in every variant, so the
+        // original install-permission flow must work in Release too
+        // (upstream only wires it in standalone/beta modules).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && !applicationContext.getPackageManager()
+                        .canRequestPackageInstalls()) {
+            org.telegram.ui.Components.AlertsCreator
+                    .createApkRestrictedDialog(context, null).show();
+            return false;
+        }
+        return true;
     }
 
     public boolean openApkInstall(Activity activity, TLRPC.Document document) {
-        return false;
+        boolean exists = false;
+        try {
+            File f = FileLoader.getInstance(UserConfig.selectedAccount)
+                    .getPathToAttach(document, true);
+            if (exists = f.exists()) {
+                Intent intent = new Intent(Intent.ACTION_VIEW);
+                intent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                if (Build.VERSION.SDK_INT >= 24) {
+                    intent.setDataAndType(
+                            androidx.core.content.FileProvider
+                                    .getUriForFile(activity,
+                                            getApplicationId()
+                                                    + ".provider", f),
+                            "application/vnd.android.package-archive");
+                } else {
+                    intent.setDataAndType(android.net.Uri.fromFile(f),
+                            "application/vnd.android.package-archive");
+                }
+                try {
+                    activity.startActivityForResult(intent, 500);
+                } catch (Exception e) {
+                    FileLog.e(e);
+                }
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        return exists;
     }
 
     public boolean showUpdateAppPopup(Context context, TLRPC.TL_help_appUpdate update, int account) {

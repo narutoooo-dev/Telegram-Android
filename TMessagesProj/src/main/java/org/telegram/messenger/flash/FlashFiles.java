@@ -122,7 +122,21 @@ public final class FlashFiles {
     }
 
     public static String mime(String name, String fallback) {
-        if (fallback != null && !fallback.isEmpty()) return fallback;
+        // Normalize the non-standard audio/mp3 some pickers/storage
+        // rows carry, and never let a generic octet-stream hide a
+        // song: the original isMusicDocument keys off the audio
+        // attribute, which document() only adds for audio/*, so an
+        // mp3 stored as octet-stream rendered as a plain file and
+        // the player never started (2026-12-25).
+        String fb = fallback == null ? ""
+                : fallback.split(";")[0].trim().toLowerCase();
+        if ("audio/mp3".equals(fb) || "audio/x-mpeg".equals(fb)) {
+            return "audio/mpeg";
+        }
+        if (!fb.isEmpty() && !"application/octet-stream".equals(fb)
+                && !"binary/octet-stream".equals(fb)) {
+            return fb;
+        }
         String ext = extension(name, null);
         switch (ext) {
             case ".jpg": case ".jpeg": return "image/jpeg";
@@ -134,9 +148,13 @@ public final class FlashFiles {
             case ".ogg": case ".opus": return "audio/ogg";
             case ".mp3": return "audio/mpeg";
             case ".m4a": return "audio/mp4";
+            case ".aac": return "audio/aac";
+            case ".flac": return "audio/flac";
+            case ".wav": return "audio/wav";
             case ".pdf": return "application/pdf";
             case ".tgs": return "application/x-tgsticker";
-            default: return "application/octet-stream";
+            default: return fb.isEmpty()
+                    ? "application/octet-stream" : fb;
         }
     }
 
@@ -365,6 +383,11 @@ public final class FlashFiles {
         int height = media.optInt("height", 0);
         long durationMs = media.optLong("duration_ms", 0);
         String kind = effectiveKind(media, media.optString("kind", ""));
+        if ("file".equals(kind) && mime.startsWith("audio/")) {
+            // A song uploaded/saved as a generic file is still music
+            // in the original cells, playlist and Music tab.
+            kind = "audio";
+        }
         if (isStickerKind(kind)) {
             if (width <= 0) width = 512;
             if (height <= 0) height = 512;
@@ -733,6 +756,19 @@ public final class FlashFiles {
         FlashBridge.ok(cb, result);
     }
 
+    /** Truthful chunk from a possibly full-file (200) answer. A
+     *  response no longer than the limit is a honoured 206 range and
+     *  is returned as-is; a longer one starts at byte 0. */
+    private static byte[] sliceRange(byte[] bytes, long offset, int limit) {
+        if (bytes == null) return new byte[0];
+        int lim = Math.max(1, limit);
+        if (bytes.length <= lim) return bytes;
+        int from = (int) Math.min(Math.max(0, offset), bytes.length);
+        int to = (int) Math.min(bytes.length, Math.max(0, offset) + lim);
+        return java.util.Arrays.copyOfRange(bytes, from,
+                Math.max(from, to));
+    }
+
     private static void downloadRange(String bucket, String path, long offset, int limit,
                                       RequestDelegate cb) {
         boolean publicBucket = isPublicBucket(bucket);
@@ -827,6 +863,15 @@ public final class FlashFiles {
                         throw new java.io.IOException(
                                 "premium parallel download incomplete");
                     }
+                    // Each half may be a 200 full-file answer when
+                    // the CDN ignores Range; slice it to its own
+                    // sub-range before joining, or the joined chunk
+                    // contains the song start in the middle and the
+                    // position jumps to random segments.
+                    halves[0] = sliceRange(halves[0], offset,
+                            (int) (mid - offset));
+                    halves[1] = sliceRange(halves[1], mid,
+                            (int) (end - mid + 1));
                     bytes = new byte[halves[0].length + halves[1].length];
                     System.arraycopy(halves[0], 0, bytes, 0,
                             halves[0].length);
@@ -837,27 +882,15 @@ public final class FlashFiles {
                             !external && !publicBucket,
                             external ? null : "bytes=" + offset + "-" + end);
                 }
-                if (!external && bytes.length > Math.max(1, limit)) {
+                if (bytes.length > Math.max(1, limit)) {
                     // A 200 full-file answer to a Range request must
                     // never be handed to FileLoader as if it were
                     // the requested chunk: it writes at offset and
                     // corrupts playback (position jumps randomly).
-                    int lim = Math.max(1, limit);
-                    if (bytes.length >= offset + lim) {
-                        bytes = java.util.Arrays.copyOfRange(bytes,
-                                (int) offset, (int) offset + lim);
-                    } else {
-                        bytes = java.util.Arrays.copyOfRange(bytes,
-                                0, Math.min(lim, bytes.length));
-                    }
-                }
-                if (external && offset > 0) {
-                    // External GIF host may ignore Range; slice locally so
-                    // upload.getFile offsets stay truthful.
-                    int from = (int) Math.min(offset, bytes.length);
-                    int to = (int) Math.min(bytes.length, offset + Math.max(1, limit));
-                    bytes = java.util.Arrays.copyOfRange(bytes, from,
-                            Math.max(from, to));
+                    // Always slice from the requested offset: the
+                    // old near-EOF branch sliced from 0, writing the
+                    // song start over its tail.
+                    bytes = sliceRange(bytes, offset, limit);
                 }
                 if (cacheKey != null && bytes.length <= 262144) {
                     if (SMALL_PUBLIC_CACHE.size() > 512) {
