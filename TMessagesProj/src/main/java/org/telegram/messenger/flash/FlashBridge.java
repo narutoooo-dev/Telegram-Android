@@ -827,9 +827,21 @@ public final class FlashBridge {
     private static final Set<String> deletedMessageIds[] = perAccountSets();
 
     static boolean isDeletedRow(JSONObject msg) {
-        return msg != null
-                && (cleanText(msg.optString("deleted_at", null)) != null
-                    || deletedMessageIds[currentAccount()].contains(msg.optString("id")));
+        if (msg == null) return false;
+        if (cleanText(msg.optString("deleted_at", null)) != null
+                || deletedMessageIds[currentAccount()]
+                        .contains(msg.optString("id"))) {
+            return true;
+        }
+        // Auto-delete expiry is enforced on the server (RLS hide +
+        // purge + realtime DELETE), but a row cached before expiry
+        // or raced against the purge must still never reinsert:
+        // past expire_at it is a deleted row on this device too.
+        String expireAt = cleanText(msg.optString("expire_at", null));
+        return expireAt != null
+                && epochSeconds(expireAt) > 0
+                && epochSeconds(expireAt)
+                        <= System.currentTimeMillis() / 1000;
     }
 
     /** Original delete update shape + pts; also refreshes the dialog
@@ -6075,6 +6087,40 @@ public final class FlashBridge {
         JSONObject topicMedia = msg.optJSONObject("media");
         String topicMediaType = topicMedia == null ? ""
                 : topicMedia.optString("type", "");
+        // Auto-Delete timer service rows: original "set the
+        // auto-delete timer" line, in history and realtime alike.
+        // auto_setting_from is set when the period came from the
+        // creator's Privacy & Security default on a new chat.
+        if ("service".equals(msg.optString("kind", ""))
+                && "set_messages_ttl".equals(topicMediaType)) {
+            TLRPC.TL_messageService service = new TLRPC.TL_messageService();
+            service.id = messageIdOf(msg);
+            service.peer_id = peer;
+            service.date = (int) epochSeconds(
+                    msg.optString("created_at", null));
+            service.message = "";
+            String ttlSender = cleanText(
+                    msg.optString("sender_id", null));
+            if (ttlSender != null) {
+                TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
+                from.user_id = longId(ttlSender);
+                service.from_id = from;
+                service.flags |= 1 << 8;
+                service.out = ttlSender.equals(client().getUserId());
+            }
+            TLRPC.TL_messageActionSetMessagesTTL action =
+                    new TLRPC.TL_messageActionSetMessagesTTL();
+            action.period = Math.max(0,
+                    topicMedia.optInt("period", 0));
+            String autoFrom = cleanText(
+                    topicMedia.optString("auto_setting_from", null));
+            if (autoFrom != null) {
+                action.auto_setting_from = longId(autoFrom);
+                action.flags |= 1;
+            }
+            service.action = action;
+            return service;
+        }
         // Disable Sharing service rows (v55): original toggle line and
         // SharingOffer request tile, in history and realtime alike.
         // Without this they rendered as empty text bubbles and the
@@ -6323,6 +6369,21 @@ public final class FlashBridge {
         if (ttl > 0) {
             message.ttl_period = ttl;
             message.expire_date = message.date + ttl;
+        }
+        // History auto-delete stamp from the server (send time +
+        // the chat timer snapshot). The original bubble countdown
+        // and local expiry read ttl_period/expire_date, so both
+        // accounts show the same remaining time; the server purge
+        // is still the enforcement, this is only the display.
+        int historyTtl = msg.optInt("history_ttl_period", 0);
+        String expireAt = cleanText(msg.optString("expire_at", null));
+        if (historyTtl > 0 && expireAt != null) {
+            long expire = epochSeconds(expireAt);
+            if (expire > 0 && (message.expire_date == 0
+                    || expire < message.expire_date)) {
+                message.ttl_period = historyTtl;
+                message.expire_date = (int) expire;
+            }
         }
         JSONObject media = msg.optJSONObject("media");
         String mediaKind = media == null ? kind
@@ -7853,7 +7914,7 @@ public final class FlashBridge {
                                         Integer prevTop =
                                                 topSeqByChat[currentAccount()].put(chatUuid,
                                                         top.id);
-                                        if (syncTopChats.size() < 20) {
+                                        if (syncTopChats.size() < 5) {
                                             syncTopChats.add(chatUuid);
                                         }
                                         // Top moved past what realtime
@@ -8815,52 +8876,11 @@ public final class FlashBridge {
                         historyPrefetch[currentAccount()].put(chatUuid, result);
                         historyPrefetchAt[currentAccount()].put(chatUuid,
                                 System.currentTimeMillis());
-                        storePrefetchedHistory(chatUuid, result);
                     }
                 }
                 @Override public void onError(int code, String msg) {}
             });
         } catch (Exception ignored) {}
-    }
-
-    /** Write a prefetched history page into the original local cache
-     *  (MessagesStorage), not only the in-memory prefetch map. Chat
-     *  open paints from that cache first: with only the dialogs top
-     *  message stored there, the last message appeared alone and the
-     *  rest of the history arrived after the server round trip.
-     *  Storing the full page makes the first paint complete for
-     *  private/group/channel/community/saved/bot chats alike, across
-     *  process death and re-entry; the server sync on open then only
-     *  merges anything newer (dedup by message id in the original
-     *  loader, so no duplicates or scroll jumps). */
-    private static void storePrefetchedHistory(String chatUuid,
-                                              JSONObject result) {
-        try {
-            TLRPC.Peer peer = peerCache[currentAccount()].get(chatUuid);
-            if (peer == null) return;
-            long dialogId = dialogIdOfPeer(peer);
-            if (dialogId == 0) return;
-            final int account = currentAccount();
-            buildEmbeddedHistory(chatUuid, peer, result,
-                    (response, error) -> {
-                        if (!(response
-                                instanceof TLRPC.messages_Messages)) {
-                            return;
-                        }
-                        TLRPC.messages_Messages res =
-                                (TLRPC.messages_Messages) response;
-                        if (res.messages.isEmpty()) return;
-                        MessagesController controller =
-                                MessagesController.getInstance(account);
-                        controller.putUsers(res.users, false);
-                        controller.putChats(res.chats, false);
-                        MessagesStorage.getInstance(account).putMessages(
-                                res, dialogId, 2, 0, false, 0, 0);
-                    });
-        } catch (Throwable e) {
-            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
-            FileLog.e(e);
-        }
     }
 
     /**

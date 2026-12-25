@@ -1583,22 +1583,37 @@ final class FlashBusiness {
             return true;
         }
         if (request instanceof TLRPC.TL_messages_setHistoryTTL) {
-            // Auto-Delete from the original profile menu was a fake
-            // success: nothing persisted, reopening showed Off again.
-            // Persist chats.ttl_period for the resolved dialog (bot
-            // direct chats included) and answer the original update.
+            // Per-chat Auto-Delete override from the original
+            // surface. The server RPC owns permission (either party
+            // in a direct chat, change_info admins in groups),
+            // admin-config validation, and the original service
+            // line both sides see; expiry itself is stamped and
+            // purged server-side from send time. A direct table
+            // update (the old path) let only the chat owner change
+            // it and produced no service message.
             TLRPC.TL_messages_setHistoryTTL req =
                     (TLRPC.TL_messages_setHistoryTTL) request;
             FlashBridge.resolveChat(req.peer, new FlashBridge.ChatResolver() {
                 @Override public void onChat(String chatUuid,
                                              TLRPC.Peer peer) {
                     try {
-                        FlashBridge.client().update("chats",
-                                "id=eq." + chatUuid,
-                                new JSONObject().put("ttl_period",
-                                        Math.max(0, req.period)),
-                                new FlashSupabaseClient.Callback<JSONArray>() {
-                                    @Override public void onSuccess(JSONArray rows) {
+                        FlashBridge.client().rpc("flash_set_chat_ttl",
+                                new JSONObject()
+                                        .put("p_chat", chatUuid)
+                                        .put("p_period", Math.max(0,
+                                                req.period)),
+                                new FlashSupabaseClient
+                                        .Callback<JSONArray>() {
+                                    @Override public void onSuccess(
+                                            JSONArray rows) {
+                                        JSONObject result =
+                                                rows.length() > 0
+                                                ? rows.optJSONObject(0)
+                                                : null;
+                                        int period = result == null
+                                                ? Math.max(0, req.period)
+                                                : result.optInt(
+                                                        "ttl_period", 0);
                                         TLRPC.TL_updates updates =
                                                 new TLRPC.TL_updates();
                                         org.telegram.tgnet.tl.TL_update
@@ -1606,14 +1621,43 @@ final class FlashBusiness {
                                                 new org.telegram.tgnet.tl.TL_update
                                                         .TL_updatePeerHistoryTTL();
                                         update.peer = peer;
-                                        update.ttl_period = Math.max(0,
-                                                req.period);
+                                        update.ttl_period = period;
                                         updates.updates.add(update);
+                                        JSONObject msg = result == null
+                                                ? null : result
+                                                        .optJSONObject(
+                                                                "message");
+                                        if (msg != null) {
+                                            FlashBridge
+                                                    .registerMessageRow(msg);
+                                            TLRPC.Message service =
+                                                    FlashBridge.toMessage(
+                                                            msg, peer);
+                                            updates.messages.add(service);
+                                            updates.date = service.date;
+                                        }
                                         FlashBridge.ok(cb, updates);
+                                        FlashBridge.loadDialogs(null);
                                     }
-                                    @Override public void onError(int c, String m) {
-                                        FlashBridge.err(cb, 403,
-                                                "CHAT_ADMIN_REQUIRED");
+                                    @Override public void onError(
+                                            int c, String m) {
+                                        String msg = m == null ? "" : m;
+                                        if (msg.contains(
+                                                "AUTO_DELETE_DISABLED")) {
+                                            FlashBridge.err(cb, 403,
+                                                    "AUTO_DELETE_DISABLED");
+                                        } else if (msg.contains(
+                                                "AUTO_DELETE_PERIOD")) {
+                                            FlashBridge.err(cb, 400,
+                                                    "AUTO_DELETE_PERIOD_NOT_ALLOWED");
+                                        } else if (msg.contains(
+                                                "CHAT_ADMIN_REQUIRED")) {
+                                            FlashBridge.err(cb, 403,
+                                                    "CHAT_ADMIN_REQUIRED");
+                                        } else {
+                                            FlashBridge.err(cb, 500,
+                                                    "FLASH_ERROR");
+                                        }
                                     }
                                 });
                     } catch (Exception e) {
@@ -2375,6 +2419,7 @@ final class FlashBusiness {
         return lang;
     }
 }
+
 
 
 

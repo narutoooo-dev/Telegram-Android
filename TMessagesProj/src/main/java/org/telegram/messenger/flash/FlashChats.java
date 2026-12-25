@@ -1309,13 +1309,62 @@ final class FlashChats {
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getDefaultHistoryTTL) {
-            TLRPC.TL_defaultHistoryTTL res = new TLRPC.TL_defaultHistoryTTL();
-            res.period = 0;
-            FlashBridge.ok(cb, res);
+            // Auto-Delete default (Privacy & Security original
+            // screen): was a stub that always answered Off, so the
+            // chosen period vanished on reopen and no new chat ever
+            // inherited it. The server stores one default per
+            // account and applies it to every new chat the user
+            // starts; admin config can disable the feature, which
+            // reads back as Off here.
+            FlashBridge.client().rpc("flash_get_default_ttl",
+                    new JSONObject(),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject result = rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            TLRPC.TL_defaultHistoryTTL res =
+                                    new TLRPC.TL_defaultHistoryTTL();
+                            res.period = result == null ? 0
+                                    : Math.max(0,
+                                            result.optInt("period", 0));
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int c, String m) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
             return true;
         }
         if (request instanceof TLRPC.TL_messages_setDefaultHistoryTTL) {
-            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+            TLRPC.TL_messages_setDefaultHistoryTTL req =
+                    (TLRPC.TL_messages_setDefaultHistoryTTL) request;
+            try {
+                FlashBridge.client().rpc("flash_set_default_ttl",
+                        new JSONObject().put("p_period",
+                                Math.max(0, req.period)),
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                FlashBridge.ok(cb,
+                                        new TLRPC.TL_boolTrue());
+                            }
+                            @Override public void onError(int c, String m) {
+                                String msg = m == null ? "" : m;
+                                if (msg.contains("AUTO_DELETE_DISABLED")) {
+                                    FlashBridge.err(cb, 403,
+                                            "AUTO_DELETE_DISABLED");
+                                } else if (msg.contains(
+                                        "AUTO_DELETE_PERIOD")) {
+                                    FlashBridge.err(cb, 400,
+                                            "AUTO_DELETE_PERIOD_NOT_ALLOWED");
+                                } else {
+                                    FlashBridge.err(cb, 500,
+                                            "FLASH_ERROR");
+                                }
+                            }
+                        });
+            } catch (Exception e) {
+                FlashBridge.err(cb, 500, "FLASH_ERROR");
+            }
             return true;
         }
         if (request instanceof TLRPC.TL_messages_getAvailableEffects) {
@@ -7935,6 +7984,7 @@ final class FlashChats {
                 });
     }
 }
+
 
 
 

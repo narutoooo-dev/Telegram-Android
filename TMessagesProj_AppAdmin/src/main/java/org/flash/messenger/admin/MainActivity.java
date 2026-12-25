@@ -1370,6 +1370,7 @@ public class MainActivity extends Activity {
         iconRow("الملصقات", R.drawable.msg_premium_stickers, true, v -> showStickers());
         iconRow("إعلان رسمي", R.drawable.msg_channel, true, v -> showAnnounce());
         iconRow("مفاتيح الميزات والتوزيع", R.drawable.msg_settings, true, v -> showFlags());
+        iconRow("الحذف التلقائي للرسائل", R.drawable.msg_settings, true, v -> showAutoDelete());
         iconRow("حدود التطبيق (عادي / بريميوم)", R.drawable.msg_premium_limits, true, v -> showLimits());
         iconRow("إعدادات الأعمال والبريميوم", R.drawable.settings_business, true, v -> showBusiness());
         iconRow("الحد الأدنى للإصدار", R.drawable.msg_info, true, v -> showMinVersion());
@@ -4107,6 +4108,163 @@ public class MainActivity extends Activity {
         } catch (Exception e) { toast("راجع النسبة"); }
     }
 
+    // ---------- auto-delete (history TTL) platform control ----------
+    // Server-enforced: admin_set_auto_delete_config writes app_config
+    // (realtime + publicly readable, so main apps pick it up live)
+    // and an admin_audit_log entry with old/new values. Disabling
+    // stops new defaults/overrides and new expiry stamps; messages
+    // already stamped still expire on schedule.
+    private void showAutoDelete() {
+        screen("الحذف التلقائي", true);
+        info("جارٍ التحميل…");
+        rpc("admin_auto_delete_overview", new JSONObject(), (rows, error) ->
+                ui(() -> {
+                    JSONObject overview = rows != null && rows.length() > 0
+                            ? rows.optJSONObject(0) : null;
+                    screen("الحذف التلقائي", true);
+                    if (overview == null) {
+                        info(friendlyError(error));
+                        shadow();
+                        return;
+                    }
+                    JSONObject config = overview.optJSONObject("config");
+                    if (config == null) config = new JSONObject();
+                    final boolean[] enabled = {
+                            config.optBoolean("enabled", true)};
+                    final boolean[] allowCustom = {
+                            config.optBoolean("allow_custom", true)};
+                    org.json.JSONArray allowed =
+                            config.optJSONArray("allowed_periods");
+                    final int[] periods = {86400, 604800, 2678400};
+                    final String[] labels = {
+                            "بعد يوم واحد", "بعد أسبوع واحد",
+                            "بعد شهر واحد"};
+                    final boolean[] periodOn = new boolean[periods.length];
+                    if (allowed != null) {
+                        for (int i = 0; i < allowed.length(); i++) {
+                            for (int j = 0; j < periods.length; j++) {
+                                if (allowed.optInt(i) == periods[j]) {
+                                    periodOn[j] = true;
+                                }
+                            }
+                        }
+                    }
+                    info("المدة الافتراضية يضبطها كل مستخدم مرة واحدة من "
+                            + "الخصوصية والأمان في التطبيق الأساسي، وتُطبَّق "
+                            + "تلقائيًا على كل محادثة جديدة يبدأها، مع إمكانية "
+                            + "تجاوزها أو إيقافها لكل محادثة. الانتهاء مفروض "
+                            + "على السيرفر من وقت الإرسال للطرفين، والحذف "
+                            + "فعلي من التاريخ والمعاينة والبحث والوسائط. "
+                            + "إيقاف الميزة يمنع مددًا جديدة، والرسائل "
+                            + "المجدولة للحذف أصلًا تُحذف في موعدها. "
+                            + "التعديل يصل لحظيًا ويُسجَّل في التدقيق.");
+                    header("الحالة الحالية");
+                    row("مستخدمون لديهم مدة افتراضية",
+                            String.valueOf(overview.optLong(
+                                    "users_with_default")), true, null);
+                    row("محادثات عليها مؤقّت حذف",
+                            String.valueOf(overview.optLong(
+                                    "chats_with_timer")), true, null);
+                    row("رسائل مجدولة للحذف",
+                            String.valueOf(overview.optLong(
+                                    "messages_pending_expiry")), false, null);
+                    shadow();
+                    header("التحكم");
+                    final TextCheckCell[] cells =
+                            new TextCheckCell[2 + periods.length];
+                    Runnable[] refresh = new Runnable[1];
+                    refresh[0] = () -> {
+                        cells[0].setTextAndCheck("تفعيل الحذف التلقائي",
+                                enabled[0], true);
+                        for (int j = 0; j < periods.length; j++) {
+                            cells[1 + j].setTextAndCheck(
+                                    "السماح بمدة: " + labels[j],
+                                    periodOn[j], true);
+                        }
+                        cells[1 + periods.length].setTextAndCheck(
+                                "السماح بوقت مخصص من منتقي التطبيق الأصلي",
+                                allowCustom[0], false);
+                    };
+                    for (int i = 0; i < cells.length; i++) {
+                        final int index = i;
+                        TextCheckCell cell = new TextCheckCell(this);
+                        cell.setBackgroundColor(Theme.getColor(
+                                Theme.key_windowBackgroundWhite));
+                        cell.setOnClickListener(v -> {
+                            if (index == 0) {
+                                enabled[0] = !enabled[0];
+                            } else if (index <= periods.length) {
+                                periodOn[index - 1] =
+                                        !periodOn[index - 1];
+                            } else {
+                                allowCustom[0] = !allowCustom[0];
+                            }
+                            refresh[0].run();
+                        });
+                        cell.setBackground(
+                                Theme.getSelectorDrawable(false));
+                        root.addView(cell, LayoutHelper.createLinear(
+                                LayoutHelper.MATCH_PARENT,
+                                LayoutHelper.WRAP_CONTENT));
+                        cells[i] = cell;
+                    }
+                    refresh[0].run();
+                    shadow();
+                    row("حفظ إعدادات الحذف التلقائي", null, false, v -> {
+                        org.json.JSONArray chosen =
+                                new org.json.JSONArray();
+                        StringBuilder chosenLabels = new StringBuilder();
+                        for (int j = 0; j < periods.length; j++) {
+                            if (periodOn[j]) {
+                                chosen.put(periods[j]);
+                                if (chosenLabels.length() > 0) {
+                                    chosenLabels.append("، ");
+                                }
+                                chosenLabels.append(labels[j]);
+                            }
+                        }
+                        if (chosen.length() == 0 && !allowCustom[0]
+                                && enabled[0]) {
+                            toast("اختر مدة مسموحة واحدة على الأقل "
+                                    + "أو فعّل الوقت المخصص");
+                            return;
+                        }
+                        confirmSummary("حفظ الحذف التلقائي",
+                                new String[]{"الميزة", "المدد المسموحة",
+                                        "وقت مخصص"},
+                                new String[]{enabled[0] ? "مفعّلة"
+                                                : "متوقفة",
+                                        chosenLabels.length() == 0
+                                                ? "لا شيء"
+                                                : chosenLabels.toString(),
+                                        allowCustom[0] ? "مسموح"
+                                                : "غير مسموح"},
+                                "حفظ", !enabled[0], () -> {
+                                    try {
+                                        JSONObject args = new JSONObject()
+                                                .put("p_enabled", enabled[0])
+                                                .put("p_allowed_periods",
+                                                        chosen)
+                                                .put("p_allow_custom",
+                                                        allowCustom[0]);
+                                        rpc("admin_set_auto_delete_config",
+                                                args, (r2, e2) -> ui(() -> {
+                                                    toast(e2 == null
+                                                            ? "تم الحفظ ووصل لحظيًا وسُجِّل في التدقيق"
+                                                            : friendlyError(e2));
+                                                    if (e2 == null) {
+                                                        showAutoDelete();
+                                                    }
+                                                }));
+                                    } catch (Exception e) {
+                                        toast("تعذّر الحفظ");
+                                    }
+                                });
+                    });
+                    shadow();
+                }));
+    }
+
     private void editBotFather() {
         screen("تعديل BotFather", true);
         info("للمالك فقط. الاسم والصورة والوصف واليوزرنيم تُعدَّل من بروفايل BotFather في التطبيق الأساسي بالقلم، و@botfather محفوظ دائمًا كاسم بديل. هنا النصوص والأوامر والخصوصية والصيانة. التعديلات تصل للمستخدمين لحظيًا وتُسجَّل في التدقيق.");
@@ -5703,6 +5861,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 
