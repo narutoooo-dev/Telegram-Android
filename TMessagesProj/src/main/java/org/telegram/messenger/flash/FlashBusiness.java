@@ -1633,7 +1633,32 @@ final class FlashBusiness {
                                             TLRPC.Message service =
                                                     FlashBridge.toMessage(
                                                             msg, peer);
-                                            updates.messages.add(service);
+                                            if (peer instanceof TLRPC
+                                                    .TL_peerChannel) {
+                                                org.telegram.tgnet.tl
+                                                        .TL_update
+                                                        .TL_updateNewChannelMessage nm =
+                                                        new org.telegram
+                                                                .tgnet.tl
+                                                                .TL_update
+                                                                .TL_updateNewChannelMessage();
+                                                nm.message = service;
+                                                nm.pts = service.id;
+                                                nm.pts_count = 1;
+                                                updates.updates.add(nm);
+                                            } else {
+                                                org.telegram.tgnet.tl
+                                                        .TL_update
+                                                        .TL_updateNewMessage nm =
+                                                        new org.telegram
+                                                                .tgnet.tl
+                                                                .TL_update
+                                                                .TL_updateNewMessage();
+                                                nm.message = service;
+                                                nm.pts = service.id;
+                                                nm.pts_count = 1;
+                                                updates.updates.add(nm);
+                                            }
                                             updates.date = service.date;
                                         }
                                         FlashBridge.ok(cb, updates);
@@ -2419,6 +2444,7 @@ final class FlashBusiness {
         return lang;
     }
 }
+
 
 
 
