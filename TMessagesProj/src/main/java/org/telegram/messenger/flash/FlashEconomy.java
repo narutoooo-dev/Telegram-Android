@@ -2612,7 +2612,7 @@ final class FlashEconomy {
     private static void sendInlineBotResult(
             TLRPC.TL_messages_sendInlineBotResult req,
             RequestDelegate cb) {
-        JSONObject item = INLINE_RESULTS.get(req.query_id + ":" + req.id);
+        JSONObject item = INLINE_RESULTS.get(FlashBridge.currentAccount() + ":" + req.query_id + ":" + req.id);
         if (item == null) {
             FlashBridge.err(cb, 400, "INLINE_RESULT_INVALID");
             return;
@@ -2775,7 +2775,7 @@ final class FlashEconomy {
                                         .put("bot_id", botUuid)
                                         .put("media", media)
                                         .put("gif_url", external);
-                                INLINE_RESULTS.put(res.query_id + ":"
+                                INLINE_RESULTS.put(FlashBridge.currentAccount() + ":" + res.query_id + ":"
                                         + row.optString("id"), cached);
                             } catch (Exception ignored) {}
                             TLRPC.TL_botInlineResult result =
@@ -2883,7 +2883,8 @@ final class FlashEconomy {
                                         cached.put("bot_id",
                                                 row.optString("bot_id", ""));
                                         INLINE_RESULTS.put(
-                                                res.query_id + ":"
+                                                FlashBridge.currentAccount()
+                                                        + ":" + res.query_id + ":"
                                                         + item.optString("id",
                                                                 String.valueOf(i)),
                                                 cached);
@@ -2947,6 +2948,7 @@ final class FlashEconomy {
         FlashCalls.realtimeCall(record);
     }
 }
+
 
 
 

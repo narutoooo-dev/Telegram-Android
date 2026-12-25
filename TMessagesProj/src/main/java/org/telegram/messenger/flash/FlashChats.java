@@ -1927,7 +1927,7 @@ final class FlashChats {
                                 full.read_inbox_max_id = inboxMax;
                                 full.read_outbox_max_id = outboxMax;
                                 Integer pinnedMsg = FlashBridge
-                                        .pinnedMsgByChat.get(chatUuid);
+                                        .pinnedMsgByChat[FlashBridge.currentAccount()].get(chatUuid);
                                 if (pinnedMsg != null) {
                                     full.pinned_msg_id = pinnedMsg;
                                 }
@@ -7861,6 +7861,7 @@ final class FlashChats {
                 });
     }
 }
+
 
 
 

@@ -247,8 +247,11 @@ public final class FlashPush {
      *  original NotificationsController entry is the only one. */
     public static void noteRealtimeMessage(String messageId, String chatUuid) {
         if (messageId == null || messageId.isEmpty()) return;
-        realtimeNoted.put(messageId, System.currentTimeMillis());
-        Runnable pending = pendingDisplays.remove(messageId);
+        // Per account: A and B in the same group both get their own
+        // delivery/badge/notification for the same message uuid.
+        String dedupKey = FlashBridge.currentAccount() + ":" + messageId;
+        realtimeNoted.put(dedupKey, System.currentTimeMillis());
+        Runnable pending = pendingDisplays.remove(dedupKey);
         if (pending != null) pushHandler.removeCallbacks(pending);
         String acctTag = FlashBridge.currentAccount() + ":" + chatUuid;
         if (chatUuid != null && messageId.equals(displayedByChat.get(acctTag))) {
@@ -314,8 +317,16 @@ public final class FlashPush {
         try {
             if (data == null) return;
             String messageId = data.getOrDefault("message_id", "");
+            int recipientAccount = accountForRecipient(
+                    data.get("recipient_id"));
+            if (recipientAccount < 0) {
+                // Stamped for an account not signed in on this
+                // device: never paint it into the selected account.
+                return;
+            }
+            String dedupKey = recipientAccount + ":" + messageId;
             if (!messageId.isEmpty()
-                    && realtimeNoted.containsKey(messageId)) {
+                    && realtimeNoted.containsKey(dedupKey)) {
                 return; // realtime already notified via original path
             }
             boolean foreground = !ApplicationLoader.mainInterfacePaused;
@@ -326,12 +337,12 @@ public final class FlashPush {
                 // Give the socket a short race window; display only
                 // if realtime is dead and never noted the message.
                 Runnable display = () -> {
-                    pendingDisplays.remove(messageId);
-                    if (!realtimeNoted.containsKey(messageId)) {
+                    pendingDisplays.remove(dedupKey);
+                    if (!realtimeNoted.containsKey(dedupKey)) {
                         displayPush(data);
                     }
                 };
-                pendingDisplays.put(messageId, display);
+                pendingDisplays.put(dedupKey, display);
                 pushHandler.postDelayed(display, 1200);
                 return;
             }
@@ -365,6 +376,7 @@ public final class FlashPush {
             // recipient_id; map it to its slot so the notification
             // opens that account + chat, never the selected one.
             int account = accountForRecipient(data.get("recipient_id"));
+            if (account < 0) return;
             String acctTag = account + ":" + chatUuid;
 
             ensureChannels(context);
@@ -587,9 +599,10 @@ public final class FlashPush {
         }
     }
 
-    /** Slot whose signed-in user is recipientId; selected slot when
-     *  the server did not stamp one (older push-send) or the account
-     *  is not signed in on this device anymore. */
+    /** Slot whose signed-in user is recipientId; selected slot only
+     *  when the server did not stamp one (older push-send). A stamp
+     *  for an account not signed in here returns -1 so the push is
+     *  dropped instead of opening in the wrong account. */
     static int accountForRecipient(String recipientId) {
         try {
             if (recipientId != null && !recipientId.isEmpty()) {
@@ -598,9 +611,49 @@ public final class FlashPush {
                             ApplicationLoader.applicationContext, a);
                     if (recipientId.equals(client.getUserId())) return a;
                 }
+                return -1;
             }
         } catch (Exception ignored) {}
         return org.telegram.messenger.UserConfig.selectedAccount;
+    }
+
+    /** Logout/delete-from-device: remove only this slot's push
+     *  notifications, summaries and stored chat history. */
+    public static void clearAccountNotifications(int account) {
+        int slot = FlashSupabaseClient.clampAccount(account);
+        try {
+            displayedByChat.keySet().removeIf(
+                    k -> k.startsWith(slot + ":"));
+            realtimeNoted.keySet().removeIf(
+                    k -> k.startsWith(slot + ":"));
+            android.content.SharedPreferences.Editor editor =
+                    prefs().edit();
+            for (String key : prefs().getAll().keySet()) {
+                if (key.startsWith("hist_" + slot + ":")) {
+                    editor.remove(key);
+                }
+            }
+            editor.apply();
+            Context context = ApplicationLoader.applicationContext;
+            NotificationManager manager = (NotificationManager)
+                    context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            for (android.service.notification.StatusBarNotification sbn
+                    : manager.getActiveNotifications()) {
+                String tag = sbn.getTag();
+                Notification n = sbn.getNotification();
+                String group = n == null ? null : n.getGroup();
+                if ((tag != null && (tag.startsWith(slot + ":")
+                                || tag.equals("flash_" + slot)
+                                || tag.equals("flash_summary_" + slot)))
+                        || ("flash_messages_" + slot).equals(group)
+                        || ("flash_calls_" + slot).equals(group)) {
+                    manager.cancel(tag, sbn.getId());
+                }
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
     }
 
     private static long parseLong(String value) {
@@ -611,6 +664,7 @@ public final class FlashPush {
         }
     }
 }
+
 
 
 

@@ -74,13 +74,21 @@ public final class FlashSecret {
     private static final boolean[] syncInFlight = new boolean[4];
     private static final boolean[] syncPending = new boolean[4];
     private static final long[] lastSyncAt = new long[4];
-    private static volatile String syncUid;
-    private static final Set<Long> pushedQts =
-            ConcurrentHashMap.newKeySet();
-    private static final Map<String, TLRPC.TL_user> peerUserCache =
-            new ConcurrentHashMap<>();
-    private static final Map<Integer, Integer> readPushedMax =
-            new ConcurrentHashMap<>();
+    // Per account slot: concurrent syncs for two accounts must not
+    // clear each other's qts dedup or read markers.
+    private static final String[] syncUid = new String[4];
+    @SuppressWarnings("unchecked")
+    private static final Set<Long>[] pushedQts = new Set[]{
+            ConcurrentHashMap.newKeySet(), ConcurrentHashMap.newKeySet(),
+            ConcurrentHashMap.newKeySet(), ConcurrentHashMap.newKeySet()};
+    @SuppressWarnings("unchecked")
+    private static final Map<String, TLRPC.TL_user>[] peerUserCache =
+            new Map[]{new ConcurrentHashMap<>(), new ConcurrentHashMap<>(),
+                    new ConcurrentHashMap<>(), new ConcurrentHashMap<>()};
+    @SuppressWarnings("unchecked")
+    private static final Map<Integer, Integer>[] readPushedMax =
+            new Map[]{new ConcurrentHashMap<>(), new ConcurrentHashMap<>(),
+                    new ConcurrentHashMap<>(), new ConcurrentHashMap<>()};
 
     // ---------- TL request handling ----------
 
@@ -526,11 +534,11 @@ public final class FlashSecret {
     private static void sync(String me) {
         boolean again = false;
         try {
-            if (!me.equals(syncUid)) {
+            if (!me.equals(syncUid[FlashBridge.currentAccount()])) {
                 // Account switch: per-account cursor, no cross-talk.
-                syncUid = me;
-                pushedQts.clear();
-                readPushedMax.clear();
+                syncUid[FlashBridge.currentAccount()] = me;
+                pushedQts[FlashBridge.currentAccount()].clear();
+                readPushedMax[FlashBridge.currentAccount()].clear();
             }
             FlashBridge.client().ensureFreshSession();
             long after = cursor(me);
@@ -559,7 +567,7 @@ public final class FlashSecret {
                     long qts = row.optLong("qts", 0);
                     int chatId = (int) row.optLong("chat_id", 0);
                     if (qts <= 0 || chatId <= 0) continue;
-                    if (qts <= after || pushedQts.contains(qts)) {
+                    if (qts <= after || pushedQts[FlashBridge.currentAccount()].contains(qts)) {
                         newCursor = Math.max(newCursor, qts);
                         continue;
                     }
@@ -594,7 +602,7 @@ public final class FlashSecret {
                         continue;
                     }
                     batch.add(update);
-                    pushedQts.add(qts);
+                    pushedQts[FlashBridge.currentAccount()].add(qts);
                     newCursor = Math.max(newCursor, qts);
                 }
                 if (!batch.isEmpty()) {
@@ -651,7 +659,7 @@ public final class FlashSecret {
             if (row == null) continue;
             String peer = peerOf(row, me);
             if (peer == null) continue;
-            TLRPC.TL_user cached = peerUserCache.get(peer);
+            TLRPC.TL_user cached = peerUserCache[FlashBridge.currentAccount()].get(peer);
             if (cached != null) users.put(peer, cached);
             else missing.add(peer);
         }
@@ -671,7 +679,7 @@ public final class FlashSecret {
                         TLRPC.TL_user user =
                                 FlashBridge.toUser(profile, false);
                         String id = profile.optString("id");
-                        peerUserCache.put(id, user);
+                        peerUserCache[FlashBridge.currentAccount()].put(id, user);
                         users.put(id, user);
                     }
                 }
@@ -911,9 +919,9 @@ public final class FlashSecret {
 
     private static void pushRead(int chatId, int maxDate) {
         if (chatId <= 0 || maxDate <= 0) return;
-        Integer pushed = readPushedMax.get(chatId);
+        Integer pushed = readPushedMax[FlashBridge.currentAccount()].get(chatId);
         if (pushed != null && pushed >= maxDate) return;
-        readPushedMax.put(chatId, maxDate);
+        readPushedMax[FlashBridge.currentAccount()].put(chatId, maxDate);
         TL_update.TL_updateEncryptedMessagesRead update =
                 new TL_update.TL_updateEncryptedMessagesRead();
         update.chat_id = chatId;
@@ -1044,4 +1052,5 @@ public final class FlashSecret {
         return out;
     }
 }
+
 

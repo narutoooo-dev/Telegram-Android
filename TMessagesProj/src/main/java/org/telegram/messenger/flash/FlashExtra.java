@@ -1206,25 +1206,35 @@ final class FlashExtra {
     // logout invalidate. getSettingsStrict (merge-before-save)
     // deliberately stays a fresh network read.
     private static final long SETTINGS_TTL_MS = 30_000L;
-    private static volatile JSONObject settingsRowCache;
-    private static volatile long settingsRowCacheAt;
-    private static volatile String settingsRowOwner;
-    private static boolean settingsInFlight;
+    // Per account slot: settings/privacy/folders of one account
+    // must never answer another account's screen, and an in-flight
+    // fetch for A must not coalesce B's waiters into A's row.
+    private static final JSONObject[] settingsRowCache = new JSONObject[4];
+    private static final long[] settingsRowCacheAt = new long[4];
+    private static final String[] settingsRowOwner = new String[4];
+    private static final boolean[] settingsInFlight = new boolean[4];
+    @SuppressWarnings("unchecked")
     private static final java.util.List<java.util.AbstractMap.SimpleEntry<
-            String, JsonCallback>> settingsWaiters =
-            new java.util.ArrayList<>();
+            String, JsonCallback>>[] settingsWaiters =
+            new java.util.List[]{
+                    new java.util.ArrayList<>(), new java.util.ArrayList<>(),
+                    new java.util.ArrayList<>(), new java.util.ArrayList<>()};
+
+    private static int settingsAccount() {
+        return FlashBridge.currentAccount();
+    }
 
     static void seedSettingsCache(JSONObject row) {
         if (row == null) return;
-        settingsRowCache = row;
-        settingsRowCacheAt = System.currentTimeMillis();
-        settingsRowOwner = FlashBridge.client().getUserId();
+        settingsRowCache[settingsAccount()] = row;
+        settingsRowCacheAt[settingsAccount()] = System.currentTimeMillis();
+        settingsRowOwner[settingsAccount()] = FlashBridge.client().getUserId();
     }
 
     static void invalidateSettingsCache() {
-        settingsRowCache = null;
-        settingsRowCacheAt = 0;
-        settingsRowOwner = null;
+        settingsRowCache[settingsAccount()] = null;
+        settingsRowCacheAt[settingsAccount()] = 0;
+        settingsRowOwner[settingsAccount()] = null;
     }
 
     private static JSONObject settingsSectionCopy(JSONObject row,
@@ -1240,13 +1250,13 @@ final class FlashExtra {
                 waiters;
         synchronized (FlashExtra.class) {
             if (!error) {
-                settingsRowCache = row;
-                settingsRowCacheAt = System.currentTimeMillis();
-                settingsRowOwner = FlashBridge.client().getUserId();
+                settingsRowCache[settingsAccount()] = row;
+                settingsRowCacheAt[settingsAccount()] = System.currentTimeMillis();
+                settingsRowOwner[settingsAccount()] = FlashBridge.client().getUserId();
             }
-            settingsInFlight = false;
-            waiters = new java.util.ArrayList<>(settingsWaiters);
-            settingsWaiters.clear();
+            settingsInFlight[settingsAccount()] = false;
+            waiters = new java.util.ArrayList<>(settingsWaiters[settingsAccount()]);
+            settingsWaiters[settingsAccount()].clear();
         }
         for (java.util.AbstractMap.SimpleEntry<String, JsonCallback> waiter
                 : waiters) {
@@ -1260,21 +1270,21 @@ final class FlashExtra {
     static void getSettings(String section, JsonCallback callback) {
         String me = FlashBridge.client().getUserId();
         if (me == null) { callback.onJson(new JSONObject()); return; }
-        JSONObject cached = settingsRowCache;
-        if (cached != null && me.equals(settingsRowOwner)
-                && System.currentTimeMillis() - settingsRowCacheAt
+        JSONObject cached = settingsRowCache[settingsAccount()];
+        if (cached != null && me.equals(settingsRowOwner[settingsAccount()])
+                && System.currentTimeMillis() - settingsRowCacheAt[settingsAccount()]
                         < SETTINGS_TTL_MS) {
             callback.onJson(settingsSectionCopy(cached, section));
             return;
         }
         synchronized (FlashExtra.class) {
-            if (settingsInFlight) {
-                settingsWaiters.add(new java.util.AbstractMap
+            if (settingsInFlight[settingsAccount()]) {
+                settingsWaiters[settingsAccount()].add(new java.util.AbstractMap
                         .SimpleEntry<>(section, callback));
                 return;
             }
-            settingsInFlight = true;
-            settingsWaiters.add(new java.util.AbstractMap
+            settingsInFlight[settingsAccount()] = true;
+            settingsWaiters[settingsAccount()].add(new java.util.AbstractMap
                     .SimpleEntry<>(section, callback));
         }
         FlashBridge.client().select("user_settings", "user_id=eq." + me + "&select=*",
@@ -1348,12 +1358,12 @@ final class FlashExtra {
             FlashBridge.client().upsert("user_settings", "user_id", row,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
-                            JSONObject cached = settingsRowCache;
-                            if (cached != null && me.equals(settingsRowOwner)) {
+                            JSONObject cached = settingsRowCache[settingsAccount()];
+                            if (cached != null && me.equals(settingsRowOwner[settingsAccount()])) {
                                 try {
                                     cached.put(section, new JSONObject(
                                             json.toString()));
-                                    settingsRowCacheAt =
+                                    settingsRowCacheAt[settingsAccount()] =
                                             System.currentTimeMillis();
                                 } catch (Exception ignored) {}
                             }
@@ -3517,6 +3527,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 

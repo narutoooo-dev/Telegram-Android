@@ -382,12 +382,15 @@ public final class FlashStories {
 
     // Last good stories page: a failed refresh (dead session/offline)
     // must not blank the stories bar that was already showing.
-    private static volatile JSONArray cachedStoryRows;
-    private static volatile String cachedStoryOwner;
+    // Per account slot: a failed refresh for B must never paint
+    // A's stories bar (privacy: hidden peers differ per viewer).
+    private static final JSONArray[] cachedStoryRows = new JSONArray[4];
+    private static final String[] cachedStoryOwner = new String[4];
 
     static void clearCachedRows() {
-        cachedStoryRows = null;
-        cachedStoryOwner = null;
+        int account = FlashBridge.currentAccount();
+        cachedStoryRows[account] = null;
+        cachedStoryOwner[account] = null;
     }
 
     private static void loadAll(RequestDelegate cb) {
@@ -439,12 +442,18 @@ public final class FlashStories {
                 "or=(expires_at.gt." + now + ",is_pinned.eq.true)&" + select(),
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
-                        cachedStoryRows = rows;
+                        cachedStoryRows[FlashBridge.currentAccount()] = rows;
+                        cachedStoryOwner[FlashBridge.currentAccount()] =
+                                FlashBridge.client().getUserId();
                         rowsHolder[0] = rows;
                         join.run();
                     }
                     @Override public void onError(int code, String msg) {
-                        JSONArray cached = cachedStoryRows;
+                        int account = FlashBridge.currentAccount();
+                        JSONArray cached = FlashBridge.client().getUserId() != null
+                                && FlashBridge.client().getUserId()
+                                        .equals(cachedStoryOwner[account])
+                                ? cachedStoryRows[account] : null;
                         rowsHolder[0] = cached != null
                                 ? cached : new JSONArray();
                         join.run();
@@ -1633,6 +1642,7 @@ public final class FlashStories {
         }
     }
 }
+
 
 
 
