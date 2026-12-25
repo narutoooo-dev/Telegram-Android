@@ -813,6 +813,16 @@ public final class FlashBridge {
     // and gifts screens paint from cache, then refresh in background.
     private static final Map<String, JSONObject> historyPrefetch[] = perAccountMaps();
     private static final Map<String, Long> historyPrefetchAt[] = perAccountMaps();
+    // Chats whose history page is being prefetched right now, with
+    // chat-open waiters attached. Opening a chat while its prefetch
+    // is in flight used to fire a SECOND identical RPC queued
+    // behind the whole prefetch wave on the shared network pool:
+    // the lone cached top message sat alone until both landed.
+    // Waiters now ride the in-flight page (limit 50, a superset of
+    // the open page) and only fetch fresh if it fails.
+    private static final Map<String,
+            java.util.List<java.util.function.Consumer<JSONObject>>>
+            historyFetchWaiters[] = perAccountMaps();
     private static final JSONObject[] giftsHomeCaches = new JSONObject[4];
     private static final JSONObject[] bootstrapCaches = new JSONObject[4];
     private static final boolean[] bootstrapLoaded = new boolean[4];
@@ -7963,7 +7973,7 @@ public final class FlashBridge {
                                         Integer prevTop =
                                                 topSeqByChat[currentAccount()].put(chatUuid,
                                                         top.id);
-                                        if (syncTopChats.size() < 20) {
+                                        if (syncTopChats.size() < 40) {
                                             syncTopChats.add(chatUuid);
                                         }
                                         // Top moved past what realtime
@@ -8567,9 +8577,13 @@ public final class FlashBridge {
      * History entry. Ordinary open / page-older is ONE
      * flash_chat_history request (messages + reactions + attachments +
      * receipts + pins + polls + members + profiles + markers + count,
-     * v51 perf + v54 sync fields), served from the prefetch cache when
-     * fresh so the original screen paints instantly, then refreshed in
-     * background. Jump windows (add_offset / min_id / max_id, used for
+     * v51 perf + v54 sync fields). The original screen paints
+     * instantly from the local cache (prefetch keeps that cache
+     * complete); this request is the server sync that merges
+     * anything newer/edited/deleted into that paint, so it is
+     * always a real fetch -- serving the in-memory prefetch page
+     * here made the "sync" a no-op and edits/deletes/new rows
+     * missed by realtime only appeared after re-entry. Jump windows (add_offset / min_id / max_id, used for
      * first-unread, pinned and search jumps) go through
      * flash_history_page, which counts the window in messages exactly
      * like the original server; ignoring add_offset returned only the
@@ -8613,46 +8627,60 @@ public final class FlashBridge {
                                              int offsetId,
                                              RequestDelegate cb) {
         if (offsetId == 0) {
-            JSONObject cached = historyPrefetch[currentAccount()].get(chatUuid);
-            Long at = historyPrefetchAt[currentAccount()].get(chatUuid);
-            // Cached-first only when the page still covers the newest
-            // seq this device knows for the chat; a stale page served
-            // on re-entry made recent messages disappear until the
-            // background refresh landed (disappear/reappear).
-            boolean cacheCoversTop = false;
-            if (cached != null) {
-                JSONArray cachedMsgs = cached.optJSONArray("messages");
-                Integer knownTop = topSeqByChat[currentAccount()].get(chatUuid);
-                long cachedTop = cachedMsgs != null
-                        && cachedMsgs.length() > 0
-                        && cachedMsgs.optJSONObject(0) != null
-                        ? cachedMsgs.optJSONObject(0).optLong("seq", 0)
-                        : 0;
-                cacheCoversTop = knownTop == null
-                        || cachedTop >= knownTop;
-            }
-            // A truncated cached page (fewer messages than the
-            // page size while the server count says more exist)
-            // must not paint as the whole history: it read as
-            // "messages disappeared" (one ".." bubble) until a
-            // later refresh happened to land.
-            boolean cacheTruncated = false;
-            if (cached != null) {
-                JSONArray cm = cached.optJSONArray("messages");
-                long total = cached.optLong("count", 0);
-                cacheTruncated = cm != null && total > cm.length()
-                        && cm.length() < Math.min(limit, 50);
-            }
-            if (cached != null && at != null && cacheCoversTop
-                    && !cacheTruncated
-                    && System.currentTimeMillis() - at < 30_000) {
-                // Cached-first paint; refresh the cache behind it and
-                // let realtime/delta merge anything newer.
-                prefetchHistory(chatUuid);
-                buildEmbeddedHistory(chatUuid, peer, cached, cb);
-                return;
+            // Ride an in-flight prefetch of this exact page instead
+            // of queueing a duplicate RPC behind the prefetch wave.
+            java.util.List<java.util.function.Consumer<JSONObject>>
+                    waiters = historyFetchWaiters[currentAccount()]
+                            .get(chatUuid);
+            if (waiters != null) {
+                java.util.concurrent.atomic.AtomicBoolean fired =
+                        new java.util.concurrent.atomic.AtomicBoolean();
+                java.util.function.Consumer<JSONObject> waiter =
+                        result -> {
+                            if (!fired.compareAndSet(false, true)) {
+                                return;
+                            }
+                            JSONArray msgs = result == null ? null
+                                    : result.optJSONArray("messages");
+                            if (msgs != null
+                                    && !(msgs.length() == 0
+                                            && result.optLong(
+                                                    "count", 0) > 0)) {
+                                buildEmbeddedHistory(chatUuid, peer,
+                                        result, cb);
+                            } else {
+                                fetchHistoryPage(chatUuid, peer, limit,
+                                        offsetId, cb);
+                            }
+                        };
+                synchronized (waiters) {
+                    // Re-check under lock: prefetch may have drained
+                    // between the get above and here.
+                    if (historyFetchWaiters[currentAccount()]
+                            .get(chatUuid) == waiters) {
+                        waiters.add(waiter);
+                        // Watchdog: a hung prefetch must not hang the
+                        // open chat; fetch fresh after 12 s.
+                        FlashGuard.delayed(
+                                "history-waiter-" + chatUuid, 12_000,
+                                () -> waiter.accept(null));
+                        return;
+                    }
+                }
             }
         }
+        fetchHistoryPage(chatUuid, peer, limit, offsetId, cb);
+    }
+
+    /** One real flash_chat_history fetch (open sync / page older).
+     *  The cached paint is already on screen; this answer merges by
+     *  message id in the original loader, so no duplicates, no
+     *  reordering and no scroll jump. On failure the last good
+     *  prefetched page answers instead of a truncated chat. */
+    private static void fetchHistoryPage(String chatUuid,
+                                         TLRPC.Peer peer, int limit,
+                                         int offsetId,
+                                         RequestDelegate cb) {
         try {
             JSONObject args = new JSONObject()
                     .put("p_chat", chatUuid)
@@ -8886,10 +8914,31 @@ public final class FlashBridge {
         }
     }
 
-    /** Warm top-dialog history + gifts caches after dialogs/bootstrap. */
+    /** Warm top-dialog history + gifts caches after dialogs/bootstrap.
+     *  Batches of 4 every 800 ms: firing all 40 at once saturated
+     *  the shared 12-thread network pool, and a chat opened in
+     *  that window queued its history sync behind background
+     *  prefetches -- last message alone, rest "after a while".
+     *  The most recent chats still warm first. */
     private static void prefetchSyncCaches(ArrayList<String> topChats) {
         if (topChats != null) {
-            for (String chatUuid : topChats) prefetchHistory(chatUuid);
+            for (int i = 0; i < topChats.size(); i += 4) {
+                ArrayList<String> batch = new ArrayList<>(
+                        topChats.subList(i,
+                                Math.min(i + 4, topChats.size())));
+                if (i == 0) {
+                    for (String chatUuid : batch) {
+                        prefetchHistory(chatUuid);
+                    }
+                } else {
+                    FlashGuard.delayed("history-prefetch-" + i,
+                            (i / 4) * 800L, () -> {
+                                for (String chatUuid : batch) {
+                                    prefetchHistory(chatUuid);
+                                }
+                            });
+                }
+            }
         }
         if (giftsHomeCache() == null && client().isLoggedIn()) {
             try {
@@ -8912,8 +8961,18 @@ public final class FlashBridge {
 
     private static void prefetchHistory(String chatUuid) {
         if (chatUuid == null || !client().isLoggedIn()) return;
+        if (historyFetchWaiters[currentAccount()].containsKey(chatUuid)) {
+            return;
+        }
         Long at = historyPrefetchAt[currentAccount()].get(chatUuid);
         if (at != null && System.currentTimeMillis() - at < 10_000) return;
+        java.util.List<java.util.function.Consumer<JSONObject>> waiters =
+                java.util.Collections.synchronizedList(
+                        new ArrayList<>());
+        if (historyFetchWaiters[currentAccount()]
+                .putIfAbsent(chatUuid, waiters) != null) {
+            return;
+        }
         historyPrefetchAt[currentAccount()].put(chatUuid, System.currentTimeMillis());
         try {
             client().rpc("flash_chat_history", new JSONObject()
@@ -8921,16 +8980,55 @@ public final class FlashBridge {
                     new FlashSupabaseClient.Callback<JSONArray>() {
                 @Override public void onSuccess(JSONArray rows) {
                     JSONObject result = rpcObject(rows);
-                    if (result != null && result.has("messages")) {
+                    boolean usable = result != null
+                            && result.has("messages");
+                    if (usable) {
                         historyPrefetch[currentAccount()].put(chatUuid, result);
                         historyPrefetchAt[currentAccount()].put(chatUuid,
                                 System.currentTimeMillis());
                         storePrefetchedHistory(chatUuid, result);
+                    } else {
+                        historyPrefetchAt[currentAccount()]
+                                .remove(chatUuid);
                     }
+                    drainHistoryWaiters(chatUuid, waiters,
+                            usable ? result : null);
                 }
-                @Override public void onError(int code, String msg) {}
+                @Override public void onError(int code, String msg) {
+                    // Retryable: do not let the throttle stamp of a
+                    // failed attempt block the next dialogs/open sync
+                    // for 10 s, and release open-chat waiters to
+                    // fetch fresh themselves.
+                    historyPrefetchAt[currentAccount()].remove(chatUuid);
+                    drainHistoryWaiters(chatUuid, waiters, null);
+                }
             });
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            historyPrefetchAt[currentAccount()].remove(chatUuid);
+            drainHistoryWaiters(chatUuid, waiters, null);
+        }
+    }
+
+    private static void drainHistoryWaiters(String chatUuid,
+            java.util.List<java.util.function.Consumer<JSONObject>>
+                    waiters,
+            JSONObject result) {
+        historyFetchWaiters[currentAccount()].remove(chatUuid, waiters);
+        java.util.List<java.util.function.Consumer<JSONObject>> copy;
+        synchronized (waiters) {
+            copy = new ArrayList<>(waiters);
+            waiters.clear();
+        }
+        for (java.util.function.Consumer<JSONObject> waiter : copy) {
+            try {
+                waiter.accept(result);
+            } catch (Throwable e) {
+                if (e instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) e;
+                }
+                FileLog.e(e);
+            }
+        }
     }
 
     /** Write a prefetched history page into the original local cache
@@ -15096,3 +15194,4 @@ public final class FlashBridge {
         }
     }
 }
+
