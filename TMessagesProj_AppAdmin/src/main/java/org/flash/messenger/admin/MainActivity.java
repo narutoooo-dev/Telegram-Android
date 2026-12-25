@@ -450,6 +450,7 @@ public class MainActivity extends Activity {
             {"bad_hours", "راجع المدة بالساعات."},
             {"bad_days", "راجع عدد الأيام."},
             {"bad_price", "راجع السعر: يجب أن يكون أكبر من صفر."},
+            {"username_not_found", "لا يوجد يوزر مميز بهذا الاسم بعد: احجزه أولًا من «حجز / تسعير»."},
             {"bad_supply", "راجع الكمية: يجب أن تكون أكبر من صفر أو تُترك فارغة."},
             {"bad_slug", "المعرّف الإنجليزي غير صحيح: يبدأ بحرف صغير وبعده حروف صغيرة أو أرقام أو شرطة سفلية."},
             {"bad_kind", "النوع غير صحيح، راجع القيم المسموحة."},
@@ -3407,6 +3408,22 @@ public class MainActivity extends Activity {
                                 "p_price", value)));
             } catch (Exception e) { toast("راجع السعر"); }
         });
+        row("تعديل سعر يوزر موجود", null, false, v -> {
+            try {
+                String name = username.getText().toString().trim().toLowerCase()
+                        .replace("@", "");
+                if (!checkUsername(name)) return;
+                long value = Long.parseLong(price.getText().toString().trim());
+                if (value < 0) { toast("راجع السعر"); return; }
+                confirmPreview("تعديل سعر يوزرنيم مميز", null,
+                        usernamePreview(name, value,
+                                value == 0 ? "سيُحذف السعر" : "سعر جديد"),
+                        "تعديل سعر @" + name, false,
+                        () -> rpcDone("admin_set_username_price", obj(
+                                "p_username", name, "p_price", value,
+                                "p_for_sale", null)));
+            } catch (Exception e) { toast("راجع السعر"); }
+        });
         shadow();
         header("المحجوزة حاليًا");
         LinearLayout box = new LinearLayout(this);
@@ -3449,17 +3466,41 @@ public class MainActivity extends Activity {
                         boolean owned = "owned".equals(item.optString("status"))
                                 && !item.optString("owner_id", "").isEmpty()
                                 && !"null".equals(item.optString("owner_id"));
+                        boolean forSale = "available".equals(
+                                item.optString("status"));
                         cell.setOnClickListener(v -> sheet(
                                 "@" + item.optString("username"),
                                 owned ? new String[]{
                                         "منح كيوزر إضافي لمستخدم آخر (المالك فقط)",
                                         "سحب اليوزر الإضافي من مالكه (المالك فقط)"}
                                       : new String[]{
-                                        "منح كيوزر إضافي لمستخدم (المالك فقط)"},
+                                        "منح كيوزر إضافي لمستخدم (المالك فقط)",
+                                        forSale ? "إيقاف البيع (يعود محجوزًا)"
+                                                : "جعله متاحًا للشراء بالسعر الحالي"},
                                 (d, which) -> {
                                     if (which == 0) {
                                         transferUsername(
                                                 item.optString("username"));
+                                    } else if (!owned) {
+                                        confirmPreview(
+                                                forSale ? "إيقاف بيع يوزرنيم"
+                                                        : "إتاحة يوزرنيم للشراء",
+                                                null,
+                                                usernamePreview(
+                                                        item.optString("username"),
+                                                        item.optLong("price_stars"),
+                                                        forSale ? "سيعود محجوزًا"
+                                                                : "متاح للشراء"),
+                                                (forSale ? "إيقاف بيع @"
+                                                        : "إتاحة @")
+                                                        + item.optString("username"),
+                                                false,
+                                                () -> rpcDone(
+                                                        "admin_set_username_price",
+                                                        obj("p_username",
+                                                            item.optString("username"),
+                                                            "p_price", null,
+                                                            "p_for_sale", !forSale)));
                                     } else {
                                         confirmPreview(
                                                 "سحب @" + item.optString("username"),
@@ -5039,6 +5080,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 

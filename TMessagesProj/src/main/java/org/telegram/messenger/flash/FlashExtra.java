@@ -2676,8 +2676,21 @@ final class FlashExtra {
                         JSONObject chat = chats.length() > 0
                                 ? chats.optJSONObject(0) : null;
                         if (chat == null) {
-                            FlashBridge.err(cb, 400,
-                                    "USERNAME_NOT_OCCUPIED");
+                            // No peer owns this name: it may still be
+                            // a collectible username for sale / on
+                            // auction / reserved. Surface that state
+                            // (original collectible sheet) instead of
+                            // a dead "not occupied" link/mention.
+                            FlashBridge.fetchCollectibleUsernameInfo(
+                                    name, info -> {
+                                        if (info != null) {
+                                            FlashBridge.err(cb, 400,
+                                                    "COLLECTIBLE_USERNAME_AVAILABLE");
+                                        } else {
+                                            FlashBridge.err(cb, 400,
+                                                    "USERNAME_NOT_OCCUPIED");
+                                        }
+                                    });
                             return;
                         }
                         TLRPC.TL_contacts_resolvedPeer res =
@@ -3502,6 +3515,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 

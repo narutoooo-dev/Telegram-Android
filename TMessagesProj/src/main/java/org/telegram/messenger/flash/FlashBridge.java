@@ -24,6 +24,7 @@ import org.telegram.tgnet.tl.TL_feed;
 import org.telegram.tgnet.tl.TL_phone;
 import org.telegram.tgnet.tl.TL_stars;
 import org.telegram.tgnet.tl.TL_bots;
+import org.telegram.tgnet.tl.TL_fragment;
 import org.telegram.tgnet.tl.TL_keyboard;
 
 import java.time.Instant;
@@ -140,10 +141,161 @@ public final class FlashBridge {
         } catch (Exception e) { err(cb, 500, "FLASH_ERROR"); }
     }
 
+    // Collectible (premium) usernames: the original profile / also-
+    // usernames row sends TL_fragment.getCollectibleInfo for a
+    // non-editable username and opens FragmentUsernameBottomSheet with
+    // the answer. That request was never wired, so tapping a premium
+    // username silently did nothing. The server is the truth for
+    // price (Stars), owner and purchase/reserve/auction state; the
+    // last answer is cached so the original sheet can render the
+    // state TL_collectibleInfo itself cannot carry.
+    private static final java.util.concurrent.ConcurrentHashMap<String, JSONObject>
+            collectibleInfoCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    public static JSONObject collectibleUsernameInfo(String username) {
+        if (username == null) return null;
+        return collectibleInfoCache.get(
+                username.trim().toLowerCase(java.util.Locale.ROOT)
+                        .replace("@", ""));
+    }
+
+    static void rememberCollectibleInfo(JSONObject info) {
+        if (info == null) return;
+        String name = info.optString("username", "");
+        if (!name.isEmpty()) {
+            collectibleInfoCache.put(
+                    name.toLowerCase(java.util.Locale.ROOT), info);
+        }
+    }
+
+    /** Fetch collectible info; callback gets the json or null when the
+     *  name is ordinary / system / unknown (never purchasable). */
+    public static void fetchCollectibleUsernameInfo(String username,
+            java.util.function.Consumer<JSONObject> done) {
+        String name = username == null ? ""
+                : username.trim().toLowerCase(java.util.Locale.ROOT)
+                        .replace("@", "");
+        if (!name.matches("[a-z][a-z0-9_]{2,31}")) {
+            if (done != null) done.accept(null);
+            return;
+        }
+        try {
+            client().rpc("collectible_username_info",
+                    new JSONObject().put("p_username", name),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject info = null;
+                            try {
+                                Object v = rows.length() > 0
+                                        ? rows.opt(0) : null;
+                                if (v instanceof JSONObject) {
+                                    info = (JSONObject) v;
+                                } else if (v instanceof String) {
+                                    info = new JSONObject((String) v);
+                                }
+                            } catch (Exception ignored) {}
+                            if (info != null
+                                    && !info.optBoolean("collectible",
+                                            false)) {
+                                info = null;
+                            }
+                            if (info != null) {
+                                rememberCollectibleInfo(info);
+                            } else {
+                                collectibleInfoCache.remove(name);
+                            }
+                            if (done != null) done.accept(info);
+                        }
+                        @Override public void onError(int c, String m) {
+                            if (done != null) done.accept(null);
+                        }
+                    });
+        } catch (Exception e) {
+            if (done != null) done.accept(null);
+        }
+    }
+
+    private static void getCollectibleInfo(
+            TL_fragment.TL_getCollectibleInfo req, RequestDelegate cb) {
+        if (!(req.collectible
+                instanceof TL_fragment.TL_inputCollectibleUsername)) {
+            // Collectible phone numbers are not part of our server.
+            errSilent(cb, "COLLECTIBLE_NOT_FOUND");
+            return;
+        }
+        String name = ((TL_fragment.TL_inputCollectibleUsername)
+                req.collectible).username;
+        fetchCollectibleUsernameInfo(name, info -> {
+            if (info == null) {
+                errSilent(cb, "COLLECTIBLE_NOT_FOUND");
+                return;
+            }
+            ok(cb, collectibleInfoObject(info, name));
+        });
+    }
+
+    /** TL_collectibleInfo from server json: real Stars price only,
+     *  no invented fiat/TON amount. */
+    public static TL_fragment.TL_collectibleInfo collectibleInfoObject(
+            JSONObject info, String fallbackName) {
+        TL_fragment.TL_collectibleInfo res =
+                new TL_fragment.TL_collectibleInfo();
+        String when = info == null ? "" : info.optString("acquired_at", "");
+        if (when.isEmpty() || "null".equals(when)) {
+            when = info == null ? "" : info.optString("created_at", "");
+        }
+        res.purchase_date = (int) epochSeconds(when);
+        long price = info == null || info.isNull("price_stars") ? 0
+                : info.optLong("price_stars", 0);
+        res.crypto_currency = price > 0 ? "XTR" : "";
+        res.crypto_amount = price;
+        res.currency = "";
+        res.amount = 0;
+        res.url = "https://flash.deltadev.me/"
+                + (info == null ? fallbackName
+                        : info.optString("username", fallbackName));
+        return res;
+    }
+
+    /** Buy an available collectible username with Stars (server
+     *  deducts atomically). Callback: null on success, else the
+     *  server error text (insufficient_stars / username_unavailable). */
+    public static void buyCollectibleUsername(String username,
+            java.util.function.Consumer<String> done) {
+        String name = username == null ? ""
+                : username.trim().toLowerCase(java.util.Locale.ROOT)
+                        .replace("@", "");
+        try {
+            client().rpc("buy_premium_username",
+                    new JSONObject().put("p_username", name),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            collectibleInfoCache.remove(name);
+                            lastSelfProfileFetchAt = 0;
+                            ensureSelfProfile(null);
+                            loadDialogs(null);
+                            if (done != null) done.accept(null);
+                        }
+                        @Override public void onError(int c, String m) {
+                            if (done != null) {
+                                done.accept(m == null ? "" : m);
+                            }
+                        }
+                    });
+        } catch (Exception e) {
+            if (done != null) done.accept(String.valueOf(e.getMessage()));
+        }
+    }
+
     private static void checkUsername(String raw, RequestDelegate cb) {
         String name = raw == null ? ""
                 : raw.trim().toLowerCase().replace("@", "");
-        if (!name.matches("[a-z][a-z0-9_]{4,31}")) {
+        // 3-4 character names are collectible-only on our server:
+        // they still get a real answer (purchase-available / occupied)
+        // instead of a blanket invalid, exactly like the original
+        // Username screen's USERNAME_PURCHASE_AVAILABLE state.
+        if (!name.matches("[a-z][a-z0-9_]{2,31}")) {
             err(cb, 400, "USERNAME_INVALID"); return;
         }
         try {
@@ -156,26 +308,51 @@ public final class FlashBridge {
                             boolean taken = v != null
                                     && v != JSONObject.NULL
                                     && !"null".equals(String.valueOf(v));
-                            // Reserved/available premium rows also block
-                            // a free claim; resolve only covers owned.
-                            client().select("premium_usernames",
-                                    "username=eq." + name
-                                            + "&select=username",
-                                    new FlashSupabaseClient.Callback<JSONArray>() {
-                                        @Override public void onSuccess(
-                                                JSONArray r) {
-                                            if (taken || r.length() > 0) {
-                                                err(cb, 400,
-                                                        "USERNAME_OCCUPIED");
-                                            } else {
-                                                ok(cb, new TLRPC.TL_boolTrue());
-                                            }
-                                        }
-                                        @Override public void onError(
-                                                int c, String m) {
-                                            err(cb, 500, "FLASH_ERROR");
-                                        }
-                                    });
+                            fetchCollectibleUsernameInfo(name, info -> {
+                                boolean purchasable = info != null
+                                        && (info.optBoolean("purchasable",
+                                                false)
+                                            || !info.isNull("auction"));
+                                if (purchasable && !taken) {
+                                    err(cb, 400,
+                                            "USERNAME_PURCHASE_AVAILABLE");
+                                } else if (taken || info != null) {
+                                    err(cb, 400, "USERNAME_OCCUPIED");
+                                } else if (name.length() < 5) {
+                                    err(cb, 400, "USERNAME_INVALID");
+                                } else {
+                                    // Reserved/available premium rows
+                                    // also block a free claim; resolve
+                                    // only covers owned, collectible
+                                    // info covers the rest. A row the
+                                    // info call cannot see (ordinary
+                                    // primary of a chat/bot) is still
+                                    // blocked by the direct select.
+                                    client().select("premium_usernames",
+                                            "username=eq." + name
+                                                    + "&select=username",
+                                            new FlashSupabaseClient
+                                                    .Callback<JSONArray>() {
+                                                @Override public void
+                                                        onSuccess(
+                                                        JSONArray r) {
+                                                    if (r.length() > 0) {
+                                                        err(cb, 400,
+                                                                "USERNAME_OCCUPIED");
+                                                    } else {
+                                                        ok(cb, new TLRPC
+                                                                .TL_boolTrue());
+                                                    }
+                                                }
+                                                @Override public void
+                                                        onError(int c,
+                                                                String m) {
+                                                    err(cb, 500,
+                                                            "FLASH_ERROR");
+                                                }
+                                            });
+                                }
+                            });
                         }
                         @Override public void onError(int c, String m) {
                             err(cb, 500, "FLASH_ERROR");
@@ -3042,6 +3219,9 @@ public final class FlashBridge {
                     @Override public void onError() {}
                 });
                 ok(cb, new TLRPC.TL_boolTrue());
+            } else if (object instanceof TL_fragment.TL_getCollectibleInfo) {
+                getCollectibleInfo(
+                        (TL_fragment.TL_getCollectibleInfo) object, cb);
             } else if (object instanceof TL_account.checkUsername) {
                 checkUsername(((TL_account.checkUsername) object).username, cb);
             } else if (object instanceof TL_account.updateUsername) {
@@ -4095,7 +4275,13 @@ public final class FlashBridge {
                 u.username = name;
                 u.active = r.optBoolean("is_active",
                         r.optBoolean("active", true));
-                u.editable = self && r.optBoolean("is_editable",
+                // Original TL_username.editable means "regular
+                // editable name" (false = collectible) for every
+                // viewer, not "viewer may edit it". Gating on self
+                // sent other viewers tapping an ordinary username
+                // down the collectible path and hid the price sheet
+                // semantics for collectible names.
+                u.editable = r.optBoolean("is_editable",
                         r.optBoolean("editable", false));
                 user.usernames.add(u);
             }
@@ -4111,9 +4297,10 @@ public final class FlashBridge {
                     TLRPC.TL_username active = new TLRPC.TL_username();
                     active.username = username;
                     active.active = true;
-                    active.editable = self
-                            || (viewerIsOwner()
-                                && "botfather".equals(username));
+                    // Fallback primary with no premium row is an
+                    // ordinary username: editable (tap copies it),
+                    // never collectible.
+                    active.editable = true;
                     user.usernames.add(0, active);
                 }
                 user.username = username;
@@ -4584,7 +4771,9 @@ public final class FlashBridge {
             TLRPC.TL_username active = new TLRPC.TL_username();
             active.username = username;
             active.active = true;
-            active.editable = user.bot_can_edit;
+            // Bot usernames are ordinary names (tap copies); editing
+            // is the pencil / bot_can_edit path, not this flag.
+            active.editable = true;
             user.usernames.add(active);
             rememberBot(botId, username);
         }
@@ -5119,9 +5308,8 @@ public final class FlashBridge {
                 u.username = name;
                 u.active = r.optBoolean("is_active",
                         r.optBoolean("active", true));
-                u.editable = (result.creator || result.moderator)
-                        && r.optBoolean("is_editable",
-                                r.optBoolean("editable", false));
+                u.editable = r.optBoolean("is_editable",
+                        r.optBoolean("editable", false));
                 result.usernames.add(u);
             }
             if (username != null) {
@@ -5136,7 +5324,7 @@ public final class FlashBridge {
                     TLRPC.TL_username active = new TLRPC.TL_username();
                     active.username = username;
                     active.active = true;
-                    active.editable = result.creator;
+                    active.editable = true;
                     result.usernames.add(0, active);
                 }
                 result.username = username;
@@ -14369,6 +14557,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

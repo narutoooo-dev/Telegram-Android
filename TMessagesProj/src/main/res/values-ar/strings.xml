@@ -252,6 +252,17 @@
     <string name="UsernameLinkPlaceholder">اسم المستخدم</string>
     <string name="UsernameInUse">اسم المستخدم هذا مأخوذ مسبقًا.</string>
     <string name="UsernameInUsePurchase">هذا الرابط مأخوذ مسبقًا.\nبالرغم من ذلك، هو متاح حاليًا للشراء. **معرفة المزيد…**</string>
+    <string name="CollectibleUsernameAvailableTitle">**%s** اسم مستخدم قابل للجمع</string>
+    <string name="CollectibleUsernameBought">تم شراء اسم المستخدم هذا في %1$s مقابل **%2$s**</string>
+    <string name="CollectibleUsernameAvailable">اسم المستخدم هذا متاح للشراء مقابل **%1$s**</string>
+    <string name="CollectibleUsernameAuction">اسم المستخدم هذا مطروح حاليًا في مزاد. أعلى عرض: **%1$s**</string>
+    <string name="CollectibleUsernameReserved">اسم المستخدم هذا محجوز وغير متاح للشراء.</string>
+    <string name="CollectibleUsernameOwned">اسم المستخدم هذا غير متاح للشراء.</string>
+    <string name="CollectibleUsernameBuy">شراء اسم المستخدم</string>
+    <string name="CollectibleUsernameBuyConfirm">هل تريد شراء @%1$s مقابل %2$s؟ سيُضاف اسم المستخدم إلى ملفك الشخصي.</string>
+    <string name="CollectibleUsernameBoughtSuccess">أصبح @%s لك الآن</string>
+    <string name="CollectibleUsernameInsufficient">لا توجد نجوم كافية لشراء اسم المستخدم هذا</string>
+    <string name="CollectibleUsernameUnavailable">لم يعد اسم المستخدم هذا متاحًا</string>
     <string name="UsernameInvalid">عذرًا، اسم المستخدم غير صالح.</string>
     <string name="UsernameInvalidShort">يجب ألا يقل اسم المستخدم عن 5 أحرف.</string>
     <string name="UsernameInvalidShortPurchase">يجب أن يحتوي اسم المستخدم الأساسي على 5 أحرف على الأقل.\nمع ذلك، فإن أسماء المستخدم القصيرة القابلة للتحصيل بما في ذلك هذا الاسم متاحة للشراء. **معرفة المزيد…**</string>

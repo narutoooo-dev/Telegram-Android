@@ -8051,6 +8051,17 @@
     <string name="FragmentUsernameMessage">This username was bought on **Fragment** on %1$s for **%2$s** %3$s</string>
     <string name="FragmentUsernameOpen">Learn More</string>
     <string name="FragmentUsernameCopy">Copy Link</string>
+    <string name="CollectibleUsernameAvailableTitle">**%s** is a collectible username</string>
+    <string name="CollectibleUsernameBought">This username was bought on %1$s for **%2$s**</string>
+    <string name="CollectibleUsernameAvailable">This username is available for purchase for **%1$s**</string>
+    <string name="CollectibleUsernameAuction">This username is currently on auction. Current bid: **%1$s**</string>
+    <string name="CollectibleUsernameReserved">This username is reserved and is not available for purchase.</string>
+    <string name="CollectibleUsernameOwned">This username is not available for purchase.</string>
+    <string name="CollectibleUsernameBuy">Buy Username</string>
+    <string name="CollectibleUsernameBuyConfirm">Buy @%1$s for %2$s? The username will be added to your profile.</string>
+    <string name="CollectibleUsernameBoughtSuccess">@%s is now yours</string>
+    <string name="CollectibleUsernameInsufficient">Not enough Stars to buy this username</string>
+    <string name="CollectibleUsernameUnavailable">This username is no longer available</string>
     <string name="FragmentPhoneTitle">**%s** is a collectible phone number that belongs to</string>
     <string name="FragmentPhoneMessage">This phone number was bought on **Fragment** on %1$s for **%2$s** %3$s</string>
     <string name="FragmentPhoneCopy">Copy Phone Number</string>
@@ -12176,3 +12187,4 @@
     <string name="AdsInfoCompactLaunchText">Anyone can launch ads — even with minimal budgets.</string>
     <string name="AdsInfoCompactButton">Launch your Ad</string>
 </resources>
+

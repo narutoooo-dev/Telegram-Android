@@ -8,6 +8,8 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.Components.BulletinFactory;
+import org.telegram.messenger.flash.FlashBridge;
+import org.telegram.ui.FragmentUsernameBottomSheet;
 import org.telegram.ui.LaunchActivity;
 
 import java.util.ArrayList;
@@ -87,6 +89,28 @@ public class UserNameResolver {
                     finalConsumers.get(i).run(null);
                 }
 
+                // No peer owns this name, but it is a collectible
+                // username on our server (for sale / auction /
+                // reserved): a mention or link tap opens the
+                // original collectible sheet with its real Stars
+                // price and state instead of doing nothing.
+                if (error != null && error.text != null
+                        && "COLLECTIBLE_USERNAME_AVAILABLE".equals(error.text)) {
+                    BaseFragment fragment = LaunchActivity.getLastFragment();
+                    org.json.JSONObject info =
+                            FlashBridge.collectibleUsernameInfo(username);
+                    if (fragment != null && fragment.getContext() != null
+                            && info != null) {
+                        FragmentUsernameBottomSheet.open(
+                                fragment.getContext(),
+                                FragmentUsernameBottomSheet.TYPE_USERNAME,
+                                username, null,
+                                FlashBridge.collectibleInfoObject(info, username),
+                                fragment.getResourceProvider());
+                    }
+                    return;
+                }
+
                 if (error != null && error.text != null && error.text.contains("FLOOD_WAIT")) {
                     BaseFragment fragment = LaunchActivity.getLastFragment();
                     if (fragment != null) {
@@ -143,3 +167,4 @@ public class UserNameResolver {
         }
     }
 }
+

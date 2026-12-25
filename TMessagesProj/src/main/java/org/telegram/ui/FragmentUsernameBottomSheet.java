@@ -26,10 +26,13 @@ import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
+import org.json.JSONObject;
 import org.telegram.messenger.browser.Browser;
+import org.telegram.messenger.flash.FlashBridge;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_fragment;
+import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ActionBar.ThemeBind;
@@ -92,10 +95,55 @@ public class FragmentUsernameBottomSheet {
         final String money = BillingController.getInstance().formatCurrency(info.amount, info.currency);
         final String crypto_money = BillingController.getInstance().formatCurrency(info.crypto_amount, info.crypto_currency);
 
+        // Our server state behind this original sheet: real Stars
+        // price, owner and purchase/reserve/auction state. Without it
+        // (collectible phone) the original rendering is unchanged.
+        final JSONObject serverInfo = type == TYPE_USERNAME
+                ? FlashBridge.collectibleUsernameInfo(name) : null;
+        final String serverStatus = serverInfo == null ? ""
+                : serverInfo.optString("status", "");
+        final String serverKind = serverInfo == null ? ""
+                : serverInfo.optString("kind", "");
+        final long serverPrice = serverInfo == null
+                || serverInfo.isNull("price_stars") ? 0
+                : serverInfo.optLong("price_stars", 0);
+        final JSONObject auction = serverInfo == null ? null
+                : serverInfo.optJSONObject("auction");
+        final boolean purchasable = serverInfo != null
+                && serverInfo.optBoolean("purchasable", false)
+                && !serverInfo.optBoolean("is_mine", false);
+        final String priceText = "XTR "
+                + LocaleController.formatNumber(serverPrice, ',');
+
         String title;
         String message;
         String link;
-        if (type == TYPE_USERNAME) {
+        if (type == TYPE_USERNAME && serverInfo != null) {
+            link = MessagesController.getInstance(UserConfig.selectedAccount).linkPrefix + "/" + name;
+            if ("owned".equals(serverStatus)) {
+                title = LocaleController.formatString(R.string.FragmentUsernameTitle, "@" + name);
+                if (serverPrice > 0) {
+                    message = LocaleController.formatString(R.string.CollectibleUsernameBought, LocaleController.formatShortDateTime(info.purchase_date), priceText);
+                } else if ("reserved".equals(serverKind)) {
+                    message = getString(R.string.CollectibleUsernameReserved);
+                } else {
+                    message = getString(R.string.CollectibleUsernameOwned);
+                }
+            } else if (auction != null) {
+                title = LocaleController.formatString(R.string.CollectibleUsernameAvailableTitle, "@" + name);
+                long bid = Math.max(serverPrice, Math.max(
+                        auction.optLong("current_bid_stars", 0),
+                        auction.optLong("min_bid_stars", 0)));
+                message = LocaleController.formatString(R.string.CollectibleUsernameAuction,
+                        "XTR " + LocaleController.formatNumber(bid, ','));
+            } else if (purchasable) {
+                title = LocaleController.formatString(R.string.CollectibleUsernameAvailableTitle, "@" + name);
+                message = LocaleController.formatString(R.string.CollectibleUsernameAvailable, priceText);
+            } else {
+                title = LocaleController.formatString(R.string.CollectibleUsernameAvailableTitle, "@" + name);
+                message = getString(R.string.CollectibleUsernameReserved);
+            }
+        } else if (type == TYPE_USERNAME) {
             title = LocaleController.formatString(R.string.FragmentUsernameTitle, "@" + name);
             message = LocaleController.formatString(R.string.FragmentUsernameMessage, LocaleController.formatShortDateTime(info.purchase_date), crypto_money, TextUtils.isEmpty(money) ? "" : "(" + money + ")");
             link = MessagesController.getInstance(UserConfig.selectedAccount).linkPrefix + "/" + name;
@@ -124,6 +172,14 @@ public class FragmentUsernameBottomSheet {
         span.setWidth(dp(13));
         tonIcon.setSpan(span, 0, tonIcon.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         CharSequence messageSpanned = AndroidUtilities.replaceCharSequence("TON", AndroidUtilities.replaceTags(message), tonIcon);
+        if (serverInfo != null) {
+            // Stars price: XTR marker becomes the original star glyph.
+            final SpannableString starIcon = new SpannableString("XTR");
+            ColoredImageSpan starSpan = new ColoredImageSpan(R.drawable.star_small_inner);
+            starSpan.setWidth(dp(13));
+            starIcon.setSpan(starSpan, 0, starIcon.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            messageSpanned = AndroidUtilities.replaceCharSequence("XTR", messageSpanned, starIcon);
+        }
 
         TextView headerView = new LinkSpanDrawable.LinksTextView(context);
         headerView.setTypeface(AndroidUtilities.bold());
@@ -140,8 +196,10 @@ public class FragmentUsernameBottomSheet {
         BackupImageView chipAvatar = new BackupImageView(context);
         chipAvatar.setRoundRadius(dp(28));
         AvatarDrawable avatarDrawable = new AvatarDrawable();
-        avatarDrawable.setInfo(owner);
-        chipAvatar.setForUserOrChat(owner, avatarDrawable);
+        if (owner != null) {
+            avatarDrawable.setInfo(owner);
+            chipAvatar.setForUserOrChat(owner, avatarDrawable);
+        }
         chipLayout.addView(chipAvatar, LayoutHelper.createFrame(28, 28, Gravity.LEFT | Gravity.TOP));
 
         TextView chipText = new TextView(context);
@@ -151,7 +209,10 @@ public class FragmentUsernameBottomSheet {
         chipText.setText(Emoji.replaceEmoji(ownerName, chipText.getPaint().getFontMetricsInt(), false));
         chipLayout.addView(chipText, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL | Gravity.LEFT, 37, 0, 10, 0));
 
-        layout.addView(chipLayout, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 28, Gravity.CENTER_HORIZONTAL, 42, 10, 42, 18));
+        if (owner != null && (serverInfo == null
+                || "owned".equals(serverStatus))) {
+            layout.addView(chipLayout, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 28, Gravity.CENTER_HORIZONTAL, 42, 10, 42, 18));
+        }
 
         TextView descriptionView = new TextView(context);
         descriptionView.setGravity(Gravity.CENTER);
@@ -161,10 +222,41 @@ public class FragmentUsernameBottomSheet {
         layout.addView(descriptionView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 32, 0, 32, 19));
 
         ButtonWithCounterView button = new ButtonWithCounterView(context, resourcesProvider).setRound();
-        button.setText(getString(R.string.FragmentUsernameOpen), false);
-        button.setOnClickListener(v -> {
-            Browser.openUrl(context, info.url);
-        });
+        if (purchasable) {
+            // Available on our server: buy with Stars in this same
+            // original sheet (server deducts atomically; confirmation
+            // shows the real price first).
+            button.setText(getString(R.string.CollectibleUsernameBuy), false);
+            button.setOnClickListener(v -> {
+                AlertDialog.Builder builder = new AlertDialog.Builder(context, resourcesProvider);
+                builder.setTitle("@" + name);
+                builder.setMessage(LocaleController.formatString(R.string.CollectibleUsernameBuyConfirm, name, priceText));
+                builder.setPositiveButton(getString(R.string.CollectibleUsernameBuy), (dialog, which) -> {
+                    FlashBridge.buyCollectibleUsername(name, error -> AndroidUtilities.runOnUIThread(() -> {
+                        if (error == null) {
+                            BulletinFactory.of(sheet.getContainer(), resourcesProvider)
+                                    .createSimpleBulletin(R.drawable.msg_premium_badge,
+                                            LocaleController.formatString(R.string.CollectibleUsernameBoughtSuccess, name))
+                                    .show();
+                            sheet.dismiss();
+                        } else {
+                            BulletinFactory.of(sheet.getContainer(), resourcesProvider)
+                                    .createErrorBulletin(getString(error.contains("insufficient_stars")
+                                            ? R.string.CollectibleUsernameInsufficient
+                                            : R.string.CollectibleUsernameUnavailable))
+                                    .show();
+                        }
+                    }));
+                });
+                builder.setNegativeButton(getString(R.string.Cancel), null);
+                builder.show();
+            });
+        } else {
+            button.setText(getString(R.string.FragmentUsernameOpen), false);
+            button.setOnClickListener(v -> {
+                Browser.openUrl(context, info.url);
+            });
+        }
         layout.addView(button, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, 6, 0, 6, 0));
 
         if (copy != null) {
@@ -182,3 +274,4 @@ public class FragmentUsernameBottomSheet {
     }
 
 }
+

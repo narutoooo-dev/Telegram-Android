@@ -689,7 +689,23 @@ public class ChangeUsernameActivity extends BaseFragment {
                                 new ClickableSpan() {
                                     @Override
                                     public void onClick(@NonNull View view) {
-                                        Browser.openUrl(getContext(), "https://fragment.com/username/" + username);
+                                        // Collectible usernames live on
+                                        // our server, not Fragment: open
+                                        // the original collectible sheet
+                                        // with the real Stars price and
+                                        // purchase state.
+                                        final String name = username;
+                                        FlashBridge.fetchCollectibleUsernameInfo(name, info ->
+                                                AndroidUtilities.runOnUIThread(() -> {
+                                                    if (info != null && getContext() != null) {
+                                                        FragmentUsernameBottomSheet.open(
+                                                                getContext(),
+                                                                FragmentUsernameBottomSheet.TYPE_USERNAME,
+                                                                name, null,
+                                                                FlashBridge.collectibleInfoObject(info, name),
+                                                                getResourceProvider());
+                                                    }
+                                                }));
                                     }
 
                                     @Override
@@ -1294,7 +1310,7 @@ public class ChangeUsernameActivity extends BaseFragment {
                 }
             }
         }
-        if (name == null || name.length() < 4) {
+        if (name == null || name.length() < 3) {
             if (alert) {
                 AlertsCreator.showSimpleAlert(this, LocaleController.getString(R.string.UsernameInvalidShort));
             } else {
@@ -1370,12 +1386,12 @@ public class ChangeUsernameActivity extends BaseFragment {
                             lastNameAvailable = true;
                         } else {
                             if (statusTextView != null) {
-                                if (error != null && "USERNAME_INVALID".equals(error.text) && req.username.length() == 4) {
+                                if (error != null && "USERNAME_INVALID".equals(error.text) && req.username.length() <= 4) {
                                     statusTextView.setText(LocaleController.getString(R.string.UsernameInvalidShort));
                                     statusTextView.setTag(Theme.key_text_RedRegular);
                                     ThemeBind.textColor(statusTextView, Theme.key_text_RedRegular);
                                 } else if (error != null && "USERNAME_PURCHASE_AVAILABLE".equals(error.text)) {
-                                    if (req.username.length() == 4) {
+                                    if (req.username.length() <= 4) {
                                         statusTextView.setText(LocaleController.getString(R.string.UsernameInvalidShortPurchase));
                                     } else {
                                         statusTextView.setText(LocaleController.getString(R.string.UsernameInUsePurchase));
@@ -1582,3 +1598,4 @@ public class ChangeUsernameActivity extends BaseFragment {
         keys.add(Theme.key_windowBackgroundWhite);
     }
 }
+
