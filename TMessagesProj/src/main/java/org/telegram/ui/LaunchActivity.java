@@ -5132,7 +5132,17 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
                                 if (AndroidUtilities.isNumeric(username)) {
                                     BulletinFactory.of(lastFragment).createErrorBulletin(LocaleController.getString(R.string.NoPhoneFound)).show();
                                 } else {
-                                    BulletinFactory.of(lastFragment).createErrorBulletin(LocaleController.getString(R.string.NoUsernameFound)).show();
+                                    // Unowned collectible username:
+                                    // the price/purchase sheet is
+                                    // already open; only a truly
+                                    // nonexistent username gets the
+                                    // normal not-found snackbar.
+                                    org.json.JSONObject collectible =
+                                            FlashBridge.collectibleUsernameInfo(username);
+                                    if (collectible == null || "owned".equals(
+                                            collectible.optString("status", ""))) {
+                                        BulletinFactory.of(lastFragment).createErrorBulletin(LocaleController.getString(R.string.NoUsernameFound)).show();
+                                    }
                                 }
                             }
                         } catch (Exception e) {
@@ -9757,6 +9767,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         }
     }
 }
+
 
 
 

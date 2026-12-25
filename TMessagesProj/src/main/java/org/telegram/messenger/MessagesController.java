@@ -21304,6 +21304,29 @@ public class MessagesController extends BaseController implements NotificationCe
         openByUserName(username, fragment, type, null);
     }
 
+    /** Tapped username is a collectible (non-editable) name of this
+     *  peer: owned collectible usernames open the owner's chat,
+     *  ordinary usernames keep the original profile opening. */
+    private static boolean isCollectibleUsernameOf(TLObject object,
+            String username) {
+        if (object == null || username == null) return false;
+        java.util.ArrayList<TLRPC.TL_username> names = null;
+        if (object instanceof TLRPC.User) {
+            names = ((TLRPC.User) object).usernames;
+        } else if (object instanceof TLRPC.Chat) {
+            names = ((TLRPC.Chat) object).usernames;
+        }
+        if (names == null) return false;
+        for (TLRPC.TL_username u : names) {
+            if (u != null && !u.editable && u.username != null
+                    && u.username.equalsIgnoreCase(
+                            username.replace("@", ""))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void openByUserName(String username, BaseFragment fragment, int type, Browser.Progress progress) {
         if (username == null || fragment == null) {
             return;
@@ -21323,7 +21346,9 @@ public class MessagesController extends BaseController implements NotificationCe
             }
         }
         if (user != null) {
-            openChatOrProfileWith(user, null, fragment, type, false);
+            openChatOrProfileWith(user, null, fragment,
+                    isCollectibleUsernameOf(user, username) && !user.self
+                            ? 1 : type, false);
         } else if (chat != null) {
             openChatOrProfileWith(null, chat, fragment, 1, false);
         } else {
@@ -21351,10 +21376,21 @@ public class MessagesController extends BaseController implements NotificationCe
                     if (peerId < 0) {
                         openChatOrProfileWith(null, getChat(-peerId), fragment, 1, false);
                     } else {
-                        openChatOrProfileWith(getUser(peerId), null, fragment, type, false);
+                        TLRPC.User resolved = getUser(peerId);
+                        openChatOrProfileWith(resolved, null, fragment,
+                                isCollectibleUsernameOf(resolved, username)
+                                        && (resolved == null || !resolved.self)
+                                        ? 1 : type, false);
                     }
                 } else {
-                    if (fragment.getParentActivity() != null) {
+                    org.json.JSONObject collectible =
+                            org.telegram.messenger.flash.FlashBridge
+                                    .collectibleUsernameInfo(username);
+                    boolean unownedCollectible = collectible != null
+                            && !"owned".equals(
+                                    collectible.optString("status", ""));
+                    if (!unownedCollectible
+                            && fragment.getParentActivity() != null) {
                         try {
                             if (fragment instanceof ChatActivity) {
                                 ((ChatActivity) fragment).shakeContent();

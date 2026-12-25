@@ -4,6 +4,7 @@ import static org.telegram.messenger.AndroidUtilities.dp;
 import static org.telegram.messenger.LocaleController.getString;
 
 import android.content.Context;
+import android.os.Bundle;
 import android.graphics.Color;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
@@ -33,6 +34,7 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_fragment;
 import org.telegram.ui.ActionBar.AlertDialog;
+import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ActionBar.ThemeBind;
@@ -58,6 +60,43 @@ public class FragmentUsernameBottomSheet {
         TL_fragment.TL_collectibleInfo info,
         Theme.ResourcesProvider resourcesProvider
     ) {
+        // Naruto's rule: a collectible username WITH an owner opens
+        // the owner's chat; only an unowned one shows its price /
+        // purchase sheet. Own usernames keep the sheet (price/info),
+        // there is no owner chat to open for yourself.
+        if (type == TYPE_USERNAME && owner != null) {
+            JSONObject ownedInfo = FlashBridge.collectibleUsernameInfo(name);
+            boolean mine = ownedInfo != null
+                    && ownedInfo.optBoolean("is_mine", false)
+                    || owner instanceof TLRPC.User
+                            && ((TLRPC.User) owner).self;
+            if (ownedInfo != null
+                    && "owned".equals(ownedInfo.optString("status", ""))
+                    && !mine) {
+                BaseFragment fragment = LaunchActivity.getLastFragment();
+                if (fragment != null) {
+                    Bundle args = new Bundle();
+                    long dialogId;
+                    if (owner instanceof TLRPC.User) {
+                        dialogId = ((TLRPC.User) owner).id;
+                        args.putLong("user_id", dialogId);
+                    } else if (owner instanceof TLRPC.Chat) {
+                        dialogId = -((TLRPC.Chat) owner).id;
+                        args.putLong("chat_id", ((TLRPC.Chat) owner).id);
+                    } else {
+                        dialogId = 0;
+                    }
+                    if (dialogId != 0) {
+                        if (!(fragment instanceof ChatActivity
+                                && ((ChatActivity) fragment).getDialogId()
+                                        == dialogId)) {
+                            fragment.presentFragment(new ChatActivity(args));
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         BottomSheet sheet = new BottomSheet(context, false, resourcesProvider);
         sheet.fixNavigationBarKey(Theme.key_dialogBackground);
 
