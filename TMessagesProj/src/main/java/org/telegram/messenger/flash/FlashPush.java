@@ -109,7 +109,8 @@ public final class FlashPush {
                     .put("token", token)
                     .put("platform", "android")
                     .put("package_name",
-                            ApplicationLoader.applicationContext.getPackageName());
+                            ApplicationLoader.applicationContext.getPackageName())
+                    .put("device_key_hash", FlashSessions.deviceKeyHash());
             client.insert("device_tokens", row,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
@@ -135,7 +136,8 @@ public final class FlashPush {
             JSONObject args = new JSONObject()
                     .put("p_token", token)
                     .put("p_package", ApplicationLoader.applicationContext
-                            .getPackageName());
+                            .getPackageName())
+                    .put("p_device_key_hash", FlashSessions.deviceKeyHash());
             client.rpc("claim_device_token", args,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray r) {
@@ -170,6 +172,20 @@ public final class FlashPush {
             requestPush(new JSONObject()
                     .put("type", "secret")
                     .put("secret_chat_id", secretChatId));
+        } catch (Exception ignored) {}
+    }
+
+    /** New-login alert: ask the server to push the account's OTHER
+     *  devices (the official-chat warning itself is already stored
+     *  and arrives by realtime; this covers the killed-app case).
+     *  The server verifies the alert message and excludes this
+     *  install's tokens, so the new device does not warn itself. */
+    public static void requestLoginAlertPush(String messageId) {
+        if (messageId == null || messageId.isEmpty()) return;
+        try {
+            requestPush(new JSONObject()
+                    .put("type", "login_alert")
+                    .put("message_id", messageId));
         } catch (Exception ignored) {}
     }
 
@@ -552,5 +568,6 @@ public final class FlashPush {
         }
     }
 }
+
 
 

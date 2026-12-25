@@ -20,6 +20,9 @@
 //   {"type":"call","to_user_id":"<uuid>","video":false}
 //       Caller rings the callee. Requires a recent call_signals
 //       'request' row from caller to callee, or a shared direct chat.
+//   {"type":"login_alert","message_id":"<uuid>"}
+//       Caller just signed in; server verifies the stored official
+//       login-alert message and pushes the account's other devices.
 //   {"type":"announce","user_id":"<uuid>","title":"...","body":"..."}
 //       Owner/admin only (official announcements).
 //
@@ -125,13 +128,16 @@ async function sendToUsers(
   userIds: string[],
   data: Record<string, string>,
   ttlSeconds: number,
+  excludeDeviceKeyHash?: string | null,
 ): Promise<{ sent: number; tokens: number }> {
   const unique = [...new Set(userIds)].filter((u) => UUID_RE.test(u));
   if (unique.length === 0) return { sent: 0, tokens: 0 };
   const { json } = await rest(
-    `device_tokens?user_id=in.(${unique.join(",")})&select=token,package_name`,
+    `device_tokens?user_id=in.(${unique.join(",")})&select=token,package_name,device_key_hash`,
   );
-  const rows = Array.isArray(json) ? json : [];
+  const rows = (Array.isArray(json) ? json : []).filter(
+    (r) => !excludeDeviceKeyHash || r.device_key_hash !== excludeDeviceKeyHash,
+  );
   if (rows.length === 0) return { sent: 0, tokens: 0 };
 
   const sa = JSON.parse(SA);
@@ -323,6 +329,45 @@ Deno.serve(async (req) => {
       return Response.json(result);
     }
 
+    if (type === "login_alert") {
+      const messageId = String(body.message_id ?? "");
+      if (!UUID_RE.test(messageId)) {
+        return Response.json({ error: "bad_request" }, { status: 400 });
+      }
+      const { json: msgs } = await rest(
+        `messages?id=eq.${messageId}&select=id,chat_id,sender_bot_id,text,media,seq`,
+      );
+      const msg = Array.isArray(msgs) ? msgs[0] : null;
+      const media = (msg?.media ?? {}) as Record<string, unknown>;
+      if (!msg || media.flash_kind !== "login_alert" || !msg.sender_bot_id) {
+        return Response.json({ error: "not_found" }, { status: 404 });
+      }
+      // Only the account owner of that alert session may trigger it,
+      // and only for their own account's other devices.
+      const { json: sessions } = await rest(
+        `user_sessions?alert_message_id=eq.${messageId}&select=user_id,device_key_hash`,
+      );
+      const session = Array.isArray(sessions) ? sessions[0] : null;
+      if (!session || session.user_id !== caller) {
+        return Response.json({ error: "forbidden" }, { status: 403 });
+      }
+      const firstLine = String(msg.text ?? "").split("\n")[0].trim();
+      const result = await sendToUsers([caller], {
+        flash_type: "message",
+        title: "Flash Messenger",
+        body: (firstLine || "New login detected").slice(0, 500),
+        chat_id: String(msg.chat_id),
+        message_id: String(msg.id),
+        sender_id: String(msg.sender_bot_id),
+        sender_dialog_id: longId(String(msg.sender_bot_id)),
+        chat_dialog_id: "0",
+        chat_type: "direct",
+        topic_id: "0",
+        message_seq: String(msg.seq ?? 0),
+      }, 86400, session.device_key_hash ?? null);
+      return Response.json(result);
+    }
+
     if (type === "announce") {
       const { json: me } = await rest(
         `profiles?id=eq.${caller}&select=role`,
@@ -352,3 +397,4 @@ Deno.serve(async (req) => {
     return Response.json({ error: "push_failed" }, { status: 502 });
   }
 });
+

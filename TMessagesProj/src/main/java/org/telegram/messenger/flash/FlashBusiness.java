@@ -1482,7 +1482,18 @@ final class FlashBusiness {
         }
         // Security / sessions / devices
         if (request instanceof TLRPC.TL_auth_resetAuthorizations) {
-            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+            // Original "Terminate all other sessions": every other
+            // device is signed out server-side; this device stays.
+            FlashBridge.client().rpc("revoke_other_sessions",
+                    new JSONObject(),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        }
+                        @Override public void onError(int c, String m) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
             return true;
         }
         if (request instanceof TL_account.setAuthorizationTTL) {
@@ -2116,6 +2127,7 @@ final class FlashBusiness {
         return lang;
     }
 }
+
 
 
 

@@ -346,33 +346,101 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TL_account.getAuthorizations) {
+          // Real sessions from our server (original Devices screen):
+          // every signed-in device, current marked, terminable below.
           getSettings("settings", settingsJson -> {
             TL_account.authorizations res = new TL_account.authorizations();
             res.authorization_ttl_days =
                     settingsJson.optInt("auth_ttl_days", 180);
-            TLRPC.TL_authorization auth = new TLRPC.TL_authorization();
-            auth.current = true;
-            auth.official_app = true;
-            auth.hash = 1;
-            auth.device_model = android.os.Build.MODEL;
-            auth.platform = "Android";
-            auth.system_version = android.os.Build.VERSION.RELEASE;
-            auth.app_name = "Flash";
-            auth.app_version = "1.0";
-            auth.date_created = (int) (System.currentTimeMillis() / 1000);
-            auth.date_active = auth.date_created;
-            auth.ip = "";
-            auth.country = "";
-            auth.region = "";
-            res.authorizations.add(auth);
-            FlashBridge.ok(cb, res);
+            FlashBridge.client().rpc("list_my_sessions", new JSONObject(),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            boolean hasCurrent = false;
+                            for (int i = 0; i < rows.length(); i++) {
+                                JSONObject row = rows.optJSONObject(i);
+                                if (row == null) continue;
+                                TLRPC.TL_authorization auth =
+                                        new TLRPC.TL_authorization();
+                                auth.current = row.optBoolean("current", false);
+                                hasCurrent |= auth.current;
+                                auth.official_app = true;
+                                auth.unconfirmed =
+                                        !row.optBoolean("confirmed", true);
+                                auth.hash = row.optLong("hash", 0);
+                                auth.device_model =
+                                        row.optString("device_model", "");
+                                auth.platform = row.optString("platform", "");
+                                auth.system_version =
+                                        row.optString("system_version", "");
+                                auth.app_name =
+                                        row.optString("app_name", "Flash Messenger");
+                                auth.app_version =
+                                        row.optString("app_version", "");
+                                auth.date_created =
+                                        (int) row.optLong("date_created", 0);
+                                auth.date_active =
+                                        (int) row.optLong("date_active", 0);
+                                // No IP/location is stored or shown; the
+                                // device timezone is the honest region.
+                                auth.ip = "";
+                                auth.country = "";
+                                auth.region = row.optString("timezone", "");
+                                res.authorizations.add(auth);
+                            }
+                            if (!hasCurrent) {
+                                // Registration may still be in flight on a
+                                // fresh login: never show an empty Devices
+                                // screen for the device in hand.
+                                TLRPC.TL_authorization auth =
+                                        new TLRPC.TL_authorization();
+                                auth.current = true;
+                                auth.official_app = true;
+                                auth.hash = 0;
+                                auth.device_model = android.os.Build.MODEL;
+                                auth.platform = "Android";
+                                auth.system_version =
+                                        android.os.Build.VERSION.RELEASE;
+                                auth.app_name = "Flash Messenger";
+                                auth.app_version = "";
+                                auth.date_created =
+                                        (int) (System.currentTimeMillis() / 1000);
+                                auth.date_active = auth.date_created;
+                                auth.ip = "";
+                                auth.country = "";
+                                auth.region = "";
+                                res.authorizations.add(0, auth);
+                            }
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int c, String m) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
           });
             return true;
         }
-        if (request instanceof TL_account.resetAuthorization
-                || request instanceof TL_account.resetWebAuthorizations
+        if (request instanceof TL_account.resetAuthorization) {
+            // Terminate ONE other device session on the server (auth
+            // session + refresh tokens + its push tokens are deleted).
+            long hash = ((TL_account.resetAuthorization) request).hash;
+            try {
+                FlashBridge.client().rpc("revoke_my_session",
+                        new JSONObject().put("p_hash", hash),
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                            }
+                            @Override public void onError(int c, String m) {
+                                FlashBridge.err(cb, 500, "FLASH_ERROR");
+                            }
+                        });
+            } catch (Exception e) {
+                FlashBridge.err(cb, 500, "FLASH_ERROR");
+            }
+            return true;
+        }
+        if (request instanceof TL_account.resetWebAuthorizations
                 || request instanceof TL_account.resetWebAuthorization) {
-            // Single-session server auth: nothing else to revoke yet.
             FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
             return true;
         }
@@ -3354,6 +3422,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 

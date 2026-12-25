@@ -2797,6 +2797,7 @@ public final class FlashBridge {
                 return;
             }
             lastStartupSyncAt = now;
+            try { FlashSessions.registerOnForeground(); } catch (Throwable ignored) {}
             applyLinkPrefix();
             loadAppConfig(null);
             FlashConnection.refresh();
@@ -3676,6 +3677,7 @@ public final class FlashBridge {
                         JSONObject profile = rows.length() > 0 ? rows.optJSONObject(0) : null;
                         rememberViewerRole(profile);
                         try { FlashPush.registerCurrent(); } catch (Exception e) { FileLog.e(e); }
+                        try { FlashSessions.registerAfterLogin(); } catch (Exception e) { FileLog.e(e); }
                         try { startRealtime(); } catch (Exception e) { FileLog.e(e); }
                         loadAppConfig(null);
                         syncSelfPhone(() -> {
@@ -14325,6 +14327,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 
