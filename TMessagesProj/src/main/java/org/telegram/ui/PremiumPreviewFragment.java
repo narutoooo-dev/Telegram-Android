@@ -63,7 +63,6 @@ import org.telegram.PhoneFormat.PhoneFormat;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.BillingController;
 import org.telegram.messenger.BuildVars;
-import org.telegram.messenger.ConnectionsManager;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.LocaleController;
@@ -1194,7 +1193,16 @@ public class PremiumPreviewFragment extends BaseFragment implements Notification
                     selectedTier.subscriptionOption.currency;
             payload.amount = selectedTier.subscriptionOption.amount;
             invoice.purpose = payload;
-            invoice.option = selectedTier.subscriptionOption;
+            TLRPC.TL_premiumGiftCodeOption giftOption =
+                    new TLRPC.TL_premiumGiftCodeOption();
+            giftOption.users = 1;
+            giftOption.months = selectedTier.subscriptionOption.months;
+            giftOption.currency =
+                    selectedTier.subscriptionOption.currency;
+            giftOption.amount = selectedTier.subscriptionOption.amount;
+            giftOption.store_product =
+                    selectedTier.subscriptionOption.store_product;
+            invoice.option = giftOption;
             TLRPC.TL_payments_getPaymentForm req =
                     new TLRPC.TL_payments_getPaymentForm();
             req.invoice = invoice;
@@ -2713,3 +2721,4 @@ public class PremiumPreviewFragment extends BaseFragment implements Notification
         }
     }
 }
+

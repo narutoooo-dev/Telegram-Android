@@ -2237,8 +2237,7 @@ public final class FlashBridge {
                 // realtime instead of on next profile open.
                 try {
                     org.telegram.messenger.NotificationCenter
-                            .getInstance(org.telegram.messenger
-                                    .currentAccount())
+                            .getInstance(currentAccount())
                             .postNotificationName(
                                     org.telegram.messenger
                                             .NotificationCenter
@@ -14827,6 +14826,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

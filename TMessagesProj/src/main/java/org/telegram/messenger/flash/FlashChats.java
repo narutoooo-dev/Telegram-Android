@@ -1787,7 +1787,7 @@ final class FlashChats {
                 try {
                     TLRPC.ChatFull cachedFull =
                             org.telegram.messenger.MessagesController
-                                    .getInstance(org.telegram.messenger
+                                    .getInstance(org.telegram.messenger.flash
                                             .FlashBridge.currentAccount())
                                     .getChatFull(full.id);
                     if (cachedFull != null && cachedFull.about != null) {
@@ -1892,7 +1892,7 @@ final class FlashChats {
                 try {
                     TLRPC.ChatFull cachedFull =
                             org.telegram.messenger.MessagesController
-                                    .getInstance(org.telegram.messenger
+                                    .getInstance(org.telegram.messenger.flash
                                             .FlashBridge.currentAccount())
                                     .getChatFull(full.id);
                     if (cachedFull != null
@@ -7861,6 +7861,7 @@ final class FlashChats {
                 });
     }
 }
+
 
 
 
