@@ -5820,6 +5820,16 @@
     <string name="AppIconPremium">Premium</string>
     <string name="AppIconTurbo">Turbo</string>
     <string name="AppIconNox">Nox</string>
+    <string name="AppIconCrystal">Crystal</string>
+    <string name="AppIconMolten">Molten</string>
+    <string name="AppIconAurora">Aurora</string>
+    <string name="AppIconRuby">Ruby</string>
+    <string name="AppIconSapphire">Sapphire</string>
+    <string name="AppIconPlatinum">Platinum</string>
+    <string name="AppIconEmerald">Emerald</string>
+    <string name="AppIconNeon">Neon</string>
+    <string name="AppIconRoyalGold">Royal Gold</string>
+    <string name="AppIconCrown">Crown</string>
     <string name="AppIconChangedTo">App icon has been changed to %1$s</string>
     <string name="FileTooLarge">File Too Large</string>
     <string name="PremiumPreviewAppIcon">Premium App Icon</string>
@@ -12189,5 +12199,6 @@
     <string name="AdsInfoCompactLaunchText">Anyone can launch ads — even with minimal budgets.</string>
     <string name="AdsInfoCompactButton">Launch your Ad</string>
 </resources>
+
 
 

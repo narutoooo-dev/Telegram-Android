@@ -1256,5 +1256,17 @@
     <string name="RemindTodayAt">\'ذكّرني اليوم عند\' HH:mm</string>
     <string name="RemindDayAt">\'ذكّرني بتاريخ\' d MMM \'عند\' HH:mm</string>
     <string name="RemindDayYearAt">\'ذكّرني بتاريخ\' d MMM yyyy \'عند\' HH:mm</string>
+    <string name="AppIconDefault">الافتراضية</string>
+    <string name="AppIconCrystal">الكريستال</string>
+    <string name="AppIconMolten">المصهور</string>
+    <string name="AppIconAurora">الشفق</string>
+    <string name="AppIconRuby">الياقوت</string>
+    <string name="AppIconSapphire">الزفير</string>
+    <string name="AppIconPlatinum">البلاتين</string>
+    <string name="AppIconEmerald">الزمرد</string>
+    <string name="AppIconNeon">النيون</string>
+    <string name="AppIconRoyalGold">الذهبي الملكي</string>
+    <string name="AppIconCrown">التاج</string>
 </resources>
+
 
