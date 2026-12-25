@@ -34,7 +34,6 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
-import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -1020,30 +1019,14 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         return false;
     }
 
-    public String getVersionName() {
+    public static String getVersionName() {
         try {
             PackageInfo pInfo = ApplicationLoader.applicationContext.getPackageManager().getPackageInfo(ApplicationLoader.applicationContext.getPackageName(), 0);
-            int code = pInfo.versionCode / 10;
-            String abi = "";
-            switch (pInfo.versionCode % 10) {
-                case 1:
-                case 2:
-                    abi = "store bundled " + Build.CPU_ABI + " " + Build.CPU_ABI2;
-                    break;
-                default:
-                case 9:
-                    if (ApplicationLoader.isStandaloneBuild()) {
-                        abi = "direct " + Build.CPU_ABI + " " + Build.CPU_ABI2;
-                    } else {
-                        abi = "universal " + Build.CPU_ABI + " " + Build.CPU_ABI2;
-                    }
-                    break;
-            }
-            return formatString(R.string.TelegramVersion, String.format(Locale.US, "v%s (%d)\n%s", pInfo.versionName, code, abi));
+            return String.format(Locale.US, "Flash X v%s\n\u00A9\uFE0F Flash Team - 2026", pInfo.versionName);
         } catch (Exception e) {
             FileLog.e(e);
         }
-        return null;
+        return "Flash X\n\u00A9\uFE0F Flash Team - 2026";
     }
 
     @Override
@@ -1802,4 +1785,5 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         showDialog(builder.create());
     }
 }
+
 
