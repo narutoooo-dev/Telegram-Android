@@ -1019,7 +1019,8 @@ final class FlashChats {
         }
         if (request instanceof TLRPC.TL_contacts_addContact) {
             TLRPC.TL_contacts_addContact req = (TLRPC.TL_contacts_addContact) request;
-            addContact(req.id, req.first_name, req.last_name, req.phone, cb);
+            addContact(req.id, req.first_name, req.last_name, req.phone,
+                    req.add_phone_privacy_exception, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_contacts_deleteContacts) {
@@ -5734,7 +5735,8 @@ final class FlashChats {
     }
 
     private static void addContact(TLRPC.InputUser user, String first, String last,
-                                   String phone, RequestDelegate cb) {
+                                   String phone, boolean shareMyPhone,
+                                   RequestDelegate cb) {
         String userId = user instanceof TLRPC.TL_inputUserSelf
                 ? FlashBridge.client().getUserId()
                 : FlashBridge.uuidForLong(user.user_id);
@@ -5743,16 +5745,21 @@ final class FlashChats {
             return;
         }
         try {
-            // contacts table has nickname only -- first_name/last_name
-            // columns do not exist, so every add-contact upsert failed
-            // and the contact never saved (contacts list stayed empty).
+            // Server RPC, not a direct upsert: it verifies the supplied
+            // number really belongs to this account before marking
+            // saved_by_phone (the original saved-my-number visibility
+            // path), and shareMyPhone is the original
+            // add_phone_privacy_exception ("share my phone number"),
+            // stored as a phone allow-exception for this contact.
             String nickname = ((first == null ? "" : first) + " "
                     + (last == null ? "" : last)).trim();
-            JSONObject row = new JSONObject()
-                    .put("owner_id", FlashBridge.client().getUserId())
-                    .put("contact_id", userId)
-                    .put("nickname", nickname);
-            FlashBridge.client().upsert("contacts", "owner_id,contact_id", row,
+            JSONObject args = new JSONObject()
+                    .put("p_contact", userId)
+                    .put("p_nickname", nickname)
+                    .put("p_phone", phone == null ? JSONObject.NULL
+                            : phone.replaceAll("[^0-9+]", ""))
+                    .put("p_add_phone_privacy_exception", shareMyPhone);
+            FlashBridge.client().rpc("flash_add_contact", args,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             FlashBridge.loadProfiles(single(userId), users -> {
@@ -6045,13 +6052,19 @@ final class FlashChats {
                                         ? "" : contact.first_name) + " "
                                         + (contact.last_name == null
                                                 ? "" : contact.last_name)).trim();
-                                JSONObject row = new JSONObject()
-                                        .put("owner_id",
-                                                FlashBridge.client().getUserId())
-                                        .put("contact_id", userId)
-                                        .put("nickname", nickname);
-                                FlashBridge.client().upsert("contacts",
-                                        "owner_id,contact_id", row,
+                                // Same verified RPC as addContact:
+                                // device-book sync is exactly the
+                                // saved-by-phone path, so the server
+                                // checks the number before flagging.
+                                JSONObject args = new JSONObject()
+                                        .put("p_contact", userId)
+                                        .put("p_nickname", nickname)
+                                        .put("p_phone", contact.phone
+                                                .replaceAll("[^0-9+]", ""))
+                                        .put("p_add_phone_privacy_exception",
+                                                false);
+                                FlashBridge.client().rpc("flash_add_contact",
+                                        args,
                                         new FlashSupabaseClient.Callback<JSONArray>() {
                                             @Override public void onSuccess(JSONArray r) {
                                                 next.run();
@@ -7708,6 +7721,7 @@ final class FlashChats {
                 });
     }
 }
+
 
 
 
