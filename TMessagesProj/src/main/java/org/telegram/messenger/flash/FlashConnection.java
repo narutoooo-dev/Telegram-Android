@@ -105,8 +105,14 @@ public final class FlashConnection {
         if (state == publishedState) return;
         publishedState = state;
         try {
-            ConnectionsManager.onConnectionStateChanged(
-                    state, UserConfig.selectedAccount);
+            // Server reachability is shared; publish to every
+            // signed-in account so a background account's header
+            // never sits on a stale Connecting after a switch.
+            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                if (UserConfig.getInstance(a).isClientActivated()) {
+                    ConnectionsManager.onConnectionStateChanged(state, a);
+                }
+            }
         } catch (Throwable ignored) {
             // Header refresh must never break a request path.
         }

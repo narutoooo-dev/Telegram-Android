@@ -1115,8 +1115,8 @@ final class FlashExtra {
         if (request instanceof TLRPC.TL_help_getSupport) {
             TLRPC.TL_help_support res = new TLRPC.TL_help_support();
             res.phone_number = "";
-            res.user = FlashBridge.selfProfile == null ? new TLRPC.TL_userEmpty()
-                    : FlashBridge.toUser(FlashBridge.selfProfile, true);
+            res.user = FlashBridge.selfProfile() == null ? new TLRPC.TL_userEmpty()
+                    : FlashBridge.toUser(FlashBridge.selfProfile(), true);
             FlashBridge.ok(cb, res);
             return true;
         }
@@ -2005,16 +2005,16 @@ final class FlashExtra {
             return;
         }
         String me = FlashBridge.client().getUserId();
-        if (FlashBridge.selfProfile != null
-                && name.equals(FlashBridge.selfProfile.optString("username", ""))) {
+        if (FlashBridge.selfProfile() != null
+                && name.equals(FlashBridge.selfProfile().optString("username", ""))) {
             FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
             return;
         }
         // Additional usernames owned by me are mine, not "taken":
         // the Username screen checks each owned name and showed
         // "already taken" + a generic error for @naruto/@flash.
-        if (FlashBridge.selfProfile != null) {
-            org.json.JSONArray owned = FlashBridge.selfProfile
+        if (FlashBridge.selfProfile() != null) {
+            org.json.JSONArray owned = FlashBridge.selfProfile()
                     .optJSONArray("premium_usernames");
             if (owned != null) {
                 for (int i = 0; i < owned.length(); i++) {

@@ -71,9 +71,9 @@ public final class FlashSecret {
 
     private static final ExecutorService SYNC_POOL =
             Executors.newSingleThreadExecutor();
-    private static volatile boolean syncInFlight;
-    private static volatile boolean syncPending;
-    private static volatile long lastSyncAt;
+    private static final boolean[] syncInFlight = new boolean[4];
+    private static final boolean[] syncPending = new boolean[4];
+    private static final long[] lastSyncAt = new long[4];
     private static volatile String syncUid;
     private static final Set<Long> pushedQts =
             ConcurrentHashMap.newKeySet();
@@ -491,16 +491,18 @@ public final class FlashSecret {
             String me = FlashBridge.client().getUserId();
             if (me == null) return;
             long now = System.currentTimeMillis();
-            if (!force && now - lastSyncAt < 5_000) return;
+            final int account = FlashBridge.currentAccount();
+            if (!force && now - lastSyncAt[account] < 5_000) return;
             synchronized (FlashSecret.class) {
-                if (syncInFlight) {
-                    syncPending = true;
+                if (syncInFlight[account]) {
+                    syncPending[account] = true;
                     return;
                 }
-                syncInFlight = true;
+                syncInFlight[account] = true;
             }
-            lastSyncAt = now;
-            SYNC_POOL.execute(() -> sync(me));
+            lastSyncAt[account] = now;
+            SYNC_POOL.execute(() -> FlashSupabaseClient.withAccount(
+                    account, () -> sync(me)));
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
@@ -617,10 +619,11 @@ public final class FlashSecret {
             FileLog.e(e);
         } finally {
             boolean pending;
+            int account = FlashBridge.currentAccount();
             synchronized (FlashSecret.class) {
-                syncInFlight = false;
-                pending = syncPending;
-                syncPending = false;
+                syncInFlight[account] = false;
+                pending = syncPending[account];
+                syncPending[account] = false;
             }
             if (again || pending) syncSoon(true);
         }
@@ -629,7 +632,7 @@ public final class FlashSecret {
     private static TLRPC.EncryptedChat localChat(int chatId) {
         try {
             return MessagesController.getInstance(
-                    UserConfig.selectedAccount)
+                    FlashBridge.currentAccount())
                     .getEncryptedChatDB(chatId, false);
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
@@ -711,7 +714,7 @@ public final class FlashSecret {
                     // Accept failed/was interrupted earlier: retry
                     // with the stored g_a, original helper path.
                     SecretChatHelper.getInstance(
-                            UserConfig.selectedAccount)
+                            FlashBridge.currentAccount())
                             .acceptSecretChat(local);
                 }
                 // iAmAdmin + local waiting: nothing to do. iAmAdmin
@@ -724,7 +727,7 @@ public final class FlashSecret {
                 } else if (!iAmAdmin
                         && local instanceof TLRPC.TL_encryptedChatRequested) {
                     SecretChatHelper.getInstance(
-                            UserConfig.selectedAccount)
+                            FlashBridge.currentAccount())
                             .acceptSecretChat(local);
                 }
             } else if ("discarded".equals(state)) {
@@ -813,7 +816,7 @@ public final class FlashSecret {
                     "secret_deleted_" + local.id))) return;
             long dialogId = DialogObject.makeEncryptedDialogId(local.id);
             MessagesController controller = MessagesController.getInstance(
-                    UserConfig.selectedAccount);
+                    FlashBridge.currentAccount());
             if (controller.dialogs_dict.get(dialogId) != null) return;
             TLRPC.TL_dialog dialog = new TLRPC.TL_dialog();
             dialog.id = dialogId;
@@ -826,7 +829,7 @@ public final class FlashSecret {
                     new TLRPC.TL_messages_dialogs();
             dialogs.dialogs.add(dialog);
             if (peerUser != null) dialogs.users.add(peerUser);
-            MessagesStorage.getInstance(UserConfig.selectedAccount)
+            MessagesStorage.getInstance(FlashBridge.currentAccount())
                     .putDialogs(dialogs, 0);
             AndroidUtilities.runOnUIThread(() -> {
                 try {
@@ -841,7 +844,7 @@ public final class FlashSecret {
                         if (!present) all.add(dialog);
                         controller.sortDialogs(null);
                         NotificationCenter.getInstance(
-                                UserConfig.selectedAccount)
+                                FlashBridge.currentAccount())
                                 .postNotificationName(
                                         NotificationCenter.dialogsNeedReload);
                     }
@@ -892,7 +895,7 @@ public final class FlashSecret {
         // must never block it on a storage latch.
         if (chatId <= 0) return;
         try {
-            if (MessagesController.getInstance(UserConfig.selectedAccount)
+            if (MessagesController.getInstance(FlashBridge.currentAccount())
                     .getEncryptedChat(chatId) == null) return;
         } catch (Exception e) {
             return;

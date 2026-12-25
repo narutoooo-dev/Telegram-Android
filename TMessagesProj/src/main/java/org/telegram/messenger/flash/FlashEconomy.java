@@ -450,7 +450,7 @@ final class FlashEconomy {
                                     JSONArray ownedRows) {
         try {
             FileLoader loader = FileLoader.getInstance(
-                    UserConfig.selectedAccount);
+                    FlashBridge.currentAccount());
             if (catalogRows != null) {
                 for (int i = 0; i < catalogRows.length(); i++) {
                     JSONObject row = catalogRows.optJSONObject(i);

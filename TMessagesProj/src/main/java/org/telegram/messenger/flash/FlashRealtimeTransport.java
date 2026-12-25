@@ -54,7 +54,11 @@ public final class FlashRealtimeTransport {
             "secret_chats", "secret_messages", "secret_events"
     };
 
-    private static FlashRealtimeTransport instance;
+    // One socket per account slot: every signed-in account stays
+    // live (badges, notifications) like original Telegram, and each
+    // socket's events are bound to its own account context.
+    private static final FlashRealtimeTransport[] instances =
+            new FlashRealtimeTransport[FlashSupabaseClient.MAX_ACCOUNTS];
 
     private final FlashSupabaseClient client;
     private final Listener listener;
@@ -84,6 +88,7 @@ public final class FlashRealtimeTransport {
     }
 
     public static synchronized void start(FlashSupabaseClient client, Listener listener) {
+        FlashRealtimeTransport instance = instances[client.account];
         if (instance != null && instance.running) {
             // Foreground/reopen while a backoff (up to 30 s) is still
             // pending: the old code returned here and the app sat on
@@ -102,6 +107,7 @@ public final class FlashRealtimeTransport {
             return;
         }
         instance = new FlashRealtimeTransport(client, listener);
+        instances[client.account] = instance;
         instance.running = true;
         instance.connect();
         instance.scheduler.scheduleWithFixedDelay(instance::heartbeat,
@@ -109,18 +115,25 @@ public final class FlashRealtimeTransport {
     }
 
     public static synchronized void stop() {
-        FlashConnection.onRealtimeClosed();
+        stop(FlashBridge.currentAccount());
+    }
+
+    public static synchronized void stop(int account) {
+        int slot = FlashSupabaseClient.clampAccount(account);
+        FlashRealtimeTransport instance = instances[slot];
         if (instance == null) return;
+        instances[slot] = null;
         instance.running = false;
         try {
             if (instance.socket != null) instance.socket.disconnect();
         } catch (Exception ignored) {}
         instance.scheduler.shutdownNow();
-        instance = null;
+        FlashConnection.onRealtimeClosed();
     }
 
     public static void joinChat(String chatId) {
-        FlashRealtimeTransport t = instance;
+        FlashRealtimeTransport t =
+                instances[FlashBridge.currentAccount()];
         if (t == null || chatId == null) return;
         if (t.joinedChats.add(chatId)) t.sendJoinChat(chatId);
     }
@@ -131,7 +144,8 @@ public final class FlashRealtimeTransport {
 
     public static void sendTyping(String chatId, boolean typing,
                                   String action) {
-        FlashRealtimeTransport t = instance;
+        FlashRealtimeTransport t =
+                instances[FlashBridge.currentAccount()];
         if (t == null || chatId == null) return;
         joinChat(chatId);
         try {
@@ -190,7 +204,11 @@ public final class FlashRealtimeTransport {
                             backoffSeconds = 1;
                             sendJoinInbox();
                             for (String chatId : joinedChats) sendJoinChat(chatId);
-                            if (everConnected) listener.onReconnectResync();
+                            if (everConnected) {
+                                FlashSupabaseClient.withAccount(
+                                        client.account,
+                                        listener::onReconnectResync);
+                            }
                             everConnected = true;
                         } catch (Exception e) {
                             org.telegram.messenger.FileLog.e(e);
@@ -198,7 +216,8 @@ public final class FlashRealtimeTransport {
                     }
 
                     @Override public void onTextMessage(WebSocket websocket, String text) {
-                        handleFrame(text);
+                        FlashSupabaseClient.withAccount(client.account,
+                                () -> handleFrame(text));
                     }
 
                     @Override public void onDisconnected(WebSocket websocket,
@@ -256,7 +275,8 @@ public final class FlashRealtimeTransport {
 
     private void heartbeat() {
         try {
-            FlashBridge.presenceHeartbeatTick();
+            FlashSupabaseClient.withAccount(client.account,
+                    FlashBridge::presenceHeartbeatTick);
             send(frame("phoenix", "heartbeat", new JSONObject()));
             // Access tokens expire (~1h): without pushing the refreshed
             // token, Realtime silently drops the subscription and live

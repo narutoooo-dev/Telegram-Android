@@ -51,14 +51,14 @@ public final class FlashSupabaseClient {
     private <T> void safeSuccess(Callback<T> cb, T result) {
         if (cb == null) return;
         try {
-            callbackPool.execute(() -> {
+            callbackPool.execute(() -> FlashSupabaseClient.withAccount(account, () -> {
                 try { cb.onSuccess(result); }
                 catch (VirtualMachineError e) { throw e; }
                 catch (Throwable e) {
                     FileLog.e("FlashSupabaseClient success callback");
                     FileLog.e(e);
                 }
-            });
+            }));
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
@@ -68,14 +68,14 @@ public final class FlashSupabaseClient {
     private void safeError(Callback<?> cb, int code, String msg) {
         if (cb == null) return;
         try {
-            callbackPool.execute(() -> {
+            callbackPool.execute(() -> FlashSupabaseClient.withAccount(account, () -> {
                 try { cb.onError(code, msg); }
                 catch (VirtualMachineError e) { throw e; }
                 catch (Throwable e) {
                     FileLog.e("FlashSupabaseClient error callback http=" + code);
                     FileLog.e(e);
                 }
-            });
+            }));
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
@@ -120,7 +120,47 @@ public final class FlashSupabaseClient {
         return array;
     }
 
-    private static FlashSupabaseClient instance;
+    // Multi-account (2026-12-25): one client + one encrypted session
+    // store PER Telegram account slot. The old single global client
+    // meant adding a second account overwrote the first account's
+    // session, so the old slot took the new name/number/photo while
+    // keeping its chats. Account 0 keeps the legacy store name so an
+    // in-place update keeps the existing session; other slots get
+    // their own stores. A ThreadLocal carries the account through
+    // async callbacks so a background answer for account A can never
+    // be applied as account B after a switch.
+    public static final int MAX_ACCOUNTS = 4;
+    private static final FlashSupabaseClient[] instances =
+            new FlashSupabaseClient[MAX_ACCOUNTS];
+    private static final ThreadLocal<Integer> CONTEXT = new ThreadLocal<>();
+    public final int account;
+
+    public static int clampAccount(int account) {
+        if (account < 0) return 0;
+        return Math.min(account, MAX_ACCOUNTS - 1);
+    }
+
+    /** Account bound to this thread, or -1 when unbound. */
+    public static int contextAccount() {
+        Integer value = CONTEXT.get();
+        return value == null ? -1 : value;
+    }
+
+    public static void withAccount(int account, Runnable runnable) {
+        Integer previous = CONTEXT.get();
+        CONTEXT.set(clampAccount(account));
+        try {
+            runnable.run();
+        } finally {
+            if (previous == null) CONTEXT.remove();
+            else CONTEXT.set(previous);
+        }
+    }
+
+    static String storeName(int account) {
+        return account == 0 ? "flash_server_session"
+                : "flash_server_session_" + account;
+    }
     // 12 network threads: startup + screen-open waves (dialogs,
     // profile, stories, gifts, presence, emoji) fire in parallel;
     // fewer threads serialised them behind each other (and behind
@@ -232,8 +272,9 @@ public final class FlashSupabaseClient {
     private volatile String refreshToken;
     private volatile String userId;
 
-    private FlashSupabaseClient(Context context) {
-        store = new FlashSessionStore(context, "flash_server_session");
+    private FlashSupabaseClient(Context context, int account) {
+        this.account = clampAccount(account);
+        store = new FlashSessionStore(context, storeName(this.account));
         accessToken = store.get("access_token");
         refreshToken = store.get("refresh_token");
         userId = store.get("user_id");
@@ -256,16 +297,56 @@ public final class FlashSupabaseClient {
         }
     }
 
-    public static synchronized FlashSupabaseClient get(Context context) {
-        if (instance == null) {
+    public static FlashSupabaseClient get(Context context) {
+        int bound = contextAccount();
+        if (bound >= 0) return get(context, bound);
+        return get(context,
+                org.telegram.messenger.UserConfig.selectedAccount);
+    }
+
+    public static synchronized FlashSupabaseClient get(Context context,
+                                                       int account) {
+        int slot = clampAccount(account);
+        if (instances[slot] == null) {
             Context ctx = context != null ? context
                     : org.telegram.messenger.ApplicationLoader.applicationContext;
             if (ctx == null) {
                 throw new IllegalStateException("no application context yet");
             }
-            instance = new FlashSupabaseClient(ctx.getApplicationContext());
+            instances[slot] = new FlashSupabaseClient(
+                    ctx.getApplicationContext(), slot);
         }
-        return instance;
+        return instances[slot];
+    }
+
+    /**
+     * Move this slot's stored session to another slot (legacy
+     * single-session builds stored every login in slot 0's store).
+     * Only when the target slot has no session of its own; the
+     * source store is cleared after the target commit verifies.
+     */
+    public synchronized boolean moveSessionTo(
+            android.content.Context context, int targetAccount) {
+        int target = clampAccount(targetAccount);
+        if (target == account || refreshToken == null || userId == null) {
+            return false;
+        }
+        FlashSupabaseClient other = get(context, target);
+        if (other.hasSessionTokens() || other.hasStoredSession()) {
+            return false;
+        }
+        String access = accessToken;
+        String refresh = refreshToken;
+        String uid = userId;
+        other.saveSession(access, refresh, uid);
+        if (!uid.equals(other.getUserId())) return false;
+        clearSession();
+        return true;
+    }
+
+    /** Existing instance without creating one (push routing, logout). */
+    public static synchronized FlashSupabaseClient peek(int account) {
+        return instances[clampAccount(account)];
     }
 
     /** A valid refresh token alone is a live session: the access token

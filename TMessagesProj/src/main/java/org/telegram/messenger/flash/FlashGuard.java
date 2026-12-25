@@ -56,13 +56,19 @@ final class FlashGuard {
      *  (2026-12-21 channel open); the original screen keeps its state
      *  and the next sync re-renders. */
     static void ui(String where, Runnable r) {
-        AndroidUtilities.runOnUIThread(() -> run(where, r, null));
+        final int account = FlashBridge.currentAccount();
+        AndroidUtilities.runOnUIThread(() -> FlashSupabaseClient
+                .withAccount(account, () -> run(where, r, null)));
     }
 
     /** Delayed retry (login polling etc.) guarded the same way. */
     static void delayed(String where, long delayMs, Runnable r) {
+        // Capture the account: a delayed login poll / dialogs retry
+        // for account A must not run as account B after a switch.
+        final int account = FlashBridge.currentAccount();
         new android.os.Handler(android.os.Looper.getMainLooper())
-                .postDelayed(() -> run(where, r, null), delayMs);
+                .postDelayed(() -> FlashSupabaseClient.withAccount(
+                        account, () -> run(where, r, null)), delayMs);
     }
 
     // ---- null-safety helpers for server JSON (shape drift must degrade

@@ -92,19 +92,75 @@ public final class FlashBridge {
         return value;
     }
 
-    private static String pendingPhone = "";
-    private static String pendingSessionId = "";
-    private static String pendingCode = "";
+    // Multi-account (2026-12-25): login-in-progress and identity
+    // state are PER account slot. They used to be single globals, so
+    // adding a second account overwrote the first account's session
+    // and profile (old slot took the new name/number/photo, kept its
+    // chats). currentAccount() is the slot bound to this thread by
+    // ConnectionsManager / async callbacks, else the selected slot.
+    private static final String[] pendingPhone = {"", "", "", ""};
+    private static final String[] pendingSessionId = {"", "", "", ""};
+    private static final String[] pendingCode = {"", "", "", ""};
     private static String pendingRecoveryEmail = "";
-    private static boolean viewerIsOwner = false;
-    private static String viewerRoleUid = null;
-    static JSONObject selfProfile;
+    private static final boolean[] viewerIsOwner = new boolean[4];
+    private static final String[] viewerRoleUid = new String[4];
+    private static final JSONObject[] selfProfiles = new JSONObject[4];
+
+    static int currentAccount() {
+        int bound = FlashSupabaseClient.contextAccount();
+        return FlashSupabaseClient.clampAccount(bound >= 0 ? bound
+                : currentAccount());
+    }
+
+    static JSONObject selfProfile() {
+        return selfProfiles[currentAccount()];
+    }
+
+    static void setSelfProfile(JSONObject profile) {
+        selfProfiles[currentAccount()] = profile;
+    }
+
+    // Viewer-scoped caches (phone visibility, member roles, history
+    // prefetch, peer/type, read markers) are keyed by chat/user uuid,
+    // which is only safe for ONE viewer: account B must never read
+    // what account A was allowed to see. When the bound account's
+    // uid differs from the uid that filled them, clear them. The
+    // server refills them for the new viewer; identity/bootstrap/
+    // dialogs state above is already per-slot and survives.
+    private static volatile String cacheOwnerUid;
+
+    static void clearForeignCachesIfNeeded() {
+        String me = client().getUserId();
+        if (me == null || me.equals(cacheOwnerUid)) return;
+        synchronized (FlashBridge.class) {
+            if (me.equals(cacheOwnerUid)) return;
+            cacheOwnerUid = me;
+            phoneByUser.clear();
+            phoneFetchedAt.clear();
+            peerCache.clear();
+            chatTypeCache.clear();
+            historyPrefetch.clear();
+            historyPrefetchAt.clear();
+            memberCache.clear();
+            memberChatsLoaded.clear();
+            readMarksVisibleCache.clear();
+            collectibleInfoCache.clear();
+            presenceByUser.clear();
+            FlashStories.clearCachedRows();
+            FlashExtra.invalidateSettingsCache();
+        }
+    }
     // Freeze ban (v46): own freeze status from my_freeze_status(),
     // rendered ONLY through the original restriction surface
     // (TL_user.restricted + restriction_reason) on the self user.
     // No new screen/design; server triggers are the enforcement.
-    static volatile JSONObject selfFreeze;
-    private static volatile long lastFreezeLoadAt;
+    private static final JSONObject[] selfFreezes = new JSONObject[4];
+    private static final long[] lastFreezeLoadAt = new long[4];
+
+    static JSONObject selfFreeze() { return selfFreezes[currentAccount()]; }
+    static void setSelfFreeze(JSONObject freeze) {
+        selfFreezes[currentAccount()] = freeze;
+    }
 
 
     // ---------- multiple usernames (v59), original Username screen ----------
@@ -272,7 +328,7 @@ public final class FlashBridge {
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             collectibleInfoCache.remove(name);
-                            lastSelfProfileFetchAt = 0;
+                            lastSelfProfileFetchAt[currentAccount()] = 0;
                             ensureSelfProfile(null);
                             loadDialogs(null);
                             if (done != null) done.accept(null);
@@ -401,21 +457,21 @@ public final class FlashBridge {
 
     static void loadMyFreeze() {
         long now = System.currentTimeMillis();
-        if (now - lastFreezeLoadAt < 30000) return;
-        lastFreezeLoadAt = now;
+        if (now - lastFreezeLoadAt[currentAccount()] < 30000) return;
+        lastFreezeLoadAt[currentAccount()] = now;
         try {
             client().rpc("my_freeze_status", new JSONObject(),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
-                            selfFreeze = rows.length() > 0
-                                    ? rows.optJSONObject(0) : null;
+                            setSelfFreeze(rows.length() > 0
+                                    ? rows.optJSONObject(0) : null);
                         }
                         @Override public void onError(int code, String msg) {
                             // Background status load: never banner.
-                            lastFreezeLoadAt = 0;
+                            lastFreezeLoadAt[currentAccount()] = 0;
                         }
                     });
-        } catch (Exception ignored) { lastFreezeLoadAt = 0; }
+        } catch (Exception ignored) { lastFreezeLoadAt[currentAccount()] = 0; }
     }
 
     /** Map server freeze codes to original TL errors the existing
@@ -445,16 +501,16 @@ public final class FlashBridge {
     static boolean viewerIsOwner() {
         String me = client().getUserId();
         if (me == null) return false;
-        if (me.equals(viewerRoleUid)) return viewerIsOwner;
-        if (selfProfile != null && me.equals(selfProfile.optString("id"))) {
-            rememberViewerRole(selfProfile);
-            return viewerIsOwner;
+        if (me.equals(viewerRoleUid[currentAccount()])) return viewerIsOwner[currentAccount()];
+        if (selfProfile() != null && me.equals(selfProfile().optString("id"))) {
+            rememberViewerRole(selfProfile());
+            return viewerIsOwner[currentAccount()];
         }
         // Cold start before any profile load: per-uid cache only, so an
         // account switch can never inherit the previous owner's pencil.
-        viewerIsOwner = idMapBool("role_owner_" + me, false);
-        viewerRoleUid = me;
-        return viewerIsOwner;
+        viewerIsOwner[currentAccount()] = idMapBool("role_owner_" + me, false);
+        viewerRoleUid[currentAccount()] = me;
+        return viewerIsOwner[currentAccount()];
     }
 
     /** Server-verified Premium (or owner) for download parallelism:
@@ -465,7 +521,7 @@ public final class FlashBridge {
         if (viewerIsOwner()) return true;
         String me = client().getUserId();
         if (me == null) return false;
-        JSONObject profile = selfProfile;
+        JSONObject profile = selfProfile();
         if (profile != null && me.equals(profile.optString("id"))
                 && profile.has("is_premium")) {
             boolean premium = profile.optBoolean("is_premium", false);
@@ -488,40 +544,40 @@ public final class FlashBridge {
         // select, RPC summary) must never replace the full self
         // profile. Absent key = unknown, keep the known value; an
         // explicit JSON null is a real removal and is respected.
-        // Without this merge one partial row poisoned selfProfile,
+        // Without this merge one partial row poisoned selfProfile(),
         // ensureSelfProfile then never refetched (non-null), and
         // startupSync overwrote the cached self user without a
         // username/photo/badges: "@username disappears by itself".
-        if (selfProfile != null
-                && me.equals(selfProfile.optString("id"))) {
+        if (selfProfile() != null
+                && me.equals(selfProfile().optString("id"))) {
             try {
                 JSONArray newNames = profile.optJSONArray("usernames");
                 if (newNames == null) {
                     newNames = profile.optJSONArray("premium_usernames");
                 }
-                JSONArray oldNames = selfProfile.optJSONArray("usernames");
+                JSONArray oldNames = selfProfile().optJSONArray("usernames");
                 if (oldNames == null) {
-                    oldNames = selfProfile.optJSONArray("premium_usernames");
+                    oldNames = selfProfile().optJSONArray("premium_usernames");
                 }
                 if ((newNames == null || newNames.length() == 0)
                         && oldNames != null && oldNames.length() > 0) {
                     profile.put("usernames", oldNames);
                 }
-                java.util.Iterator<String> keys = selfProfile.keys();
+                java.util.Iterator<String> keys = selfProfile().keys();
                 while (keys.hasNext()) {
                     String key = keys.next();
                     if (!profile.has(key)) {
-                        profile.put(key, selfProfile.opt(key));
+                        profile.put(key, selfProfile().opt(key));
                     }
                 }
             } catch (Exception ignored) {}
         }
-        selfProfile = profile;
-        viewerIsOwner = "owner".equals(profile.optString("role"));
-        viewerRoleUid = me;
+        setSelfProfile( profile);
+        viewerIsOwner[currentAccount()] = "owner".equals(profile.optString("role"));
+        viewerRoleUid[currentAccount()] = me;
         try {
             SharedPreferences.Editor editor = idMap().edit()
-                    .putBoolean("role_owner_" + me, viewerIsOwner);
+                    .putBoolean("role_owner_" + me, viewerIsOwner[currentAccount()]);
             if (profile.has("is_premium")) {
                 boolean premium = profile.optBoolean("is_premium", false);
                 String until = profile.optString("premium_until", "");
@@ -548,8 +604,8 @@ public final class FlashBridge {
     static JSONObject cachedSelfProfile() {
         String me = client().getUserId();
         if (me == null) return null;
-        if (selfProfile != null && me.equals(selfProfile.optString("id"))) {
-            return selfProfile;
+        if (selfProfile() != null && me.equals(selfProfile().optString("id"))) {
+            return selfProfile();
         }
         try {
             String json = idMapString("self_profile_" + me);
@@ -562,7 +618,7 @@ public final class FlashBridge {
     }
 
     /** Load the signed-in profile once if role is still unknown. */
-    private static volatile long lastSelfProfileFetchAt;
+    private static final long[] lastSelfProfileFetchAt = new long[4];
 
     static void ensureSelfProfile(Runnable done) {
         String me = client().getUserId();
@@ -572,23 +628,23 @@ public final class FlashBridge {
         // grant (verified/official/Premium/username) reaches the own
         // profile without a relogin. Explicit null username is a
         // complete answer and is not refetched in a loop.
-        JSONArray knownNames = selfProfile == null ? null
-                : selfProfile.optJSONArray("usernames");
-        if (knownNames == null && selfProfile != null) {
-            knownNames = selfProfile.optJSONArray("premium_usernames");
+        JSONArray knownNames = selfProfile() == null ? null
+                : selfProfile().optJSONArray("usernames");
+        if (knownNames == null && selfProfile() != null) {
+            knownNames = selfProfile().optJSONArray("premium_usernames");
         }
-        boolean complete = selfProfile != null
-                && me != null && me.equals(selfProfile.optString("id"))
-                && selfProfile.has("username")
-                && (selfProfile.isNull("username")
+        boolean complete = selfProfile() != null
+                && me != null && me.equals(selfProfile().optString("id"))
+                && selfProfile().has("username")
+                && (selfProfile().isNull("username")
                     || (knownNames != null && knownNames.length() > 0));
         boolean fresh = System.currentTimeMillis()
-                - lastSelfProfileFetchAt < 60_000;
+                - lastSelfProfileFetchAt[currentAccount()] < 60_000;
         if (me == null || (complete && fresh)) {
             if (done != null) done.run();
             return;
         }
-        lastSelfProfileFetchAt = System.currentTimeMillis();
+        lastSelfProfileFetchAt[currentAccount()] = System.currentTimeMillis();
         client().select("profiles", "id=eq." + me + "&select=" + PROFILE_SELECT,
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
@@ -605,11 +661,11 @@ public final class FlashBridge {
                                 if (self.id != 0) {
                                     UserConfig config = UserConfig
                                             .getInstance(
-                                                    UserConfig.selectedAccount);
+                                                    currentAccount());
                                     config.setCurrentUser(self);
                                     config.saveConfig(true);
                                     MessagesController.getInstance(
-                                            UserConfig.selectedAccount)
+                                            currentAccount())
                                             .putUser(self, true);
                                 }
                             } catch (Throwable e) {
@@ -626,7 +682,11 @@ public final class FlashBridge {
                     }
                 });
     }
-    static String selfPhone = "";
+    static String selfPhone() {
+        String me = client().getUserId();
+        String phone = me == null ? null : phoneByUser.get(me);
+        return phone == null ? "" : phone;
+    }
     private static String profileLinkBase = "https://flash.deltadev.me/";
     // Min-version / forced update (Admin: admin_set_min_version_v2, v24).
     static volatile int minAppVersionCode = 0;
@@ -695,9 +755,17 @@ public final class FlashBridge {
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final Map<String, Long> historyPrefetchAt =
             new java.util.concurrent.ConcurrentHashMap<>();
-    static volatile JSONObject giftsHomeCache;
-    static volatile JSONObject bootstrapCache;
-    private static volatile boolean bootstrapLoaded;
+    private static final JSONObject[] giftsHomeCaches = new JSONObject[4];
+    private static final JSONObject[] bootstrapCaches = new JSONObject[4];
+    private static final boolean[] bootstrapLoaded = new boolean[4];
+
+    static JSONObject bootstrapCache() {
+        return bootstrapCaches[currentAccount()];
+    }
+
+    static JSONObject giftsHomeCache() {
+        return giftsHomeCaches[currentAccount()];
+    }
     private static final Set<String> suppressedScheduledIds =
             java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     // Tombstones (v50): message uuids known deleted for me / for
@@ -954,7 +1022,7 @@ public final class FlashBridge {
                 }
                 prefs.edit().putInt("heal_attempts_v1", attempts + 1).commit();
                 MessagesStorage.getInstance(
-                        UserConfig.clampAccount(UserConfig.selectedAccount))
+                        UserConfig.clampAccount(currentAccount()))
                         .flashResetMessageIdentityCache(() -> {
                             SharedPreferences.Editor editor = prefs.edit();
                             if (needLabels) editor.putBoolean("heal_labels_v2", true);
@@ -1090,7 +1158,7 @@ public final class FlashBridge {
         int pts = 1;
         try {
             pts = Math.max(1, MessagesStorage.getInstance(
-                    UserConfig.selectedAccount)
+                    currentAccount())
                     .getChannelPtsSync(channelId));
         } catch (Throwable ignored) {}
         channelPtsById.put(channelId, pts);
@@ -1119,7 +1187,7 @@ public final class FlashBridge {
         int lastPts;
         try {
             lastPts = MessagesStorage.getInstance(
-                    UserConfig.selectedAccount).getLastPtsValue();
+                    currentAccount()).getLastPtsValue();
         } catch (Throwable e) {
             lastPts = 1;
         }
@@ -1197,7 +1265,7 @@ public final class FlashBridge {
                 // processUpdates, so lastPts/channelPts are read at
                 // apply time, not at enqueue time.
                 normalizeUpdatePts(updates);
-                MessagesController.getInstance(UserConfig.selectedAccount)
+                MessagesController.getInstance(currentAccount())
                         .processUpdates(updates, false);
             } catch (Exception e) {
                 FileLog.e(e);
@@ -1206,7 +1274,11 @@ public final class FlashBridge {
     }
 
     private static void AndroidUtilitiesRun(Runnable r) {
-        org.telegram.messenger.AndroidUtilities.runOnUIThread(r);
+        // Capture the account NOW: a UI post for account A landing
+        // after the user switched to B must still apply to A.
+        final int account = currentAccount();
+        org.telegram.messenger.AndroidUtilities.runOnUIThread(
+                () -> FlashSupabaseClient.withAccount(account, r));
     }
 
     /** Original SendMessageAction shapes by TL class name (typing,
@@ -1612,7 +1684,7 @@ public final class FlashBridge {
                 if (!senderKnown) {
                     try {
                         senderKnown = MessagesController.getInstance(
-                                UserConfig.selectedAccount)
+                                currentAccount())
                                 .getUser(longId(sender)) != null
                                 && (memberChatsLoaded.contains(chatUuid)
                                         || "direct".equals(type));
@@ -1898,7 +1970,7 @@ public final class FlashBridge {
                         try {
                             org.telegram.messenger.MessagesController mc =
                                     org.telegram.messenger.MessagesController
-                                            .getInstance(UserConfig.selectedAccount);
+                                            .getInstance(currentAccount());
                             TLRPC.UserFull full = mc.getUserFull(
                                     directPeer.user_id);
                             if (full != null) {
@@ -1919,7 +1991,7 @@ public final class FlashBridge {
                                                 && by.equals(peerUuid)));
                                 AndroidUtilitiesRun(() ->
                                         org.telegram.messenger.NotificationCenter
-                                                .getInstance(UserConfig.selectedAccount)
+                                                .getInstance(currentAccount())
                                                 .postNotificationName(
                                                         org.telegram.messenger.NotificationCenter.userInfoDidLoad,
                                                         directPeer.user_id, full));
@@ -1966,7 +2038,7 @@ public final class FlashBridge {
                         org.telegram.messenger.MessagesController mc =
                                 org.telegram.messenger.MessagesController
                                         .getInstance(
-                                                UserConfig.selectedAccount);
+                                                currentAccount());
                         TLRPC.ChatFull full = mc.getChatFull(chat.id);
                         if (full != null) {
                             FlashChats.applyAvailableReactions(full,
@@ -1981,8 +2053,7 @@ public final class FlashBridge {
                                     org.telegram.messenger
                                             .NotificationCenter
                                             .getInstance(
-                                                    UserConfig
-                                                            .selectedAccount)
+                                                    currentAccount())
                                             .postNotificationName(
                                                     org.telegram.messenger
                                                             .NotificationCenter
@@ -2002,7 +2073,7 @@ public final class FlashBridge {
                     AndroidUtilitiesRun(() -> {
                         try {
                             org.telegram.messenger.ChatThemeController
-                                    .getInstance(UserConfig.selectedAccount)
+                                    .getInstance(currentAccount())
                                     .setDialogTheme(dialogId, theme, false);
                         } catch (Exception e) { FileLog.e(e); }
                     });
@@ -2089,7 +2160,7 @@ public final class FlashBridge {
                 // Admin freeze/unfreeze (v50 publication): refresh own
                 // restriction status + dialogs live instead of waiting
                 // for the next send to fail.
-                lastFreezeLoadAt = 0;
+                lastFreezeLoadAt[currentAccount()] = 0;
                 loadMyFreeze();
                 loadDialogs(null);
             } else if ("app_config".equals(table)
@@ -2114,7 +2185,7 @@ public final class FlashBridge {
                 // usernames: refetch + apply the self profile now so
                 // Usernames order/profile/search update realtime,
                 // no relogin or manual action.
-                lastSelfProfileFetchAt = 0;
+                lastSelfProfileFetchAt[currentAccount()] = 0;
                 ensureSelfProfile(null);
                 loadDialogs(null);
             } else if ("saved_music".equals(table)) {
@@ -2124,7 +2195,7 @@ public final class FlashBridge {
                 try {
                     org.telegram.messenger.NotificationCenter
                             .getInstance(org.telegram.messenger
-                                    .UserConfig.selectedAccount)
+                                    .currentAccount())
                             .postNotificationName(
                                     org.telegram.messenger
                                             .NotificationCenter
@@ -2267,8 +2338,7 @@ public final class FlashBridge {
                                         org.telegram.messenger
                                                 .MessagesController
                                                 .getInstance(
-                                                        UserConfig
-                                                                .selectedAccount);
+                                                        currentAccount());
                                 TLRPC.UserFull full =
                                         mc.getUserFull(dialogId);
                                 if (full == null) return;
@@ -2281,8 +2351,7 @@ public final class FlashBridge {
                                 AndroidUtilitiesRun(() ->
                                         org.telegram.messenger
                                                 .NotificationCenter
-                                                .getInstance(UserConfig
-                                                        .selectedAccount)
+                                                .getInstance(currentAccount())
                                                 .postNotificationName(
                                                         org.telegram
                                                                 .messenger
@@ -2381,7 +2450,13 @@ public final class FlashBridge {
     }
 
     static FlashSupabaseClient client() {
-        return FlashSupabaseClient.get(ApplicationLoader.applicationContext);
+        return FlashSupabaseClient.get(
+                ApplicationLoader.applicationContext, currentAccount());
+    }
+
+    static FlashSupabaseClient clientFor(int account) {
+        return FlashSupabaseClient.get(
+                ApplicationLoader.applicationContext, account);
     }
 
     private static volatile SharedPreferences idMapPrefs;
@@ -2765,19 +2840,19 @@ public final class FlashBridge {
                 TLRPC.TL_updateShortSentMessage shortRes =
                         (TLRPC.TL_updateShortSentMessage) res;
                 shortRes.pts = MessagesStorage.getInstance(
-                        UserConfig.selectedAccount).getLastPtsValue();
+                        currentAccount()).getLastPtsValue();
                 shortRes.pts_count = 0;
             } else if (res instanceof TLRPC.TL_messages_affectedMessages) {
                 TLRPC.TL_messages_affectedMessages affected =
                         (TLRPC.TL_messages_affectedMessages) res;
                 affected.pts = MessagesStorage.getInstance(
-                        UserConfig.selectedAccount).getLastPtsValue();
+                        currentAccount()).getLastPtsValue();
                 affected.pts_count = 0;
             } else if (res instanceof TLRPC.TL_messages_affectedHistory) {
                 TLRPC.TL_messages_affectedHistory affected =
                         (TLRPC.TL_messages_affectedHistory) res;
                 affected.pts = MessagesStorage.getInstance(
-                        UserConfig.selectedAccount).getLastPtsValue();
+                        currentAccount()).getLastPtsValue();
                 affected.pts_count = 0;
             }
         } catch (Throwable ignored) {}
@@ -2839,8 +2914,7 @@ public final class FlashBridge {
         };
     }
 
-    private static volatile boolean selfRestoreInFlight;
-    private static volatile long lastStartupSyncAt;
+    private static final long[] lastStartupSyncAt = new long[4];
 
     /** True when a Flash session exists in its own store. Never throws:
      *  a decrypt/keystore hiccup reads as "no session" for routing only,
@@ -2876,9 +2950,16 @@ public final class FlashBridge {
      *  re-login; an account blob whose session is gone must be able
      *  to verify again into the same slot (no data loss). */
     public static boolean hasLiveSessionFor(long tlUserId) {
+        return hasLiveSessionFor(currentAccount(), tlUserId);
+    }
+
+    public static boolean hasLiveSessionFor(int account, long tlUserId) {
         try {
-            String me = client().getUserId();
-            return tlUserId != 0 && me != null && hasSession()
+            FlashSupabaseClient slotClient = clientFor(account);
+            String me = slotClient.getUserId();
+            return tlUserId != 0 && me != null
+                    && (slotClient.isLoggedIn()
+                            || slotClient.hasSessionTokens())
                     && longId(me) == tlUserId;
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
@@ -2912,34 +2993,72 @@ public final class FlashBridge {
      * Returns true when the account should open signed-in.
      */
     public static boolean restoreSessionOnColdStart() {
+        // Restore EVERY signed-in slot (badges/realtime/push need all
+        // accounts alive, like original Telegram), then answer for
+        // the selected slot LaunchActivity is routing on.
+        migrateLegacySessionIfNeeded();
+        boolean selectedRestored = false;
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            final int slot = a;
+            final boolean[] restored = {false};
+            FlashSupabaseClient.withAccount(slot,
+                    () -> restored[0] = restoreSlotOnColdStart(slot));
+            if (slot == UserConfig.selectedAccount) {
+                selectedRestored = restored[0];
+            }
+        }
+        return selectedRestored;
+    }
+
+    /** Legacy single-session builds kept the only session in slot
+     *  0's store even when it belonged to another slot's saved
+     *  account. Move it home once; never overwrite a slot that
+     *  already has its own session. */
+    private static void migrateLegacySessionIfNeeded() {
         try {
-            if (!hasSession()) return false;
-            UserConfig config = UserConfig.getInstance(UserConfig.selectedAccount);
-            if (config.getCurrentUser() == null
-                    && client().getUserId() == null) {
-                // Session tokens exist but identity is still being
-                // recovered and the selected slot has no saved user:
-                // adopt the slot that DOES hold the account instead
-                // of landing on Welcome beside it. LaunchActivity
-                // re-reads selectedAccount after restore.
-                for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                    UserConfig slot = UserConfig.getInstance(a);
-                    if (slot.getCurrentUser() != null) {
-                        UserConfig.selectedAccount = a;
-                        UserConfig.getInstance(0).saveConfig(false);
-                        config = slot;
-                        break;
-                    }
+            FlashSupabaseClient legacy = clientFor(0);
+            String uid = legacy.getUserId();
+            if (uid == null) return;
+            TLRPC.User slot0 = UserConfig.getInstance(0).getCurrentUser();
+            if (slot0 != null && slot0.id == longId(uid)) return;
+            for (int a = 1; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                TLRPC.User saved = UserConfig.getInstance(a)
+                        .getCurrentUser();
+                if (saved != null && saved.id == longId(uid)) {
+                    legacy.moveSessionTo(
+                            ApplicationLoader.applicationContext, a);
+                    return;
                 }
             }
-            if (config.getCurrentUser() == null) {
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
+    }
+
+    private static boolean restoreSlotOnColdStart(int account) {
+        try {
+            if (!hasSession()) return false;
+            UserConfig config = UserConfig.getInstance(account);
+            String me = client().getUserId();
+            TLRPC.User saved = config.getCurrentUser();
+            if (saved != null && me != null && saved.id != longId(me)) {
+                // Contaminated slot from the single-session builds:
+                // the saved identity is another account's. Never
+                // keep painting it; rebuild from THIS slot's own
+                // session and let the authoritative dialogs sync
+                // reconcile the chat list to this account.
+                config.setCurrentUser(null);
+                saved = null;
+            }
+            if (saved == null) {
                 JSONObject cached = cachedSelfProfile();
                 TLRPC.TL_user self = toUser(cached, true);
                 if (self.id == 0) return false;
                 config.setCurrentUser(self);
                 config.saveConfig(true);
                 try {
-                    MessagesController.getInstance(UserConfig.selectedAccount)
+                    MessagesController.getInstance(account)
                             .putUser(self, true);
                 } catch (Throwable e) {
                     if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
@@ -2953,6 +3072,16 @@ public final class FlashBridge {
             FileLog.e(e);
             return false;
         }
+    }
+
+    /** Original account switch: the newly selected account resyncs
+     *  behind its cached list; other accounts keep their sessions,
+     *  realtime sockets and badges untouched. */
+    public static void onAccountSwitched(int account) {
+        FlashSupabaseClient.withAccount(account, () -> {
+            clearForeignCachesIfNeeded();
+            startupSync();
+        });
     }
 
     /**
@@ -2979,7 +3108,7 @@ public final class FlashBridge {
             // cold start on low-end devices. Within 15 s only
             // refresh connection evidence + realtime (idempotent)
             // and keep cached dialogs/photos on screen untouched.
-            if (now - lastStartupSyncAt < 15_000) {
+            if (now - lastStartupSyncAt[currentAccount()] < 15_000) {
                 FlashConnection.refresh();
                 try { startRealtime(); } catch (Throwable e) {
                     if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
@@ -2987,7 +3116,7 @@ public final class FlashBridge {
                 }
                 return;
             }
-            lastStartupSyncAt = now;
+            lastStartupSyncAt[currentAccount()] = now;
             try { FlashSessions.registerOnForeground(); } catch (Throwable ignored) {}
             applyLinkPrefix();
             loadAppConfig(null);
@@ -3017,25 +3146,25 @@ public final class FlashBridge {
     // bootstrapCache (declared with the prefetch caches above) holds
     // the last flash_bootstrap payload for screens to consume
     // without their own startup round trip.
-    private static volatile boolean bootstrapInFlight;
+    private static final boolean[] bootstrapInFlight = new boolean[4];
 
     private static void bootstrapSync() {
         synchronized (FlashBridge.class) {
-            if (bootstrapInFlight) return;
-            bootstrapInFlight = true;
+            if (bootstrapInFlight[currentAccount()]) return;
+            bootstrapInFlight[currentAccount()] = true;
             // This IS the one cold-start bootstrap: loadDialogs must
             // not fire a second one (gifts arrive via the prefetch
             // in processDialogsRows instead of p_include_gifts).
-            bootstrapLoaded = true;
-            if (dialogsLoadInFlight) {
-                dialogsLoadPending = true;
+            bootstrapLoaded[currentAccount()] = true;
+            if (dialogsLoadInFlight[currentAccount()]) {
+                dialogsLoadPending[currentAccount()] = true;
             } else {
-                dialogsLoadInFlight = true;
+                dialogsLoadInFlight[currentAccount()] = true;
             }
         }
         FlashGuard.delayed("bootstrap-watchdog", 15_000, () -> {
-            if (bootstrapInFlight) {
-                bootstrapInFlight = false;
+            if (bootstrapInFlight[currentAccount()]) {
+                bootstrapInFlight[currentAccount()] = false;
                 finishDialogsLoad();
             }
         });
@@ -3044,7 +3173,7 @@ public final class FlashBridge {
                     new JSONObject().put("p_include_gifts", false),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
-                            bootstrapInFlight = false;
+                            bootstrapInFlight[currentAccount()] = false;
                             try {
                                 JSONObject boot = rows != null && rows.length() > 0
                                         ? rows.optJSONObject(0) : null;
@@ -3052,7 +3181,7 @@ public final class FlashBridge {
                                     onDialogsLoadError(null);
                                     return;
                                 }
-                                bootstrapCache = boot;
+                                bootstrapCaches[currentAccount()] = boot;
                                 // Seed the settings cache from the
                                 // bootstrap row: settings/profile
                                 // screens then paint without their
@@ -3065,23 +3194,23 @@ public final class FlashBridge {
                                     TLRPC.TL_user self = toUser(me, true);
                                     if (self.id != 0) {
                                         UserConfig config = UserConfig.getInstance(
-                                                UserConfig.selectedAccount);
+                                                currentAccount());
                                         config.setCurrentUser(self);
                                         config.saveConfig(true);
                                         MessagesController.getInstance(
-                                                UserConfig.selectedAccount)
+                                                currentAccount())
                                                 .putUser(self, true);
                                     }
                                 }
                                 Object freeze = boot.opt("freeze");
                                 if (freeze instanceof JSONArray) {
                                     JSONArray f = (JSONArray) freeze;
-                                    selfFreeze = f.length() > 0
-                                            ? f.optJSONObject(0) : null;
-                                    lastFreezeLoadAt = System.currentTimeMillis();
+                                    setSelfFreeze(f.length() > 0
+                                            ? f.optJSONObject(0) : null);
+                                    lastFreezeLoadAt[currentAccount()] = System.currentTimeMillis();
                                 } else if (freeze instanceof JSONObject) {
-                                    selfFreeze = (JSONObject) freeze;
-                                    lastFreezeLoadAt = System.currentTimeMillis();
+                                    setSelfFreeze((JSONObject) freeze);
+                                    lastFreezeLoadAt[currentAccount()] = System.currentTimeMillis();
                                 }
                                 JSONArray dialogs = boot.optJSONArray("dialogs");
                                 if (dialogs != null) {
@@ -3105,7 +3234,7 @@ public final class FlashBridge {
                             }
                         }
                         @Override public void onError(int code, String msg) {
-                            bootstrapInFlight = false;
+                            bootstrapInFlight[currentAccount()] = false;
                             // Server without v51+ or transient failure:
                             // old chain once, cached list stays up.
                             FileLog.e("flash_bootstrap failed " + code
@@ -3116,7 +3245,7 @@ public final class FlashBridge {
                         }
                     });
         } catch (Exception e) {
-            bootstrapInFlight = false;
+            bootstrapInFlight[currentAccount()] = false;
             finishDialogsLoad();
             FileLog.e(e);
         }
@@ -3134,6 +3263,19 @@ public final class FlashBridge {
 
     /** Returns true always: every TL request is handled here or fails closed. */
     public static boolean handle(TLObject object, RequestDelegate rawCb) {
+        return handle(object, rawCb, currentAccount());
+    }
+
+    public static boolean handle(TLObject object, RequestDelegate rawCb,
+                                 int account) {
+        final boolean[] handled = {true};
+        FlashSupabaseClient.withAccount(account,
+                () -> handled[0] = handleBound(object, rawCb));
+        return handled[0];
+    }
+
+    private static boolean handleBound(TLObject object,
+                                       RequestDelegate rawCb) {
         final RequestDelegate cb = once(rawCb, object);
         if (object == null) {
             errSilent(cb, "FLASH_ERROR");
@@ -3141,6 +3283,7 @@ public final class FlashBridge {
         }
         try {
             FlashConnection.refresh();
+            clearForeignCachesIfNeeded();
             healIdentityCache(false);
             restoreSelfUserIfNeeded(object);
         } catch (Throwable e) {
@@ -3149,7 +3292,7 @@ public final class FlashBridge {
         }
         try {
             if (object instanceof TLRPC.TL_auth_sendCode) {
-                pendingPhone = ((TLRPC.TL_auth_sendCode) object).phone_number;
+                pendingPhone[currentAccount()] = ((TLRPC.TL_auth_sendCode) object).phone_number;
                 startPhoneVerification(cb);
             } else if (object instanceof TLRPC.TL_auth_signIn) {
                 TLRPC.TL_auth_signIn req = (TLRPC.TL_auth_signIn) object;
@@ -3164,10 +3307,21 @@ public final class FlashBridge {
                 if (me != null) {
                     idMap().edit().remove("role_owner_" + me).apply();
                 }
-                viewerIsOwner = false;
-                viewerRoleUid = null;
-                selfProfile = null;
-                FlashRealtimeTransport.stop();
+                // Logout ends THIS slot only: its session, socket,
+                // push token and identity caches. Other accounts
+                // stay signed in (original Telegram behaviour); the
+                // server account itself is never deleted here.
+                viewerIsOwner[currentAccount()] = false;
+                viewerRoleUid[currentAccount()] = null;
+                setSelfProfile(null);
+                setSelfFreeze(null);
+                bootstrapCaches[currentAccount()] = null;
+                giftsHomeCaches[currentAccount()] = null;
+                bootstrapLoaded[currentAccount()] = false;
+                if (me != null && me.equals(cacheOwnerUid)) {
+                    cacheOwnerUid = null;
+                }
+                FlashRealtimeTransport.stop(currentAccount());
                 new FlashAuth(client()).signOut();
                 ok(cb, new TLRPC.TL_auth_loggedOut());
             } else if (object instanceof TLRPC.TL_messages_getDialogs) {
@@ -3687,7 +3841,7 @@ public final class FlashBridge {
     private static void startPhoneVerification(RequestDelegate cb, int attempt) {
         try {
             client().rpcAnon("start_phone_verification",
-                    new JSONObject().put("p_phone", pendingPhone),
+                    new JSONObject().put("p_phone", pendingPhone[currentAccount()]),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             JSONObject r = rows.length() > 0 ? rows.optJSONObject(0) : null;
@@ -3702,8 +3856,8 @@ public final class FlashBridge {
                                 }
                                 return;
                             }
-                            pendingSessionId = r.optString("session_id", "");
-                            pendingCode = r.optString("code", "");
+                            pendingSessionId[currentAccount()] = r.optString("session_id", "");
+                            pendingCode[currentAccount()] = r.optString("code", "");
                             String bot = r.optString("bot_username", "");
                             // Verification bot lives on ORIGINAL Telegram:
                             // pin the intent to its package so Android
@@ -3713,7 +3867,7 @@ public final class FlashBridge {
                             // plain https intent (browser/chooser then).
                             // Polling below is untouched either way.
                             String botUrl = "https://t.me/" + bot
-                                    + "?start=" + pendingCode;
+                                    + "?start=" + pendingCode[currentAccount()];
                             boolean opened = false;
                             try {
                                 android.content.Intent intent = new android.content.Intent(
@@ -3752,7 +3906,7 @@ public final class FlashBridge {
                                 }
                             }
                             TLRPC.TL_auth_sentCode res = new TLRPC.TL_auth_sentCode();
-                            res.phone_code_hash = pendingSessionId;
+                            res.phone_code_hash = pendingSessionId[currentAccount()];
                             // Bot verification, NOT SMS: original code screen
                             // auto-completes behind itself once the bot
                             // session is verified (pollBotVerification).
@@ -3762,7 +3916,7 @@ public final class FlashBridge {
                             res.type = type;
                             res.timeout = 60;
                             ok(cb, res);
-                            pollBotVerification(pendingSessionId, pendingCode, 0);
+                            pollBotVerification(pendingSessionId[currentAccount()], pendingCode[currentAccount()], 0);
                         }
                         @Override public void onError(int code, String msg) {
                             retryStartPhoneVerification(cb, attempt);
@@ -3784,14 +3938,14 @@ public final class FlashBridge {
 
     /** Poll until the bot verification lands, then exchange for a session. */
     private static void claimPhoneVerification(String typedCode, RequestDelegate cb, int attempt) {
-        if (pendingSessionId.isEmpty() || typedCode == null
-                || !typedCode.equals(pendingCode)) {
+        if (pendingSessionId[currentAccount()].isEmpty() || typedCode == null
+                || !typedCode.equals(pendingCode[currentAccount()])) {
             err(cb, 400, "PHONE_CODE_INVALID");
             return;
         }
         try {
             client().rpcAnon("check_phone_verification",
-                    new JSONObject().put("p_session", pendingSessionId),
+                    new JSONObject().put("p_session", pendingSessionId[currentAccount()]),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             JSONObject r = rows.length() > 0 ? rows.optJSONObject(0) : null;
@@ -3826,8 +3980,8 @@ public final class FlashBridge {
     private static void exchangePhoneSession(RequestDelegate cb, int attempt) {
         try {
             JSONObject body = new JSONObject()
-                    .put("session_id", pendingSessionId)
-                    .put("code", pendingCode);
+                    .put("session_id", pendingSessionId[currentAccount()])
+                    .put("code", pendingCode[currentAccount()]);
             client().request("POST", FlashServerConfig.FUNCTIONS_URL + "/phone-login",
                     body, false, new FlashSupabaseClient.Callback<JSONObject>() {
                         @Override public void onSuccess(JSONObject json) {
@@ -3869,6 +4023,13 @@ public final class FlashBridge {
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject profile = rows.length() > 0 ? rows.optJSONObject(0) : null;
+                        // Fresh login into THIS slot only: drop any
+                        // previous identity caches for the slot and
+                        // force its own bootstrap/dialogs sync. Other
+                        // accounts' sessions/chats are untouched.
+                        bootstrapLoaded[currentAccount()] = false;
+                        bootstrapCaches[currentAccount()] = null;
+                        clearForeignCachesIfNeeded();
                         rememberViewerRole(profile);
                         try { FlashPush.registerCurrent(); } catch (Exception e) { FileLog.e(e); }
                         try { FlashSessions.registerAfterLogin(); } catch (Exception e) { FileLog.e(e); }
@@ -3927,8 +4088,9 @@ public final class FlashBridge {
             while (base.endsWith("/")) {
                 base = base.substring(0, base.length() - 1);
             }
-            MessagesController.getInstance(UserConfig.selectedAccount)
-                    .linkPrefix = base;
+            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                MessagesController.getInstance(a).linkPrefix = base;
+            }
         } catch (Exception ignored) {}
     }
 
@@ -3982,20 +4144,18 @@ public final class FlashBridge {
                 .getSharedPreferences("flash_profile", Context.MODE_PRIVATE);
         String local = prefs.getString("phone_" + uid, "");
         if (local != null && !local.isEmpty()) {
-            selfPhone = local;
             if (uid != null) phoneByUser.put(uid, local);
         }
         Runnable finish = () -> {
             if (done != null) done.run();
         };
         try {
-            if (pendingPhone != null && !pendingPhone.isEmpty()) {
-                String digits = pendingPhone.replaceAll("[^0-9]", "");
+            if (pendingPhone[currentAccount()] != null && !pendingPhone[currentAccount()].isEmpty()) {
+                String digits = pendingPhone[currentAccount()].replaceAll("[^0-9]", "");
                 client().rpc("set_my_phone_from_login",
                         new JSONObject().put("p_phone", digits),
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
-                                selfPhone = digits;
                                 if (uid != null) {
                                     phoneByUser.put(uid, digits);
                                     prefs.edit().putString("phone_" + uid, digits).apply();
@@ -4022,7 +4182,6 @@ public final class FlashBridge {
                         String phone = rows.length() > 0
                                 ? String.valueOf(rows.opt(0)).replace("\"", "") : "";
                         if (!phone.isEmpty() && !"null".equals(phone)) {
-                            selfPhone = phone;
                             if (uid != null) {
                                 phoneByUser.put(uid, phone);
                                 prefs.edit().putString("phone_" + uid, phone).apply();
@@ -4036,8 +4195,8 @@ public final class FlashBridge {
 
     private static final Map<String, long[]> presenceGateCache =
             new java.util.concurrent.ConcurrentHashMap<>();
-    private static volatile boolean presenceOnline;
-    private static volatile long presenceBeatAt;
+    private static final boolean[] presenceOnline = new boolean[4];
+    private static final long[] presenceBeatAt = new long[4];
 
     /** Presence truth: heartbeat RPC (v48) stamps user_presence AND
      *  profiles.last_seen_at server-side; before, only user_presence
@@ -4047,8 +4206,8 @@ public final class FlashBridge {
     static void setPresence(boolean online) {
         String uid = client().getUserId();
         if (uid == null) return;
-        presenceOnline = online;
-        presenceBeatAt = System.currentTimeMillis();
+        presenceOnline[currentAccount()] = online;
+        presenceBeatAt[currentAccount()] = System.currentTimeMillis();
         try {
             client().rpc("flash_presence_heartbeat",
                     new JSONObject().put("p_online", online),
@@ -4086,8 +4245,9 @@ public final class FlashBridge {
     static void presenceHeartbeatTick() {
         // 45 s beat vs 150 s server expiry: one missed beat (network
         // blip) no longer flips the user offline for peers.
-        if (presenceOnline
-                && System.currentTimeMillis() - presenceBeatAt > 45_000) {
+        if (presenceOnline[currentAccount()]
+                && System.currentTimeMillis()
+                        - presenceBeatAt[currentAccount()] > 45_000) {
             setPresence(true);
         }
     }
@@ -4215,7 +4375,7 @@ public final class FlashBridge {
             user.photo = new TLRPC.TL_userProfilePhotoEmpty();
             user.status = new TLRPC.TL_userStatusOffline();
             user.access_hash = user.id;
-            if (self && selfPhone != null && !selfPhone.isEmpty()) user.phone = selfPhone;
+            if (self && !selfPhone().isEmpty()) user.phone = selfPhone();
             applyUserFlags(user);
             return user;
         }
@@ -4351,7 +4511,7 @@ public final class FlashBridge {
         user.access_hash = user.id;
         user.photo = FlashFiles.userPhoto(profile.optString("avatar_url", null), uid);
         String phone = phoneByUser.get(uid);
-        if (self && (phone == null || phone.isEmpty())) phone = selfPhone;
+        if (self && (phone == null || phone.isEmpty())) phone = selfPhone();
         if (phone != null && !phone.isEmpty()) user.phone = phone;
         user.color = peerColor(profile, "color_index", "background_emoji_id",
                 "name");
@@ -4389,8 +4549,8 @@ public final class FlashBridge {
                 user.status = new TLRPC.TL_userStatusRecently();
             }
         }
-        if (self && selfFreeze != null) {
-            JSONObject account = selfFreeze.optJSONObject("account");
+        if (self && selfFreeze() != null) {
+            JSONObject account = selfFreeze().optJSONObject("account");
             if (account != null && account.optBoolean("active")) {
                 user.restricted = true;
                 TLRPC.RestrictionReason reason =
@@ -4471,7 +4631,7 @@ public final class FlashBridge {
             TLRPC.User cached = null;
             try {
                 cached = MessagesController.getInstance(
-                        UserConfig.selectedAccount).getUser(user.id);
+                        currentAccount()).getUser(user.id);
             } catch (Exception ignored) {}
             if (cached == null && user.self) {
                 JSONObject self = cachedSelfProfile();
@@ -4994,14 +5154,14 @@ public final class FlashBridge {
     static TLRPC.Chat cachedChat(long id) {
         try {
             return MessagesController.getInstance(
-                    UserConfig.selectedAccount).getChat(id);
+                    currentAccount()).getChat(id);
         } catch (Exception ignored) { return null; }
     }
 
     static TLRPC.User cachedUser(long id) {
         try {
             return MessagesController.getInstance(
-                    UserConfig.selectedAccount).getUser(id);
+                    currentAccount()).getUser(id);
         } catch (Exception ignored) { return null; }
     }
 
@@ -7165,51 +7325,51 @@ public final class FlashBridge {
         loadDialogs(null, cb);
     }
 
-    private static volatile boolean dialogsLoadInFlight;
-    private static volatile boolean dialogsLoadPending;
-    private static volatile int dialogsLoadRetries;
+    private static final boolean[] dialogsLoadInFlight = new boolean[4];
+    private static final boolean[] dialogsLoadPending = new boolean[4];
+    private static final int[] dialogsLoadRetries = new int[4];
     private static volatile long lastUnsentCheckAt;
-    private static volatile long dialogsDebounceUntil;
-    private static volatile boolean dialogsDebounceArmed;
+    private static final long[] dialogsDebounceUntil = new long[4];
+    private static final boolean[] dialogsDebounceArmed = new boolean[4];
 
     static void loadDialogs(TLRPC.TL_messages_getDialogs req, RequestDelegate cb) {
-        if (cb == null && bootstrapLoaded
-                && System.currentTimeMillis() < dialogsDebounceUntil) {
+        if (cb == null && bootstrapLoaded[currentAccount()]
+                && System.currentTimeMillis() < dialogsDebounceUntil[currentAccount()]) {
             // Debounce (speed round 2): nearly every realtime table
             // change used to fire a full get_dialogs_full (800
             // calls, 53.9 ms mean server-side, plus payload +
             // merge). The realtime update itself already painted;
             // the dialogs resync is secondary, so bursts collapse
             // into one trailing reload within 700 ms. Cold start /
-            // bootstrap (bootstrapLoaded false) is never delayed,
+            // bootstrap (bootstrapLoaded[currentAccount()] false) is never delayed,
             // and user-driven getDialogs (cb != null) neither.
             synchronized (FlashBridge.class) {
-                if (dialogsDebounceArmed) return;
-                dialogsDebounceArmed = true;
+                if (dialogsDebounceArmed[currentAccount()]) return;
+                dialogsDebounceArmed[currentAccount()] = true;
             }
             FlashGuard.delayed("dialogs-debounce", 700, () -> {
-                dialogsDebounceArmed = false;
+                dialogsDebounceArmed[currentAccount()] = false;
                 loadDialogs(null);
             });
             return;
         }
         if (cb == null) {
-            dialogsDebounceUntil = System.currentTimeMillis() + 700;
+            dialogsDebounceUntil[currentAccount()] = System.currentTimeMillis() + 700;
             // Internal resyncs (cold start, realtime, getState, create/
             // join/leave) used to fire concurrent get_dialogs_full RPCs
             // whose processLoadedDialogs merges raced each other on
             // reopen. Coalesce: one in flight, at most one queued rerun.
             synchronized (FlashBridge.class) {
-                if (dialogsLoadInFlight) {
-                    dialogsLoadPending = true;
+                if (dialogsLoadInFlight[currentAccount()]) {
+                    dialogsLoadPending[currentAccount()] = true;
                     return;
                 }
-                dialogsLoadInFlight = true;
+                dialogsLoadInFlight[currentAccount()] = true;
             }
             // Watchdog: a callback that never lands must not block
             // every future resync for the life of the process.
             FlashGuard.delayed("dialogs-load-watchdog", 20_000, () -> {
-                if (dialogsLoadInFlight) finishDialogsLoad();
+                if (dialogsLoadInFlight[currentAccount()]) finishDialogsLoad();
             });
         }
         // Cold start: ONE flash_bootstrap call (dialogs + me/settings/
@@ -7217,9 +7377,9 @@ public final class FlashBridge {
         // the sequential startup chain; the cached chat list paints
         // first and this refreshes it in background. Later resyncs use
         // the lighter get_dialogs_full / seq-delta path.
-        final boolean useBootstrap = !bootstrapLoaded && cb == null
+        final boolean useBootstrap = !bootstrapLoaded[currentAccount()] && cb == null
                 && client().isLoggedIn();
-        if (useBootstrap) bootstrapLoaded = true;
+        if (useBootstrap) bootstrapLoaded[currentAccount()] = true;
         JSONObject rpcArgs = new JSONObject();
         if (useBootstrap) {
             try { rpcArgs.put("p_include_gifts", true); }
@@ -7248,9 +7408,9 @@ public final class FlashBridge {
             // here; LaunchActivity routes to the original login.
             finishDialogsLoad();
             if (hasSession() && !sessionDead()) {
-                dialogsLoadRetries++;
+                dialogsLoadRetries[currentAccount()]++;
                 long delay = Math.min(30_000L,
-                        2_000L * dialogsLoadRetries);
+                        2_000L * dialogsLoadRetries[currentAccount()]);
                 FlashGuard.delayed("dialogs-retry", delay,
                         () -> loadDialogs(null));
             }
@@ -7267,7 +7427,7 @@ public final class FlashBridge {
     static void processDialogsRows(JSONArray rows,
             TLRPC.TL_messages_getDialogs req, RequestDelegate cb) {
                         if (cb == null) {
-                            dialogsLoadRetries = 0;
+                            dialogsLoadRetries[currentAccount()] = 0;
                             finishDialogsLoad();
                             // Server dialogs landed: this start is
                             // healthy even if the user backgrounds
@@ -7285,7 +7445,7 @@ public final class FlashBridge {
                                 lastUnsentCheckAt = nowMs;
                                 try {
                                     SendMessagesHelper.getInstance(
-                                            UserConfig.selectedAccount)
+                                            currentAccount())
                                             .checkUnsentMessages();
                                 } catch (Throwable e) {
                                     if (e instanceof VirtualMachineError) {
@@ -7300,10 +7460,10 @@ public final class FlashBridge {
                             JSONObject boot = rows.length() == 1
                                     ? rows.optJSONObject(0) : null;
                             if (boot != null && boot.has("dialogs")) {
-                                bootstrapCache = boot;
+                                bootstrapCaches[currentAccount()] = boot;
                                 JSONObject gifts = boot.optJSONObject("gifts");
                                 if (gifts != null) {
-                                    giftsHomeCache = gifts;
+                                    giftsHomeCaches[currentAccount()] = gifts;
                                     // Warm gift artwork files too, not
                                     // just the JSON: profile grid /
                                     // catalog paint real artwork on
@@ -7832,16 +7992,18 @@ public final class FlashBridge {
                                             // early forever and never asks
                                             // the server again.
                                             UserConfig.getInstance(
-                                                    UserConfig.selectedAccount)
+                                                    currentAccount())
                                                     .setDialogsLoadOffset(
                                                             0, -1, 0, 0, 0, 0, 0);
                                             MessagesController controller =
                                                     MessagesController.getInstance(
-                                                            UserConfig.selectedAccount);
+                                                            currentAccount());
                                             controller.processLoadedDialogs(
                                                     res, null, null, 0, 0,
                                                     res.dialogs.size() + 1,
                                                     0, false, false, false);
+                                            reconcileDialogsOwner(
+                                                    controller, res);
                                             // Complete list, all folders:
                                             // archive has no next page
                                             // either (its skeleton row
@@ -7849,7 +8011,7 @@ public final class FlashBridge {
                                             // when 0 or >=20 archived).
                                             controller.putDialogsEndReached(1);
                                             NotificationCenter.getInstance(
-                                                    UserConfig.selectedAccount)
+                                                    currentAccount())
                                                     .postNotificationName(
                                                             NotificationCenter
                                                                     .dialogsNeedReload);
@@ -7867,12 +8029,60 @@ public final class FlashBridge {
                         }
     }
 
+    /**
+     * Multi-account heal: this slot's cached chat list must belong
+     * to THIS slot's account. Single-session builds let a new login
+     * inherit the previous account's dialogs in the same slot. On a
+     * full server sync whose owner differs from the recorded owner
+     * of the cached list, drop local dialogs the server does not
+     * list for this account (secret chats excluded: they sync
+     * separately). Messages stay on the server and in the right
+     * account's own slot; nothing is deleted server-side.
+     */
+    private static void reconcileDialogsOwner(
+            MessagesController controller,
+            TLRPC.TL_messages_dialogs res) {
+        try {
+            String me = client().getUserId();
+            if (me == null || res == null) return;
+            String key = "dialogs_owner_" + currentAccount();
+            String recorded = idMapString(key);
+            if (me.equals(recorded)) return;
+            java.util.HashSet<Long> serverIds = new java.util.HashSet<>();
+            for (TLRPC.Dialog dialog : res.dialogs) {
+                if (dialog != null) serverIds.add(dialog.id);
+            }
+            java.util.ArrayList<Long> stale = new java.util.ArrayList<>();
+            for (int i = 0; i < controller.dialogs_dict.size(); i++) {
+                long did = controller.dialogs_dict.keyAt(i);
+                if (did == 0 || serverIds.contains(did)) continue;
+                if (org.telegram.messenger.DialogObject
+                        .isEncryptedDialog(did)) continue;
+                if (did == org.telegram.messenger.DialogObject
+                        .makeFolderDialogId(1)) continue;
+                stale.add(did);
+            }
+            for (long did : stale) {
+                controller.deleteDialog(did, 0);
+            }
+            if (!stale.isEmpty()) {
+                FileLog.d("FlashBridge reconciled " + stale.size()
+                        + " foreign dialogs out of account "
+                        + currentAccount());
+            }
+            idMap().edit().putString(key, me).apply();
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
+    }
+
     private static void finishDialogsLoad() {
         boolean rerun;
         synchronized (FlashBridge.class) {
-            dialogsLoadInFlight = false;
-            rerun = dialogsLoadPending;
-            dialogsLoadPending = false;
+            dialogsLoadInFlight[currentAccount()] = false;
+            rerun = dialogsLoadPending[currentAccount()];
+            dialogsLoadPending[currentAccount()] = false;
         }
         if (rerun) loadDialogs(null);
     }
@@ -8466,7 +8676,7 @@ public final class FlashBridge {
         boolean needChat = (peer instanceof TLRPC.TL_peerChat
                 || peer instanceof TLRPC.TL_peerChannel)
                 && MessagesController.getInstance(
-                        UserConfig.selectedAccount)
+                        currentAccount())
                         .getChat(Math.abs(dialogIdOfPeer(peer))) == null;
         if (needChat) pending.incrementAndGet();
         if (!botSenderIds.isEmpty()) pending.incrementAndGet();
@@ -8504,14 +8714,14 @@ public final class FlashBridge {
         if (topChats != null) {
             for (String chatUuid : topChats) prefetchHistory(chatUuid);
         }
-        if (giftsHomeCache == null && client().isLoggedIn()) {
+        if (giftsHomeCache() == null && client().isLoggedIn()) {
             try {
                 client().rpc("flash_gifts_home", new JSONObject(),
                         new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject gifts = rpcObject(rows);
                         if (gifts != null) {
-                            giftsHomeCache = gifts;
+                            giftsHomeCaches[currentAccount()] = gifts;
                             FlashEconomy.prefetchGiftArtwork(
                                     gifts.optJSONArray("catalog"),
                                     gifts.optJSONArray("owned"));
@@ -8897,7 +9107,7 @@ public final class FlashBridge {
         // empty placeholder.
         try {
             TLRPC.User cached = MessagesController.getInstance(
-                    UserConfig.selectedAccount).getUser(longId(uuid));
+                    currentAccount()).getUser(longId(uuid));
             if (cached instanceof TLRPC.TL_user
                     && ((cached.first_name != null
                             && !cached.first_name.isEmpty())
@@ -9087,7 +9297,7 @@ public final class FlashBridge {
         if (res == null) return;
         try {
             MessagesController controller = MessagesController.getInstance(
-                    UserConfig.selectedAccount);
+                    currentAccount());
             for (TLRPC.Dialog dialog : res.dialogs) {
                 if (dialog.id == 0) continue;
                 controller.dialogs_read_outbox_max.put(dialog.id,
@@ -9315,7 +9525,7 @@ public final class FlashBridge {
                 try {
                     MessagesController controller =
                             MessagesController.getInstance(
-                                    UserConfig.selectedAccount);
+                                    currentAccount());
                     controller.dialogs_read_outbox_max.put(dialogId,
                             finalOutbox);
                     controller.dialogs_read_inbox_max.put(dialogId,
@@ -10393,8 +10603,8 @@ public final class FlashBridge {
                     res.updates = updatesForChat(chat, memberIds.size() + 1);
                     loadProfiles(memberIds, users -> {
                         res.updates.users.addAll(users);
-                        if (selfProfile != null) {
-                            res.updates.users.add(toUser(selfProfile, true));
+                        if (selfProfile() != null) {
+                            res.updates.users.add(toUser(selfProfile(), true));
                         }
                         ok(cb, res);
                         loadDialogs(null);
@@ -10409,7 +10619,7 @@ public final class FlashBridge {
         createChatRpc(type, title, about == null ? "" : about, null, true,
                 new ArrayList<>(), null, chat -> {
                     TLRPC.TL_updates res = updatesForChat(chat, 1);
-                    if (selfProfile != null) res.users.add(toUser(selfProfile, true));
+                    if (selfProfile() != null) res.users.add(toUser(selfProfile(), true));
                     ok(cb, res);
                     loadDialogs(null);
                 }, cb);
@@ -12579,7 +12789,7 @@ public final class FlashBridge {
         if (dialogId < 0) {
             try {
                 TLRPC.Chat chat = MessagesController.getInstance(
-                        UserConfig.selectedAccount).getChat(-dialogId);
+                        currentAccount()).getChat(-dialogId);
                 if (chat != null && (chat.megagroup || chat.broadcast
                         || chat.forum)) {
                     TLRPC.TL_peerChannel peer =
@@ -12607,7 +12817,7 @@ public final class FlashBridge {
         }
         if (input instanceof TLRPC.TL_inputPeerSelf) {
             try {
-                return UserConfig.getInstance(UserConfig.selectedAccount)
+                return UserConfig.getInstance(currentAccount())
                         .getClientUserId();
             } catch (Exception ignored) {}
         }
@@ -13146,8 +13356,8 @@ public final class FlashBridge {
                                     updates.updates.add(update);
                                 }
                                 updates.date = message.date;
-                                if (selfProfile != null) {
-                                    updates.users.add(toUser(selfProfile, true));
+                                if (selfProfile() != null) {
+                                    updates.users.add(toUser(selfProfile(), true));
                                 }
                                 // First message to a contact/bot/group/
                                 // channel: the response must carry the
@@ -13158,7 +13368,7 @@ public final class FlashBridge {
                                 try {
                                     MessagesController controller =
                                             MessagesController.getInstance(
-                                                    UserConfig.selectedAccount);
+                                                    currentAccount());
                                     peerKnown = peer instanceof
                                             TLRPC.TL_peerUser
                                             ? controller.getUser(

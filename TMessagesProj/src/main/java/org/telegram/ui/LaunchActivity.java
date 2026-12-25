@@ -1355,6 +1355,14 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
             showTosActivity(account, UserConfig.getInstance(account).unacceptedTermsOfService);
         }
         updateCurrentConnectionState(currentAccount);
+        // Flash multi-account: resync the newly selected account
+        // behind its cached list; other accounts stay live.
+        try {
+            FlashBridge.onAccountSwitched(account);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
 
         switchingAccount = false;
     }

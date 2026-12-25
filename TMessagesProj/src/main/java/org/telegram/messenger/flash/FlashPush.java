@@ -84,14 +84,16 @@ public final class FlashPush {
 
     /** Called on sign-out so a shared device stops receiving this account. */
     public static void unregisterCurrent() {
+        // Logout of one account removes only THAT account's token
+        // row; other accounts on this device keep receiving push.
         String token = prefs().getString("fcm_token", null);
         if (token == null) return;
-        FlashSupabaseClient client =
-                FlashSupabaseClient.get(ApplicationLoader.applicationContext);
-        if (!client.isLoggedIn()) return;
+        FlashSupabaseClient client = FlashBridge.client();
+        if (!client.isLoggedIn() || client.getUserId() == null) return;
         try {
             client.delete("device_tokens",
-                    "token=eq." + java.net.URLEncoder.encode(token, "UTF-8"),
+                    "token=eq." + java.net.URLEncoder.encode(token, "UTF-8")
+                            + "&user_id=eq." + client.getUserId(),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray r) {}
                         @Override public void onError(int c, String m) {}
@@ -100,8 +102,20 @@ public final class FlashPush {
     }
 
     private static void register(String token) {
-        FlashSupabaseClient client =
-                FlashSupabaseClient.get(ApplicationLoader.applicationContext);
+        // Multi-account: the same FCM token is registered for EVERY
+        // signed-in account on this device (server keeps one row per
+        // user+token), so push reaches background accounts too and
+        // adding an account never steals the first one's push.
+        for (int a = 0; a < FlashSupabaseClient.MAX_ACCOUNTS; a++) {
+            final int slot = a;
+            FlashSupabaseClient.withAccount(slot,
+                    () -> registerForAccount(token, slot));
+        }
+    }
+
+    private static void registerForAccount(String token, int account) {
+        FlashSupabaseClient client = FlashSupabaseClient.get(
+                ApplicationLoader.applicationContext, account);
         if (!client.isLoggedIn()) return; // registered after login instead
         try {
             JSONObject row = new JSONObject()
@@ -121,7 +135,7 @@ public final class FlashPush {
                             // RLS only lets the current owner update, so a
                             // token left by a previous account on this
                             // device is reclaimed via the RPC below.
-                            reclaim(token);
+                            reclaim(token, account);
                         }
                     });
         } catch (Exception e) {
@@ -129,9 +143,9 @@ public final class FlashPush {
         }
     }
 
-    private static void reclaim(String token) {
-        FlashSupabaseClient client =
-                FlashSupabaseClient.get(ApplicationLoader.applicationContext);
+    private static void reclaim(String token, int account) {
+        FlashSupabaseClient client = FlashSupabaseClient.get(
+                ApplicationLoader.applicationContext, account);
         try {
             JSONObject args = new JSONObject()
                     .put("p_token", token)
@@ -201,8 +215,7 @@ public final class FlashPush {
     }
 
     private static void requestPush(JSONObject body) {
-        FlashSupabaseClient client =
-                FlashSupabaseClient.get(ApplicationLoader.applicationContext);
+        FlashSupabaseClient client = FlashBridge.client();
         if (!client.isLoggedIn()) return;
         client.request("POST", FlashServerConfig.FUNCTIONS_URL + "/push-send",
                 body, true, new FlashSupabaseClient.Callback<JSONObject>() {
@@ -237,7 +250,8 @@ public final class FlashPush {
         realtimeNoted.put(messageId, System.currentTimeMillis());
         Runnable pending = pendingDisplays.remove(messageId);
         if (pending != null) pushHandler.removeCallbacks(pending);
-        if (chatUuid != null && messageId.equals(displayedByChat.get(chatUuid))) {
+        String acctTag = FlashBridge.currentAccount() + ":" + chatUuid;
+        if (chatUuid != null && messageId.equals(displayedByChat.get(acctTag))) {
             clearChatNotification(chatUuid);
         }
         // Bound the dedupe set.
@@ -251,21 +265,22 @@ public final class FlashPush {
      *  action, delete). Also drops its grouped message history. */
     public static void clearChatNotification(String chatUuid) {
         if (chatUuid == null || chatUuid.isEmpty()) return;
-        displayedByChat.remove(chatUuid);
+        String acctTag = FlashBridge.currentAccount() + ":" + chatUuid;
+        displayedByChat.remove(acctTag);
         try {
-            prefs().edit().remove("hist_" + chatUuid).apply();
+            prefs().edit().remove("hist_" + acctTag).apply();
         } catch (Exception ignored) {}
         try {
             Context context = ApplicationLoader.applicationContext;
             NotificationManager manager = (NotificationManager)
                     context.getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager == null) return;
-            manager.cancel(chatUuid + ":0", 1001);
+            manager.cancel(acctTag + ":0", 1001);
             try {
                 for (android.service.notification.StatusBarNotification sbn
                         : manager.getActiveNotifications()) {
                     String tag = sbn.getTag();
-                    if (tag != null && tag.startsWith(chatUuid + ":")) {
+                    if (tag != null && tag.startsWith(acctTag + ":")) {
                         manager.cancel(tag, sbn.getId());
                     }
                 }
@@ -276,7 +291,9 @@ public final class FlashPush {
                 for (android.service.notification.StatusBarNotification sbn
                         : manager.getActiveNotifications()) {
                     Notification n = sbn.getNotification();
-                    if ("flash_messages".equals(n.getGroup())
+                    if (("flash_messages_"
+                            + FlashBridge.currentAccount())
+                            .equals(n.getGroup())
                             && (n.flags & Notification
                                     .FLAG_GROUP_SUMMARY) == 0) {
                         anyLeft = true;
@@ -284,7 +301,10 @@ public final class FlashPush {
                     }
                 }
             } catch (Exception ignored) {}
-            if (!anyLeft) manager.cancel("flash_summary", 1000);
+            if (!anyLeft) {
+                manager.cancel("flash_summary_"
+                        + FlashBridge.currentAccount(), 1000);
+            }
         } catch (Exception e) {
             FileLog.e(e);
         }
@@ -341,6 +361,11 @@ public final class FlashPush {
             String chatUuid = data.getOrDefault("chat_id", "");
             String messageId = data.getOrDefault("message_id", "");
             long dialogId = chatId != 0 ? -chatId : userId;
+            // Which local account is this push FOR? Server stamps
+            // recipient_id; map it to its slot so the notification
+            // opens that account + chat, never the selected one.
+            int account = accountForRecipient(data.get("recipient_id"));
+            String acctTag = account + ":" + chatUuid;
 
             ensureChannels(context);
 
@@ -359,8 +384,8 @@ public final class FlashPush {
             if (messageSeq != 0 && messageSeq <= Integer.MAX_VALUE) {
                 intent.putExtra("message_id", (int) messageSeq);
             }
-            intent.putExtra("currentAccount", 0);
-            int requestCode = (int) ((chatUuid + ":" + topicId)
+            intent.putExtra("currentAccount", account);
+            int requestCode = (int) ((acctTag + ":" + topicId)
                         .hashCode() & 0x7fffffff);
             PendingIntent content = PendingIntent.getActivity(context,
                     requestCode, intent,
@@ -379,7 +404,7 @@ public final class FlashPush {
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setDefaults(Notification.DEFAULT_SOUND
                             | Notification.DEFAULT_VIBRATE)
-                    .setGroup(isCall ? "flash_calls" : "flash_messages")
+                    .setGroup((isCall ? "flash_calls_" : "flash_messages_") + account)
                     .setWhen(System.currentTimeMillis())
                     .setShowWhen(true);
             if (isCall) {
@@ -398,16 +423,16 @@ public final class FlashPush {
                     style.setGroupConversation(true);
                 }
                 long now = System.currentTimeMillis();
-                for (String[] past : historyOf(chatUuid)) {
+                for (String[] past : historyOf(acctTag)) {
                     style.addMessage(past[1],
                             parseLong(past[0]),
                             new Person.Builder().setName(past[2]).build());
                 }
                 style.addMessage(body, now, sender);
                 builder.setStyle(style);
-                rememberHistory(chatUuid, now, body, senderName);
+                rememberHistory(acctTag, now, body, senderName);
                 if (!chatUuid.isEmpty() && !messageId.isEmpty()) {
-                    displayedByChat.put(chatUuid, messageId);
+                    displayedByChat.put(acctTag, messageId);
                 }
                 // Reply (original WearReplyReceiver) + Mark as read +
                 // Mute. Channels cannot be replied to as a member.
@@ -419,7 +444,7 @@ public final class FlashPush {
                     replyIntent.putExtra("dialog_id", dialogId);
                     replyIntent.putExtra("max_id", (int) messageSeq);
                     replyIntent.putExtra("topic_id", topicId);
-                    replyIntent.putExtra("currentAccount", 0);
+                    replyIntent.putExtra("currentAccount", account);
                     PendingIntent replyPending = PendingIntent.getBroadcast(
                             context, requestCode, replyIntent,
                             PendingIntent.FLAG_MUTABLE
@@ -444,19 +469,19 @@ public final class FlashPush {
                 if (!chatUuid.isEmpty() && messageSeq > 0) {
                     builder.addAction(actionIntent(context, requestCode + 1,
                             FlashNotificationReceiver.ACTION_MARK_READ,
-                            chatUuid, dialogId, messageSeq,
+                            chatUuid, dialogId, messageSeq, account,
                             R.string.MarkAsRead));
                     builder.addAction(actionIntent(context, requestCode + 2,
                             FlashNotificationReceiver.ACTION_MUTE,
-                            chatUuid, dialogId, messageSeq,
+                            chatUuid, dialogId, messageSeq, account,
                             R.string.Mute));
                 }
             }
             NotificationManager manager = (NotificationManager)
                     context.getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager != null) {
-                manager.notify(chatUuid.isEmpty() ? "flash"
-                                : chatUuid + ":" + topicId,
+                manager.notify(chatUuid.isEmpty() ? "flash_" + account
+                                : acctTag + ":" + topicId,
                         isCall ? 2001 : 1001, builder.build());
                 if (!isCall) {
                     // Group summary so multiple chats bundle like the
@@ -464,11 +489,12 @@ public final class FlashPush {
                     Notification summary = new NotificationCompat.Builder(
                             context, CHANNEL_MESSAGES)
                             .setSmallIcon(R.drawable.notification)
-                            .setGroup("flash_messages")
+                            .setGroup("flash_messages_" + account)
                             .setGroupSummary(true)
                             .setAutoCancel(true)
                             .build();
-                    manager.notify("flash_summary", 1000, summary);
+                    manager.notify("flash_summary_" + account, 1000,
+                            summary);
                 }
             }
         } catch (Exception e) {
@@ -478,12 +504,13 @@ public final class FlashPush {
 
     private static NotificationCompat.Action actionIntent(
             Context context, int requestCode, String action,
-            String chatUuid, long dialogId, long messageSeq, int labelRes) {
+            String chatUuid, long dialogId, long messageSeq, int account, int labelRes) {
         Intent intent = new Intent(context, FlashNotificationReceiver.class);
         intent.setAction(action);
         intent.putExtra("chat_id", chatUuid);
         intent.putExtra("dialog_id", dialogId);
         intent.putExtra("message_seq", messageSeq);
+        intent.putExtra("currentAccount", account);
         PendingIntent pending = PendingIntent.getBroadcast(context,
                 requestCode, intent,
                 PendingIntent.FLAG_UPDATE_CURRENT
@@ -558,6 +585,22 @@ public final class FlashPush {
                     Notification.AUDIO_ATTRIBUTES_DEFAULT);
             manager.createNotificationChannel(channel);
         }
+    }
+
+    /** Slot whose signed-in user is recipientId; selected slot when
+     *  the server did not stamp one (older push-send) or the account
+     *  is not signed in on this device anymore. */
+    static int accountForRecipient(String recipientId) {
+        try {
+            if (recipientId != null && !recipientId.isEmpty()) {
+                for (int a = 0; a < FlashSupabaseClient.MAX_ACCOUNTS; a++) {
+                    FlashSupabaseClient client = FlashSupabaseClient.get(
+                            ApplicationLoader.applicationContext, a);
+                    if (recipientId.equals(client.getUserId())) return a;
+                }
+            }
+        } catch (Exception ignored) {}
+        return org.telegram.messenger.UserConfig.selectedAccount;
     }
 
     private static long parseLong(String value) {

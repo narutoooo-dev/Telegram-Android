@@ -27,17 +27,23 @@ public class FlashNotificationReceiver extends BroadcastReceiver {
         if (intent == null) return;
         try {
             ApplicationLoader.postInitApplication();
+            int account = intent.getIntExtra("currentAccount",
+                    org.telegram.messenger.UserConfig.selectedAccount);
             String chatUuid = intent.getStringExtra("chat_id");
             long dialogId = intent.getLongExtra("dialog_id", 0);
             long messageSeq = intent.getLongExtra("message_seq", 0);
-            if (chatUuid != null && !chatUuid.isEmpty()) {
-                FlashPush.clearChatNotification(chatUuid);
-            }
-            if (ACTION_MARK_READ.equals(intent.getAction())) {
-                markRead(chatUuid, messageSeq);
-            } else if (ACTION_MUTE.equals(intent.getAction())) {
-                mute(chatUuid);
-            }
+            // Act as the account the notification belongs to, not
+            // whichever account is selected now.
+            FlashSupabaseClient.withAccount(account, () -> {
+                if (chatUuid != null && !chatUuid.isEmpty()) {
+                    FlashPush.clearChatNotification(chatUuid);
+                }
+                if (ACTION_MARK_READ.equals(intent.getAction())) {
+                    markRead(chatUuid, messageSeq);
+                } else if (ACTION_MUTE.equals(intent.getAction())) {
+                    mute(chatUuid);
+                }
+            });
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
@@ -46,8 +52,7 @@ public class FlashNotificationReceiver extends BroadcastReceiver {
 
     private void markRead(String chatUuid, long messageSeq) {
         if (chatUuid == null || chatUuid.isEmpty() || messageSeq <= 0) return;
-        FlashSupabaseClient client =
-                FlashSupabaseClient.get(ApplicationLoader.applicationContext);
+        FlashSupabaseClient client = FlashBridge.client();
         try {
             // Monotonic server cursor directly by chat uuid: no peer
             // resolution / id-map dependency after a killed app.
@@ -69,8 +74,7 @@ public class FlashNotificationReceiver extends BroadcastReceiver {
 
     private void mute(String chatUuid) {
         if (chatUuid == null || chatUuid.isEmpty()) return;
-        FlashSupabaseClient client =
-                FlashSupabaseClient.get(ApplicationLoader.applicationContext);
+        FlashSupabaseClient client = FlashBridge.client();
         String me = client.getUserId();
         if (me == null) return;
         try {

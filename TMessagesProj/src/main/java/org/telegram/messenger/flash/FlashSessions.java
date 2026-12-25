@@ -77,13 +77,13 @@ public final class FlashSessions {
         try {
             Context context = ApplicationLoader.applicationContext;
             if (context == null) return;
-            FlashSupabaseClient client = FlashSupabaseClient.get(context);
+            FlashSupabaseClient client = FlashBridge.client();
             if (!client.isLoggedIn() || client.getUserId() == null) return;
             SharedPreferences p = prefs();
             long now = System.currentTimeMillis();
+            String throttleKey = "last_register_at_" + client.getUserId();
             if (!force
-                    && client.getUserId().equals(p.getString("last_user", null))
-                    && now - p.getLong("last_register_at", 0) < 6 * 3600_000L) {
+                    && now - p.getLong(throttleKey, 0) < 6 * 3600_000L) {
                 return;
             }
             String version = "";
@@ -110,8 +110,8 @@ public final class FlashSessions {
                                     ? rows.optJSONObject(0) : null;
                             if (row == null) return;
                             p.edit()
-                                    .putString("last_user", client.getUserId())
-                                    .putLong("last_register_at",
+                                    .putLong("last_register_at_"
+                                                    + client.getUserId(),
                                             System.currentTimeMillis())
                                     .apply();
                             if (row.optBoolean("revoked", false)) {

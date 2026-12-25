@@ -75,8 +75,10 @@ public final class FlashSessionStore {
             new java.util.concurrent.locks.ReentrantLock();
     private static final ThreadLocal<Integer> LOCK_DEPTH =
             new ThreadLocal<>();
-    private static java.io.RandomAccessFile lockFile;
-    private static java.nio.channels.FileLock fileLock;
+    // Per-store (per-account) lock file: a shared static file meant
+    // account B's refresh locked account A's file and vice versa.
+    private java.io.RandomAccessFile lockFile;
+    private java.nio.channels.FileLock fileLock;
 
     public void acquireProcessLock() {
         int depth = LOCK_DEPTH.get() == null ? 0 : LOCK_DEPTH.get();

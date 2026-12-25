@@ -148,13 +148,13 @@ public final class FlashStories {
                             + "&select=id",
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
-                            boolean premium = FlashBridge.selfProfile != null
-                                    && FlashBridge.selfProfile.optBoolean(
+                            boolean premium = FlashBridge.selfProfile() != null
+                                    && FlashBridge.selfProfile().optBoolean(
                                             "is_premium", false);
-                            boolean banned = FlashBridge.selfProfile != null
-                                    && (FlashBridge.selfProfile.optBoolean(
+                            boolean banned = FlashBridge.selfProfile() != null
+                                    && (FlashBridge.selfProfile().optBoolean(
                                             "is_banned", false)
-                                        || !FlashBridge.selfProfile.optBoolean(
+                                        || !FlashBridge.selfProfile().optBoolean(
                                             "restrict_can_send", true));
                             TL_stories.canSendStoryCount res =
                                     new TL_stories.canSendStoryCount();
@@ -383,6 +383,12 @@ public final class FlashStories {
     // Last good stories page: a failed refresh (dead session/offline)
     // must not blank the stories bar that was already showing.
     private static volatile JSONArray cachedStoryRows;
+    private static volatile String cachedStoryOwner;
+
+    static void clearCachedRows() {
+        cachedStoryRows = null;
+        cachedStoryOwner = null;
+    }
 
     private static void loadAll(RequestDelegate cb) {
         String now = Instant.now().toString();

@@ -133,7 +133,7 @@ async function sendToUsers(
   const unique = [...new Set(userIds)].filter((u) => UUID_RE.test(u));
   if (unique.length === 0) return { sent: 0, tokens: 0 };
   const { json } = await rest(
-    `device_tokens?user_id=in.(${unique.join(",")})&select=token,package_name,device_key_hash`,
+    `device_tokens?user_id=in.(${unique.join(",")})&select=user_id,token,package_name,device_key_hash`,
   );
   const rows = (Array.isArray(json) ? json : []).filter(
     (r) => !excludeDeviceKeyHash || r.device_key_hash !== excludeDeviceKeyHash,
@@ -155,12 +155,14 @@ async function sendToUsers(
         body: JSON.stringify({
           message: {
             token: row.token,
-            data,
+            // Multi-account: stamp the recipient so the device
+            // opens that account + chat, not the selected account.
+            data: { ...data, recipient_id: String(row.user_id ?? "") },
             android: {
               priority: "HIGH",
               ttl: `${ttlSeconds}s`,
               // Collapse per chat/call so a burst does not stack.
-              collapse_key: data.chat_id || data.flash_type,
+              collapse_key: `${row.user_id}:${data.chat_id || data.flash_type}`,
             },
           },
         }),
@@ -170,7 +172,7 @@ async function sendToUsers(
       sent++;
     } else if (r.status === 404 || r.status === 410) {
       // Stale/unregistered token: drop it so it stops failing forever.
-      await rest(`device_tokens?token=eq.${encodeURIComponent(row.token)}`, {
+      await rest(`device_tokens?token=eq.${encodeURIComponent(row.token)}&user_id=eq.${row.user_id}`, {
         method: "DELETE",
       });
     }

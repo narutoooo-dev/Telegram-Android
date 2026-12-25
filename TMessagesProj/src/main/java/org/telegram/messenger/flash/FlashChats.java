@@ -1788,7 +1788,7 @@ final class FlashChats {
                     TLRPC.ChatFull cachedFull =
                             org.telegram.messenger.MessagesController
                                     .getInstance(org.telegram.messenger
-                                            .UserConfig.selectedAccount)
+                                            .FlashBridge.currentAccount())
                                     .getChatFull(full.id);
                     if (cachedFull != null && cachedFull.about != null) {
                         full.about = cachedFull.about;
@@ -1893,7 +1893,7 @@ final class FlashChats {
                     TLRPC.ChatFull cachedFull =
                             org.telegram.messenger.MessagesController
                                     .getInstance(org.telegram.messenger
-                                            .UserConfig.selectedAccount)
+                                            .FlashBridge.currentAccount())
                                     .getChatFull(full.id);
                     if (cachedFull != null
                             && cachedFull.participants
@@ -7717,7 +7717,7 @@ final class FlashChats {
     private static void notifyProfileMusic() {
         try {
             org.telegram.messenger.NotificationCenter.getInstance(
-                    org.telegram.messenger.UserConfig.selectedAccount)
+                    FlashBridge.currentAccount())
                     .postNotificationName(org.telegram.messenger
                             .NotificationCenter.profileMusicUpdated);
         } catch (Throwable ignored) {}

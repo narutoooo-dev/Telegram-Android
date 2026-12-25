@@ -458,6 +458,9 @@ public class ConnectionsManager extends BaseController {
         // Flash Team own server: original screens' TL requests are answered
         // from our Supabase server (FlashBridge) or fail closed. MTProto to
         // Telegram datacenters is never used (native DC list is empty).
+        // Multi-account: the request carries THIS manager's account
+        // slot, so its session/profile/chats can never be answered
+        // as whichever account happens to be selected.
         if (FlashBridge.handle(object, (response, error) -> {
             if (onComplete != null) {
                 onComplete.run(response, error);
@@ -466,7 +469,7 @@ public class ConnectionsManager extends BaseController {
             } else if (response instanceof TLRPC.Updates) {
                 AccountInstance.getInstance(currentAccount).getMessagesController().processUpdates((TLRPC.Updates) response, false);
             }
-        })) {
+        }, currentAccount)) {
             return;
         }
         if (BuildVars.LOGS_ENABLED) {

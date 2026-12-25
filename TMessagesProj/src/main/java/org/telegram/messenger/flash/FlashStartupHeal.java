@@ -149,7 +149,7 @@ public final class FlashStartupHeal {
                     // session/settings/contacts/drafts untouched.
                     boolean escalate = intPref(p, "quarantines", 0) >= 2;
                     MessagesStorage.getInstance(UserConfig.clampAccount(
-                            UserConfig.selectedAccount))
+                            FlashBridge.currentAccount()))
                             .flashQuarantineRebuildableCache(() -> {
                                 // Runs on the storage queue after the
                                 // deletes, in queue order behind

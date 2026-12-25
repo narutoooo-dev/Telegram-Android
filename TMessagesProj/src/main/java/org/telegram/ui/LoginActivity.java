@@ -3196,7 +3196,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                         // Welcome -> phone -> dialog with no way back in
                         // (2026-12-23 06:01).
                         if (PhoneNumberUtils.compare(phone, userPhone) && ConnectionsManager.getInstance(a).isTestBackend() == testBackend
-                                && FlashBridge.hasLiveSessionFor(userConfig.getCurrentUser().id)) {
+                                && FlashBridge.hasLiveSessionFor(a, userConfig.getCurrentUser().id)) {
                             final int num = a;
                             AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity());
                             builder.setTitle(getString(R.string.AppName));

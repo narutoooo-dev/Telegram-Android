@@ -1986,7 +1986,7 @@ final class FlashThemes {
                             }
                             if ("profiles".equals(table)
                                     && rows.optJSONObject(0) != null) {
-                                FlashBridge.selfProfile = rows.optJSONObject(0);
+                                FlashBridge.setSelfProfile(rows.optJSONObject(0));
                             }
                             done.run();
                         }
