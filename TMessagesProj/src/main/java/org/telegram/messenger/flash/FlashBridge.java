@@ -2288,6 +2288,7 @@ public final class FlashBridge {
                 }
                 loadDialogs(null);
             } else if ("chat_members".equals(table)
+                    || "chat_permission_exceptions".equals(table)
                     || "chat_invites".equals(table)
                     || "chat_join_requests".equals(table)
                     || "contacts".equals(table)
@@ -5607,6 +5608,15 @@ public final class FlashBridge {
                 : chat.optBoolean("forum_sidebar", false);
         result.default_banned_rights =
                 bannedRightsFromJson(chat.optJSONObject("permissions"));
+        // Permission exception: my effective rights replace the group
+        // default in my own client, so the original UI enables exactly
+        // what the server allows (expansion included). Admins/owner
+        // keep seeing the true group default for the Permissions
+        // screen.
+        if (!result.creator && !result.moderator
+                && exceptionActive(chat.optJSONObject("_banned_rights"))) {
+            result.default_banned_rights = result.banned_rights;
+        }
         if (result instanceof TLRPC.TL_channel) {
             ((TLRPC.TL_channel) result).signatures =
                     chat.optBoolean("signatures", false);
@@ -5844,9 +5854,25 @@ public final class FlashBridge {
         return rights;
     }
 
+    /** Active permission exception synced into banned_rights by the
+     *  server (_exception/_until/_prev markers). Expired exceptions
+     *  fall back to the pre-exception restrict set. */
+    static boolean exceptionActive(JSONObject json) {
+        if (json == null || !json.optBoolean("_exception", false)) {
+            return false;
+        }
+        long until = json.optLong("_until", 0);
+        return until == 0 || until > System.currentTimeMillis() / 1000;
+    }
+
     static TLRPC.TL_chatBannedRights bannedRightsFromJson(JSONObject json) {
         TLRPC.TL_chatBannedRights rights = bannedRights(false);
         if (json == null) return rights;
+        if (json.optBoolean("_exception", false)
+                && !exceptionActive(json)) {
+            json = json.optJSONObject("_prev");
+            if (json == null) return rights;
+        }
         rights.view_messages = json.optBoolean("view_messages", false);
         rights.send_messages = json.optBoolean("send_messages", false);
         rights.send_media = json.optBoolean("send_media", false);
@@ -5871,6 +5897,9 @@ public final class FlashBridge {
         rights.send_reactions = json.optBoolean("send_reactions", false);
         rights.manage_linked_peers =
                 json.optBoolean("manage_linked_peers", false);
+        if (json.optBoolean("_exception", false)) {
+            rights.until_date = (int) json.optLong("_until", 0);
+        }
         return rights;
     }
 
@@ -14828,6 +14857,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

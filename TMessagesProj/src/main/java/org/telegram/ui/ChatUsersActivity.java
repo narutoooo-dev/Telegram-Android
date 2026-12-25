@@ -2035,6 +2035,9 @@ public class ChatUsersActivity extends BaseFragment implements NotificationCente
             req.participant = getMessagesController().getInputPeer(peerId);
             req.channel = getMessagesController().getInputChannel(chatId);
             req.banned_rights = new TLRPC.TL_chatBannedRights();
+            // Flash server: delete-from-list revokes the permission
+            // exception (sentinel, never leaves the bridge).
+            req.banned_rights.until_date = -1;
             getConnectionsManager().sendRequest(req, (response, error) -> {
                 if (response != null) {
                     final TLRPC.Updates updates = (TLRPC.Updates) response;
@@ -4215,3 +4218,4 @@ public class ChatUsersActivity extends BaseFragment implements NotificationCente
         keys.add(Theme.key_actionBarDefault);
     }
 }
+

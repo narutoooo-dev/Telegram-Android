@@ -41,6 +41,7 @@ public final class FlashRealtimeTransport {
     private static final String[] TABLES = {
             "messages", "message_reactions", "message_receipts",
             "polls", "poll_votes", "stories", "chat_members", "chats",
+            "chat_permission_exceptions",
             "profiles", "user_presence", "announcements",
             "feature_flags", "app_limits", "app_config",
             "gift_ownership", "stars_balances", "stars_ledger", "call_signals",
@@ -435,6 +436,7 @@ public final class FlashRealtimeTransport {
         }
     }
 }
+
 
 
 

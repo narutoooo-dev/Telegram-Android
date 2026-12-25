@@ -401,21 +401,30 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
 
             bannedRights = new TLRPC.TL_chatBannedRights();
             if (rightsBanned == null) {
-                bannedRights.view_messages = false;
-                bannedRights.send_media = false;
-                bannedRights.send_messages = false;
-                bannedRights.embed_links = false;
-                bannedRights.send_stickers = false;
-                bannedRights.send_gifs = false;
-                bannedRights.send_games = false;
-                bannedRights.send_inline = false;
-                bannedRights.send_polls = false;
-                bannedRights.invite_users = false;
-                bannedRights.change_info = false;
-                bannedRights.pin_messages = false;
-                bannedRights.manage_topics = false;
-                bannedRights.edit_rank = false;
-                bannedRights.send_reactions = false;
+                // Permission exception: start from the group default,
+                // then expand or narrow this one member.
+                bannedRights.view_messages = defaultBannedRights.view_messages;
+                bannedRights.send_media = defaultBannedRights.send_media;
+                bannedRights.send_messages = defaultBannedRights.send_messages;
+                bannedRights.embed_links = defaultBannedRights.embed_links;
+                bannedRights.send_stickers = defaultBannedRights.send_stickers;
+                bannedRights.send_gifs = defaultBannedRights.send_gifs;
+                bannedRights.send_games = defaultBannedRights.send_games;
+                bannedRights.send_inline = defaultBannedRights.send_inline;
+                bannedRights.send_polls = defaultBannedRights.send_polls;
+                bannedRights.invite_users = defaultBannedRights.invite_users;
+                bannedRights.change_info = defaultBannedRights.change_info;
+                bannedRights.pin_messages = defaultBannedRights.pin_messages;
+                bannedRights.manage_topics = defaultBannedRights.manage_topics;
+                bannedRights.edit_rank = defaultBannedRights.edit_rank;
+                bannedRights.send_reactions = defaultBannedRights.send_reactions;
+                bannedRights.send_photos = defaultBannedRights.send_photos;
+                bannedRights.send_videos = defaultBannedRights.send_videos;
+                bannedRights.send_audios = defaultBannedRights.send_audios;
+                bannedRights.send_docs = defaultBannedRights.send_docs;
+                bannedRights.send_voices = defaultBannedRights.send_voices;
+                bannedRights.send_roundvideos = defaultBannedRights.send_roundvideos;
+                bannedRights.send_plain = defaultBannedRights.send_plain;
             } else {
                 bannedRights.view_messages = rightsBanned.view_messages;
                 bannedRights.send_messages = rightsBanned.send_messages;
@@ -441,72 +450,9 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
                 bannedRights.edit_rank = rightsBanned.edit_rank;
                 bannedRights.send_reactions = rightsBanned.send_reactions;
             }
-            if (defaultBannedRights.view_messages) {
-                bannedRights.view_messages = true;
-            }
-            if (defaultBannedRights.send_messages) {
-                bannedRights.send_messages = true;
-            }
-            if (defaultBannedRights.send_media) {
-                bannedRights.send_media = true;
-            }
-            if (defaultBannedRights.send_stickers) {
-                bannedRights.send_stickers = true;
-            }
-            if (defaultBannedRights.send_gifs) {
-                bannedRights.send_gifs = true;
-            }
-            if (defaultBannedRights.send_games) {
-                bannedRights.send_games = true;
-            }
-            if (defaultBannedRights.send_inline) {
-                bannedRights.send_inline = true;
-            }
-            if (defaultBannedRights.embed_links) {
-                bannedRights.embed_links = true;
-            }
-            if (defaultBannedRights.send_polls) {
-                bannedRights.send_polls = true;
-            }
-            if (defaultBannedRights.invite_users) {
-                bannedRights.invite_users = true;
-            }
-            if (defaultBannedRights.change_info) {
-                bannedRights.change_info = true;
-            }
-            if (defaultBannedRights.pin_messages) {
-                bannedRights.pin_messages = true;
-            }
-            if (defaultBannedRights.edit_rank) {
-                bannedRights.edit_rank = true;
-            }
-            if (defaultBannedRights.send_reactions) {
-                bannedRights.send_reactions = true;
-            }
-            if (defaultBannedRights.manage_topics) {
-                bannedRights.manage_topics = true;
-            }
-            if (defaultBannedRights.send_photos) {
-                bannedRights.send_photos = true;
-            }
-            if (defaultBannedRights.send_videos) {
-                bannedRights.send_videos = true;
-            }
-            if (defaultBannedRights.send_audios) {
-                bannedRights.send_audios = true;
-            }
-            if (defaultBannedRights.send_docs) {
-                bannedRights.send_docs = true;
-            }
-            if (defaultBannedRights.send_voices) {
-                bannedRights.send_voices = true;
-            }
-            if (defaultBannedRights.send_roundvideos) {
-                bannedRights.send_roundvideos = true;
-            }
-            if (defaultBannedRights.send_plain) {
-                bannedRights.send_plain = true;
-            }
+            // Permission exception is absolute on our server: it may
+            // allow what the group default bans and ban what it
+            // allows, so the default is NOT forced into these toggles.
 
             currentBannedRights = ChatObject.getBannedRightsString(bannedRights);
 
@@ -924,7 +870,7 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
                     } else if (position == sendStickersRow) {
                         value = bannedRights.send_stickers = bannedRights.send_games = bannedRights.send_gifs = bannedRights.send_inline = !bannedRights.send_stickers;
                     } else if (position == embedLinksRow) {
-                        if (bannedRights.send_plain || defaultBannedRights.send_plain) {
+                        if (bannedRights.send_plain) {
                             View senMessagesView = linearLayoutManager.findViewByPosition(sendMessagesRow);
                             if (senMessagesView != null) {
                                 AndroidUtilities.shakeViewSpring(senMessagesView);
@@ -1623,14 +1569,9 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
                 ConnectionsManager.getInstance(currentAccount).sendRequest(req, null);
             }
             MessagesController.getInstance(currentAccount).setParticipantBannedRole(chatId, currentUser, null, bannedRights, isChannel, getFragmentForAlert(1));
-            int rights;
-            if (bannedRights.send_messages || bannedRights.send_stickers || bannedRights.embed_links || bannedRights.send_media ||
-                    bannedRights.send_gifs || bannedRights.send_games || bannedRights.send_inline) {
-                rights = 1;
-            } else {
-                bannedRights.until_date = 0;
-                rights = 2;
-            }
+            // Saved exception (expand and/or narrow) stays listed
+            // with its expiry; delete-from-list revokes it.
+            int rights = 1;
             if (delegate != null) {
                 delegate.didSetRights(rights, adminRights, bannedRights, currentRank);
             }
@@ -2011,35 +1952,35 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
                     boolean animated = checkBoxCell.getTag() != null && (Integer) checkBoxCell.getTag() == position;
                     checkBoxCell.setTag(position);
                     if (position == sendStickersRow) {
-                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionStickersGifs), "", !bannedRights.send_stickers && !defaultBannedRights.send_stickers, true, animated);
-                        checkBoxCell.setIcon(defaultBannedRights.send_stickers ? R.drawable.permission_locked : 0);
+                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionStickersGifs), "", !bannedRights.send_stickers, true, animated);
+                        checkBoxCell.setIcon(0);
                     } else if (position == embedLinksRow) {
-                        checkBoxCell.setText(LocaleController.getString(R.string.UserRestrictionsEmbedLinks), "", !bannedRights.embed_links && !defaultBannedRights.embed_links && !bannedRights.send_plain && !defaultBannedRights.send_plain, true, animated);
-                        checkBoxCell.setIcon(defaultBannedRights.embed_links ? R.drawable.permission_locked : 0);
+                        checkBoxCell.setText(LocaleController.getString(R.string.UserRestrictionsEmbedLinks), "", !bannedRights.embed_links && !bannedRights.send_plain, true, animated);
+                        checkBoxCell.setIcon(0);
                     } else if (position == sendPollsRow) {
-                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPolls), "", !bannedRights.send_polls && !defaultBannedRights.send_polls, true, animated);
-                        checkBoxCell.setIcon(defaultBannedRights.send_polls ? R.drawable.permission_locked : 0);
+                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPolls), "", !bannedRights.send_polls, true, animated);
+                        checkBoxCell.setIcon(0);
                     } else if (position == sendPhotosRow) {
-                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionPhotos), "", !bannedRights.send_photos && !defaultBannedRights.send_photos, true, animated);
-                        checkBoxCell.setIcon(defaultBannedRights.send_photos ? R.drawable.permission_locked : 0);
+                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionPhotos), "", !bannedRights.send_photos, true, animated);
+                        checkBoxCell.setIcon(0);
                     } else if (position == sendVideosRow) {
-                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionVideos), "", !bannedRights.send_videos && !defaultBannedRights.send_videos, true, animated);
-                        checkBoxCell.setIcon(defaultBannedRights.send_videos ? R.drawable.permission_locked : 0);
+                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionVideos), "", !bannedRights.send_videos, true, animated);
+                        checkBoxCell.setIcon(0);
                     } else if (position == sendReactionsRow) {
-                        checkBoxCell.setText(LocaleController.getString(R.string.UserRestrictionsSendReactions), "", !bannedRights.send_reactions && !defaultBannedRights.send_reactions, true);
-                        checkBoxCell.setIcon(defaultBannedRights.send_reactions ? R.drawable.permission_locked : 0);
+                        checkBoxCell.setText(LocaleController.getString(R.string.UserRestrictionsSendReactions), "", !bannedRights.send_reactions, true);
+                        checkBoxCell.setIcon(0);
                     } else if (position == sendMusicRow) {
-                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionMusic), "", !bannedRights.send_audios && !defaultBannedRights.send_audios, true, animated);
-                        checkBoxCell.setIcon(defaultBannedRights.send_audios ? R.drawable.permission_locked : 0);
+                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionMusic), "", !bannedRights.send_audios, true, animated);
+                        checkBoxCell.setIcon(0);
                     } else if (position == sendFilesRow) {
-                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionFiles), "", !bannedRights.send_docs && !defaultBannedRights.send_docs, true, animated);
-                        checkBoxCell.setIcon(defaultBannedRights.send_docs ? R.drawable.permission_locked : 0);
+                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionFiles), "", !bannedRights.send_docs, true, animated);
+                        checkBoxCell.setIcon(0);
                     } else if (position == sendVoiceRow) {
-                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionVoice), "", !bannedRights.send_voices && !defaultBannedRights.send_voices, true, animated);
-                        checkBoxCell.setIcon(defaultBannedRights.send_voices ? R.drawable.permission_locked : 0);
+                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionVoice), "", !bannedRights.send_voices, true, animated);
+                        checkBoxCell.setIcon(0);
                     } else if (position == sendRoundRow) {
-                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionRound), "", !bannedRights.send_roundvideos && !defaultBannedRights.send_roundvideos, true, animated);
-                        checkBoxCell.setIcon(defaultBannedRights.send_roundvideos ? R.drawable.permission_locked : 0);
+                        checkBoxCell.setText(LocaleController.getString(R.string.SendMediaPermissionRound), "", !bannedRights.send_roundvideos, true, animated);
+                        checkBoxCell.setIcon(0);
                     } else if (position == channelPostMessagesRow) {
                         checkBoxCell.setText(LocaleController.getString(R.string.EditAdminPostMessages), "", adminRights.post_messages, true, animated);
                     } else if (position == channelEditMessagesRow) {
@@ -2174,8 +2115,8 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
                                 checkCell.setIcon(myAdminRights.change_info || isCreator ? 0 : R.drawable.permission_locked);
                             }
                         } else if (currentType == TYPE_BANNED) {
-                            checkCell.setTextAndCheck(LocaleController.getString(isCommunity ? R.string.CommunityAdminRightEditCommunityName : R.string.UserRestrictionsChangeInfo), !bannedRights.change_info && !defaultBannedRights.change_info, manageTopicsRow != -1);
-                            checkCell.setIcon(defaultBannedRights.change_info ? R.drawable.permission_locked : 0);
+                            checkCell.setTextAndCheck(LocaleController.getString(isCommunity ? R.string.CommunityAdminRightEditCommunityName : R.string.UserRestrictionsChangeInfo), !bannedRights.change_info, manageTopicsRow != -1);
+                            checkCell.setIcon(0);
                         }
                     } else if (position == postMessagesRow) {
                         checkCell.setTextAndCheck(LocaleController.getString(R.string.EditAdminPostMessages), asAdminValue && adminRights.post_messages, true);
@@ -2244,8 +2185,8 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
                         if (currentType == TYPE_ADMIN) {
                             checkCell.setTextAndCheck(LocaleController.getString(R.string.ManageTopicsPermission), asAdminValue && adminRights.manage_topics, currentUserIsBotGuard);
                         } else if (currentType == TYPE_BANNED) {
-                            checkCell.setTextAndCheck(LocaleController.getString(R.string.CreateTopicsPermission), !bannedRights.manage_topics && !defaultBannedRights.manage_topics, currentUserIsBotGuard);
-                            checkCell.setIcon(defaultBannedRights.manage_topics ? R.drawable.permission_locked : 0);
+                            checkCell.setTextAndCheck(LocaleController.getString(R.string.CreateTopicsPermission), !bannedRights.manage_topics, currentUserIsBotGuard);
+                            checkCell.setIcon(0);
                         } else if (currentType == TYPE_ADD_BOT) {
                             checkCell.setTextAndCheck(LocaleController.getString(R.string.ManageTopicsPermission), asAdminValue && adminRights.manage_topics, currentUserIsBotGuard);
                             checkCell.setIcon(myAdminRights.manage_topics || isCreator ? 0 : R.drawable.permission_locked);
@@ -2258,8 +2199,8 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
                                 checkCell.setTextAndCheck(LocaleController.getString(R.string.EditAdminAddUsersViaLink), adminRights.invite_users, true);
                             }
                         } else if (currentType == TYPE_BANNED) {
-                            checkCell.setTextAndCheck(LocaleController.getString(R.string.UserRestrictionsInviteUsers), !bannedRights.invite_users && !defaultBannedRights.invite_users, true);
-                            checkCell.setIcon(defaultBannedRights.invite_users ? R.drawable.permission_locked : 0);
+                            checkCell.setTextAndCheck(LocaleController.getString(R.string.UserRestrictionsInviteUsers), !bannedRights.invite_users, true);
+                            checkCell.setIcon(0);
                         } else if (currentType == TYPE_ADD_BOT) {
                             checkCell.setTextAndCheck(LocaleController.getString(R.string.EditAdminAddUsersViaLink), asAdminValue && adminRights.invite_users, true);
                             checkCell.setIcon(myAdminRights.invite_users || isCreator ? 0 : R.drawable.permission_locked);
@@ -2271,8 +2212,8 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
                                 checkCell.setIcon(myAdminRights.pin_messages || isCreator ? 0 : R.drawable.permission_locked);
                             }
                         } else if (currentType == TYPE_BANNED) {
-                            checkCell.setTextAndCheck(LocaleController.getString(R.string.UserRestrictionsPinMessages), !bannedRights.pin_messages && !defaultBannedRights.pin_messages, true);
-                            checkCell.setIcon(defaultBannedRights.pin_messages ? R.drawable.permission_locked : 0);
+                            checkCell.setTextAndCheck(LocaleController.getString(R.string.UserRestrictionsPinMessages), !bannedRights.pin_messages, true);
+                            checkCell.setIcon(0);
                         }
                     } else if (position == editTagsRow) {
                         if (currentType == TYPE_ADMIN || currentType == TYPE_ADD_BOT) {
@@ -2281,12 +2222,12 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
                                 checkCell.setIcon(myAdminRights.manage_ranks || isCreator ? 0 : R.drawable.permission_locked);
                             }
                         } else if (currentType == TYPE_BANNED) {
-                            checkCell.setTextAndCheck(LocaleController.getString(R.string.UserRestrictionsEditTags), !bannedRights.edit_rank && !defaultBannedRights.edit_rank, true);
-                            checkCell.setIcon(defaultBannedRights.edit_rank ? R.drawable.permission_locked : 0);
+                            checkCell.setTextAndCheck(LocaleController.getString(R.string.UserRestrictionsEditTags), !bannedRights.edit_rank, true);
+                            checkCell.setIcon(0);
                         }
                     } else if (position == sendMessagesRow) {
-                        checkCell.setTextAndCheck(LocaleController.getString(R.string.UserRestrictionsSend), !bannedRights.send_plain && !defaultBannedRights.send_plain, true);
-                        checkCell.setIcon(defaultBannedRights.send_plain ? R.drawable.permission_locked : 0);
+                        checkCell.setTextAndCheck(LocaleController.getString(R.string.UserRestrictionsSend), !bannedRights.send_plain, true);
+                        checkCell.setIcon(0);
                     }
 
                     if (currentType == TYPE_ADD_BOT) {
@@ -2296,7 +2237,7 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
 //                            checkCell.setEnabled(!bannedRights.send_messages && !bannedRights.view_messages && !defaultBannedRights.send_messages && !defaultBannedRights.view_messages);
 //                        } else
                         if (position == sendMessagesRow) {
-                            checkCell.setEnabled(!bannedRights.view_messages && !defaultBannedRights.view_messages);
+                            checkCell.setEnabled(!bannedRights.view_messages);
                         }
                     }
                     break;
@@ -2415,34 +2356,34 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
 
     private int getSendMediaSelectedCount() {
         int i = 0;
-        if (!bannedRights.send_photos && !defaultBannedRights.send_photos) {
+        if (!bannedRights.send_photos) {
             i++;
         }
-        if (!bannedRights.send_videos && !defaultBannedRights.send_videos) {
+        if (!bannedRights.send_videos) {
             i++;
         }
-        if (!bannedRights.send_stickers && !defaultBannedRights.send_stickers) {
+        if (!bannedRights.send_stickers) {
             i++;
         }
-        if (!bannedRights.send_audios && !defaultBannedRights.send_audios) {
+        if (!bannedRights.send_audios) {
             i++;
         }
-        if (!bannedRights.send_docs && !defaultBannedRights.send_docs) {
+        if (!bannedRights.send_docs) {
             i++;
         }
-        if (!bannedRights.send_voices && !defaultBannedRights.send_voices) {
+        if (!bannedRights.send_voices) {
             i++;
         }
-        if (!bannedRights.send_roundvideos && !defaultBannedRights.send_roundvideos) {
+        if (!bannedRights.send_roundvideos) {
             i++;
         }
-        if (!bannedRights.embed_links && !defaultBannedRights.embed_links && !bannedRights.send_plain && !defaultBannedRights.send_plain) {
+        if (!bannedRights.embed_links && !bannedRights.send_plain) {
             i++;
         }
-        if (!bannedRights.send_polls && !defaultBannedRights.send_polls) {
+        if (!bannedRights.send_polls) {
             i++;
         }
-        if (!bannedRights.send_reactions && !defaultBannedRights.send_reactions) {
+        if (!bannedRights.send_reactions) {
             i++;
         }
         return i;
@@ -2491,10 +2432,8 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
     }
 
     private boolean allDefaultMediaBanned() {
-        return defaultBannedRights.send_photos && defaultBannedRights.send_videos && defaultBannedRights.send_stickers
-            && defaultBannedRights.send_audios && defaultBannedRights.send_docs && defaultBannedRights.send_voices
-            && defaultBannedRights.send_roundvideos && defaultBannedRights.embed_links && defaultBannedRights.send_polls
-            && defaultBannedRights.send_reactions;
+        // Permission exception may expand media beyond the default.
+        return false;
     }
 
     private boolean isExpandableSendMediaRow(int position) {
@@ -2705,3 +2644,4 @@ public class ChatRightsEditActivity extends BaseFragment implements Notification
         keys.add(Theme.key_windowBackgroundWhite);
     }
 }
+

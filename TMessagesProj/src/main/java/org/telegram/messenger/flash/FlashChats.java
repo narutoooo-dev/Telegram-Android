@@ -2241,7 +2241,7 @@ final class FlashChats {
             if (rank != null) admin.flags |= 1 << 2; // rank FLAG_2
             return admin;
         }
-        if ("banned".equals(role)) {
+        if ("banned".equals(role) || hasExceptionOrRestriction(member)) {
             TLRPC.TL_channelParticipantBanned banned =
                     new TLRPC.TL_channelParticipantBanned();
             banned.peer = peerUser(userId);
@@ -2249,7 +2249,9 @@ final class FlashChats {
             banned.date = date;
             banned.banned_rights = FlashBridge.bannedRightsFromJson(
                     member.optJSONObject("banned_rights"));
-            banned.banned_rights.view_messages = true;
+            if ("banned".equals(role)) {
+                banned.banned_rights.view_messages = true;
+            }
             banned.rank = rank;
             return banned;
         }
@@ -2424,7 +2426,7 @@ final class FlashChats {
             if (admin.rank != null) admin.flags |= 1 << 2;
             return admin;
         }
-        if ("banned".equals(role)) {
+        if ("banned".equals(role) || hasExceptionOrRestriction(member)) {
             TLRPC.TL_channelParticipantBanned banned =
                     new TLRPC.TL_channelParticipantBanned();
             banned.peer = peerUser(uid);
@@ -2432,7 +2434,9 @@ final class FlashChats {
             banned.date = date;
             banned.banned_rights = FlashBridge.bannedRightsFromJson(
                     member.optJSONObject("banned_rights"));
-            banned.banned_rights.view_messages = true;
+            if ("banned".equals(role)) {
+                banned.banned_rights.view_messages = true;
+            }
             return banned;
         }
         TLRPC.TL_channelParticipant normal =
@@ -2465,9 +2469,11 @@ final class FlashChats {
             boolean keep;
             if (filter instanceof TLRPC.TL_channelParticipantsAdmins) {
                 keep = admin;
-            } else if (filter instanceof TLRPC.TL_channelParticipantsBanned
-                    || filter instanceof TLRPC.TL_channelParticipantsKicked) {
+            } else if (filter instanceof TLRPC.TL_channelParticipantsKicked) {
                 keep = banned;
+            } else if (filter instanceof TLRPC.TL_channelParticipantsBanned) {
+                keep = !admin && (banned
+                        || hasExceptionOrRestriction(member));
             } else if (filter instanceof TLRPC.TL_channelParticipantsBots) {
                 keep = user != null && user.bot;
             } else if (query != null) {
@@ -2902,7 +2908,8 @@ final class FlashChats {
                 "CHANNEL_ALREADY_LINKED", "CHANNELS_TOO_MUCH",
                 "CHANNEL_PRIVATE", "PEER_ID_INVALID",
                 "CHAT_FORWARDS_RESTRICTED", "PREMIUM_ACCOUNT_REQUIRED",
-                "MSG_ID_INVALID"};
+                "MSG_ID_INVALID", "PERM_EXCEPTIONS_DISABLED",
+                "USER_ADMIN_INVALID", "UNTIL_DATE_INVALID"};
         for (String text : known) {
             if (m.contains(text)) {
                 FlashBridge.err(cb, 403, text);
@@ -3068,9 +3075,78 @@ final class FlashChats {
     private static void editBanned(String chatId, TLRPC.InputPeer participant,
                                    TLRPC.TL_chatBannedRights rights,
                                    RequestDelegate cb) {
-        FlashBridge.peerIds(participant, (authorId, peerChatId, peer) ->
+        // Original per-member rights screen = permission exception:
+        // expand or narrow one member without admin, optional expiry
+        // (until_date). Block (view_messages) stays the legacy ban;
+        // until_date == -1 is the original "delete from list" action
+        // (ChatUsersActivity.deletePeer) = revoke the exception.
+        FlashBridge.peerIds(participant, (authorId, peerChatId, peer) -> {
+            if (chatId == null || authorId == null) {
+                FlashBridge.err(cb, 400, "USER_ID_INVALID");
+                return;
+            }
+            if (rights != null && rights.until_date == -1) {
+                permExceptionRpc("flash_perm_exception_revoke", chatId,
+                        authorId, null, 0, cb);
+                return;
+            }
+            if (rights != null && rights.view_messages) {
                 memberSettings(chatId, authorId, null, null,
-                        FlashBridge.jsonFromBannedRights(rights), null, cb));
+                        FlashBridge.jsonFromBannedRights(rights), null, cb);
+                return;
+            }
+            permExceptionRpc("flash_perm_exception_set", chatId, authorId,
+                    FlashBridge.jsonFromBannedRights(rights),
+                    rights == null ? 0 : rights.until_date, cb);
+        });
+    }
+
+    private static void permExceptionRpc(String fn, String chatId,
+                                         String userId, JSONObject rights,
+                                         int untilDate, RequestDelegate cb) {
+        try {
+            JSONObject args = new JSONObject().put("p_chat", chatId)
+                    .put("p_user", userId);
+            if (rights != null) {
+                args.put("p_rights", rights);
+                if (untilDate > 0) {
+                    java.text.SimpleDateFormat fmt =
+                            new java.text.SimpleDateFormat(
+                                    "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                                    java.util.Locale.US);
+                    fmt.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+                    args.put("p_until", fmt.format(
+                            new java.util.Date(untilDate * 1000L)));
+                }
+            }
+            FlashBridge.client().rpc(fn, args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            chatUpdates(chatId, cb);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            settingsError(cb, code, msg);
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    /** Member carries an active exception or a legacy restriction. */
+    private static boolean hasExceptionOrRestriction(JSONObject member) {
+        JSONObject banned = member.optJSONObject("banned_rights");
+        if (banned == null) return false;
+        if (FlashBridge.exceptionActive(banned)) return true;
+        if (banned.optBoolean("_exception", false)) {
+            banned = banned.optJSONObject("_prev");
+            if (banned == null) return false;
+        }
+        java.util.Iterator<String> keys = banned.keys();
+        while (keys.hasNext()) {
+            if (banned.optBoolean(keys.next(), false)) return true;
+        }
+        return false;
     }
 
     private static void editChat(String chatId, JSONObject patch, RequestDelegate cb) {
@@ -7859,6 +7935,7 @@ final class FlashChats {
                 });
     }
 }
+
 
 
 
