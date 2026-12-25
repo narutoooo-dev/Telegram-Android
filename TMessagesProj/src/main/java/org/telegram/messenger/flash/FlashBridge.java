@@ -7914,7 +7914,7 @@ public final class FlashBridge {
                                         Integer prevTop =
                                                 topSeqByChat[currentAccount()].put(chatUuid,
                                                         top.id);
-                                        if (syncTopChats.size() < 5) {
+                                        if (syncTopChats.size() < 20) {
                                             syncTopChats.add(chatUuid);
                                         }
                                         // Top moved past what realtime
@@ -8876,11 +8876,52 @@ public final class FlashBridge {
                         historyPrefetch[currentAccount()].put(chatUuid, result);
                         historyPrefetchAt[currentAccount()].put(chatUuid,
                                 System.currentTimeMillis());
+                        storePrefetchedHistory(chatUuid, result);
                     }
                 }
                 @Override public void onError(int code, String msg) {}
             });
         } catch (Exception ignored) {}
+    }
+
+    /** Write a prefetched history page into the original local cache
+     *  (MessagesStorage), not only the in-memory prefetch map. Chat
+     *  open paints from that cache first: with only the dialogs top
+     *  message stored there, the last message appeared alone and the
+     *  rest of the history arrived after the server round trip.
+     *  Storing the full page makes the first paint complete for
+     *  private/group/channel/community/saved/bot chats alike, across
+     *  process death and re-entry; the server sync on open then only
+     *  merges anything newer (dedup by message id in the original
+     *  loader, so no duplicates or scroll jumps). */
+    private static void storePrefetchedHistory(String chatUuid,
+                                              JSONObject result) {
+        try {
+            TLRPC.Peer peer = peerCache[currentAccount()].get(chatUuid);
+            if (peer == null) return;
+            long dialogId = dialogIdOfPeer(peer);
+            if (dialogId == 0) return;
+            final int account = currentAccount();
+            buildEmbeddedHistory(chatUuid, peer, result,
+                    (response, error) -> {
+                        if (!(response
+                                instanceof TLRPC.messages_Messages)) {
+                            return;
+                        }
+                        TLRPC.messages_Messages res =
+                                (TLRPC.messages_Messages) response;
+                        if (res.messages.isEmpty()) return;
+                        MessagesController controller =
+                                MessagesController.getInstance(account);
+                        controller.putUsers(res.users, false);
+                        controller.putChats(res.chats, false);
+                        MessagesStorage.getInstance(account).putMessages(
+                                res, dialogId, 2, 0, false, 0, 0);
+                    });
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            FileLog.e(e);
+        }
     }
 
     /**
@@ -14918,6 +14959,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 
