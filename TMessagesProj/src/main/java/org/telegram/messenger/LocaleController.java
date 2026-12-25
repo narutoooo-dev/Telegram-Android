@@ -1473,7 +1473,7 @@ public class LocaleController {
         if (value == null || value.isEmpty()) {
             return value;
         }
-        if (!value.contains("Telegram") && !value.contains("Flash Messenger")
+        if (!value.contains("Telegram") && !value.contains("TELEGRAM") && !value.contains("Flash Messenger") && !value.contains("FLASH MESSENGER")
                 && !value.contains("\u062a\u064a\u0644\u064a\u062c\u0631\u0627\u0645")
                 && !value.contains("\u062a\u0644\u064a\u062c\u0631\u0627\u0645")
                 && !value.contains("\ud154\ub808\uadf8\ub7a8")) {
@@ -1499,6 +1499,8 @@ public class LocaleController {
                 .replace("\u062a\u0644\u064a\u062c\u0631\u0627\u0645", "Flash X")
                 .replace("\ud154\ub808\uadf8\ub7a8", "Flash X");
         result = result.replace("Telegramberichten", "Flash X-berichten")
+                .replace("FLASH MESSENGER", "FLASH X")
+                .replaceAll("(?<![A-Za-z])TELEGRAM(?![A-Za-z])", "FLASH X")
                 .replaceAll("(?<![A-Za-z])Telegram(?![A-Za-z])", "Flash X");
         return result.replace("\ue002", "Telegram Desktop")
                 .replace("\ue003", "Telegram Web")
@@ -4888,3 +4890,4 @@ public class LocaleController {
         }
     }
 }
+

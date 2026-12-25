@@ -273,7 +273,7 @@
     <string name="ALongTimeAgo">visto há muito tempo</string>
     <string name="NewMessageTitle">Nova Mensagem</string>
     <string name="InviteFriendsHelp">Selecione os contatos para convidar ao Flash X</string>
-    <string name="InviteToTelegram">CONVIDAR PARA O TELEGRAM</string>
+    <string name="InviteToTelegram">CONVIDAR PARA O FLASH X</string>
     <string name="ShareTelegram">Compartilhar o Flash X...</string>
     <string name="UpdateContactsTitle">Atualizar contatos?</string>
     <string name="UpdateContactsMessage">O Flash X detectou muitos contatos não sincronizados, deseja sincronizá-los agora? Escolha \'OK\' se você está usando seu próprio celular, cartão SIM e conta do Google.</string>
@@ -1250,3 +1250,4 @@
     <string name="RemindDayYearAt">\'Lembrar em\' d \'de\' MMM \'de\' yyyy \'às\' HH:mm</string>
     <string name="BotsMenuTitle">Menu</string>
 </resources>
+
