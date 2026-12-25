@@ -318,6 +318,29 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
     private String[] totalPrice;
 
     private boolean isWebView;
+    // Flash Vodafone Cash manual checkout inside this original form.
+    private String manualOrderId;
+    private String manualWallet;
+    private EditTextBoldCursor manualTxnField;
+    private TextSettingsCell manualProofCell;
+    private android.net.Uri manualProofUri;
+    private boolean manualSubmitting;
+    private static final int MANUAL_PROOF_REQUEST = 0xF1A5;
+
+    private boolean isManualVodafone() {
+        return paymentForm != null
+                && "vodafone_cash_manual".equals(paymentForm.native_provider);
+    }
+
+    private void parseManualParams() {
+        if (!isManualVodafone() || manualOrderId != null) return;
+        try {
+            JSONObject params = new JSONObject(
+                    paymentForm.native_params.data);
+            manualOrderId = params.optString("order_id", "");
+            manualWallet = params.optString("wallet_number", "");
+        } catch (Exception ignored) {}
+    }
 
     private boolean saveShippingInfo;
     private boolean saveCardInfo;
@@ -544,7 +567,7 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
         invoiceInput = premiumGiftCode;
         saveCardInfo = saveCard;
         this.allowUnregistered = allowUnregistered;
-        isWebView = !"stripe".equals(paymentForm.native_provider) && !"smartglocal".equals(paymentForm.native_provider);
+        isWebView = !"stripe".equals(paymentForm.native_provider) && !"smartglocal".equals(paymentForm.native_provider) && !"vodafone_cash_manual".equals(paymentForm.native_provider);
         botUser = getMessagesController().getUser(form.bot_id);
         if (botUser != null) {
             currentBotName = botUser.first_name;
@@ -2212,6 +2235,60 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
 
             linearLayout2.addView(totalCell);
 
+            if (currentStep == STEP_CHECKOUT && isManualVodafone()) {
+                parseManualParams();
+                sectionCell[1] = new ShadowSectionCell(context, resourcesProvider);
+                linearLayout2.addView(sectionCell[1], LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+                HeaderCell manualHeader = new HeaderCell(context);
+                ThemeBind.backgroundColor(manualHeader, Theme.key_windowBackgroundWhite, getResourceProvider());
+                manualHeader.setText("الدفع عبر فودافون كاش");
+                linearLayout2.addView(manualHeader);
+                TextDetailSettingsCell walletCell = new TextDetailSettingsCell(context);
+                ThemeBind.selectorBackground(walletCell, Theme.getSelectorDrawable(true), ThemeBind.of(Theme.key_windowBackgroundWhite), ThemeBind.of(Theme.key_listSelector));
+                walletCell.setTextAndValueAndIcon(manualWallet,
+                        "رقم المحفظة — اضغط للنسخ", R.drawable.msg_payment_card, true);
+                walletCell.setOnClickListener(v -> {
+                    android.content.ClipboardManager cm =
+                            (android.content.ClipboardManager) context
+                                    .getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(android.content.ClipData
+                                .newPlainText("wallet", manualWallet));
+                    }
+                    org.telegram.ui.Components.BulletinFactory.of(this)
+                            .createSimpleBulletin(R.raw.info,
+                                    "تم نسخ رقم المحفظة").show();
+                });
+                linearLayout2.addView(walletCell);
+                manualTxnField = new EditTextBoldCursor(context);
+                manualTxnField.setHint("رقم العملية (اختياري مع إثبات التحويل)");
+                manualTxnField.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+                manualTxnField.setInputType(InputType.TYPE_CLASS_TEXT);
+                manualTxnField.setPadding(AndroidUtilities.dp(21),
+                        AndroidUtilities.dp(12), AndroidUtilities.dp(21),
+                        AndroidUtilities.dp(12));
+                ThemeBind.backgroundColor(manualTxnField, Theme.key_windowBackgroundWhite, getResourceProvider());
+                ThemeBind.textColor(manualTxnField, Theme.key_windowBackgroundWhiteBlackText, getResourceProvider());
+                ThemeBind.hintTextColor(manualTxnField, Theme.key_windowBackgroundWhiteGrayText2, getResourceProvider());
+                linearLayout2.addView(manualTxnField, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+                manualProofCell = new TextSettingsCell(context);
+                ThemeBind.selectorBackground(manualProofCell, Theme.getSelectorDrawable(true), ThemeBind.of(Theme.key_windowBackgroundWhite), ThemeBind.of(Theme.key_listSelector));
+                manualProofCell.setText("إرفاق إثبات التحويل (صورة)", false);
+                manualProofCell.setOnClickListener(v -> {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                        intent.setType("image/*");
+                        startActivityForResult(intent, MANUAL_PROOF_REQUEST);
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                });
+                linearLayout2.addView(manualProofCell);
+                TextInfoPrivacyCell manualInfo = new TextInfoPrivacyCell(context);
+                manualInfo.setText("بعد التحويل أدخل رقم العملية أو أرفق صورة الإثبات ثم اضغط إرسال للمراجعة. يظهر الإثبات للإدارة فقط، ويُفعَّل طلبك فور اعتمادها.");
+                linearLayout2.addView(manualInfo, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+            }
+
             sectionCell[2] = new ShadowSectionCell(context, resourcesProvider);
             ThemeBind.themedBackground(sectionCell[2], context, R.drawable.greydivider_bottom, Theme.key_windowBackgroundGrayShadow);
             linearLayout2.addView(sectionCell[2], LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
@@ -2228,7 +2305,8 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
             if (isCheckoutPreview || allowUnregistered) {
                 cardInfoVisibility = cardName != null && cardName.length() > 1 ? View.VISIBLE : View.GONE;
             }
-            detailSettingsCell[0].setVisibility(cardInfoVisibility);
+            detailSettingsCell[0].setVisibility(isManualVodafone()
+                    ? View.GONE : cardInfoVisibility);
             linearLayout2.addView(detailSettingsCell[0]);
             if (currentStep == STEP_CHECKOUT) {
                 detailSettingsCell[0].setOnClickListener(v -> {
@@ -2382,6 +2460,10 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
                 }
                 frameLayout.addView(bottomLayout, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, Gravity.BOTTOM));
                 bottomLayout.setOnClickListener(v -> {
+                    if (isManualVodafone()) {
+                        submitManualPayment();
+                        return;
+                    }
                     if (recurrentAcceptCell != null && !recurrentAccepted) {
                         shiftDp = -shiftDp;
                         AndroidUtilities.shakeViewSpring(recurrentAcceptCell.getTextView(), shiftDp);
@@ -2465,7 +2547,9 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
                 });
                 payTextView = new TextView(context);
                 ThemeBind.textColor(payTextView, Theme.key_contacts_inviteText, getResourceProvider());
-                payTextView.setText(LocaleController.formatString(R.string.PaymentCheckoutPay, totalPrice[0]));
+                payTextView.setText(isManualVodafone()
+                        ? "إرسال للمراجعة"
+                        : LocaleController.formatString(R.string.PaymentCheckoutPay, totalPrice[0]));
                 payTextView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
                 payTextView.setGravity(Gravity.CENTER);
                 payTextView.setTypeface(AndroidUtilities.bold());
@@ -3389,8 +3473,60 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
         }
     }
 
+    private void submitManualPayment() {
+        if (manualSubmitting) return;
+        parseManualParams();
+        String txn = manualTxnField == null ? ""
+                : manualTxnField.getText().toString().trim();
+        if (txn.isEmpty() && manualProofUri == null) {
+            org.telegram.ui.Components.BulletinFactory.of(this)
+                    .createErrorBulletin(
+                            "أدخل رقم العملية أو أرفق إثبات التحويل أولًا")
+                    .show();
+            return;
+        }
+        manualSubmitting = true;
+        if (progressViewButton != null) {
+            progressViewButton.setVisibility(View.VISIBLE);
+        }
+        org.telegram.messenger.flash.FlashEconomy.submitManualProof(
+                getParentActivity(), manualOrderId, txn, manualProofUri,
+                error -> AndroidUtilities.runOnUIThread(() -> {
+                    manualSubmitting = false;
+                    if (progressViewButton != null) {
+                        progressViewButton.setVisibility(View.INVISIBLE);
+                    }
+                    if (error == null) {
+                        org.telegram.ui.Components.BulletinFactory.of(this)
+                                .createSimpleBulletin(R.raw.info,
+                                        "تم إرسال طلبك للمراجعة. سيصلك إشعار عند الاعتماد أو الرفض.")
+                                .show();
+                        finishFragment();
+                    } else {
+                        String text = error.contains("txn_id_already_used")
+                                ? "رقم العملية مستخدم في طلب آخر"
+                                : error.contains("order_expired")
+                                ? "انتهت صلاحية هذا الطلب، أنشئ طلبًا جديدًا"
+                                : "تعذّر إرسال الإثبات، حاول مرة أخرى";
+                        org.telegram.ui.Components.BulletinFactory.of(this)
+                                .createErrorBulletin(text).show();
+                    }
+                }));
+    }
+
     @Override
     public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
+        if (requestCode == MANUAL_PROOF_REQUEST) {
+            if (resultCode == Activity.RESULT_OK && data != null
+                    && data.getData() != null) {
+                manualProofUri = data.getData();
+                if (manualProofCell != null) {
+                    manualProofCell.setText(
+                            "تم إرفاق إثبات التحويل — اضغط للتغيير", false);
+                }
+            }
+            return;
+        }
         if (requestCode == LOAD_PAYMENT_DATA_REQUEST_CODE) {
             AndroidUtilities.runOnUIThread(() -> {
                 if (resultCode == Activity.RESULT_OK) {

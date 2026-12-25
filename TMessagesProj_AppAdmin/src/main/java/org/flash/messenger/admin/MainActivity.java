@@ -4381,6 +4381,14 @@ public class MainActivity extends Activity {
                                 v -> providerSheet(c));
                     }
                     shadow();
+                    header("فودافون كاش اليدوي");
+                    boolean walletSet = status != null
+                            && status.optBoolean("wallet_set", false);
+                    row("رقم محفظة فودافون كاش",
+                            walletSet ? "مضبوط — يظهر للمشتري عند الشراء"
+                                    : "غير مضبوط — الشراء اليدوي متوقف حتى إدخاله",
+                            false, v -> showManualWallet(providers));
+                    shadow();
                     header("الخطط والأسعار (بالجنيه)");
                     JSONArray plans = root.optJSONArray("plans");
                     if (plans != null) for (int i = 0; i < plans.length(); i++) {
@@ -4404,10 +4412,18 @@ public class MainActivity extends Activity {
                     } else for (int i = 0; i < orders.length(); i++) {
                         JSONObject o = orders.optJSONObject(i);
                         if (o == null) continue;
-                        row(o.optString("sku") + " — " + o.optString("status"),
+                        row(o.optString("sku") + " — "
+                                        + ("pending_review".equals(
+                                                o.optString("status"))
+                                                ? "قيد المراجعة"
+                                                : o.optString("status")),
                                 (o.optLong("amount_minor") / 100.0) + " "
                                         + o.optString("currency", "EGP")
-                                        + " عبر " + o.optString("provider"),
+                                        + " عبر " + o.optString("provider")
+                                        + (o.optString("buyer_username")
+                                                .isEmpty() ? ""
+                                                : " — @" + o.optString(
+                                                        "buyer_username")),
                                 i < orders.length() - 1,
                                 v -> orderSheet(o));
                     }
@@ -4574,11 +4590,160 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void orderSheet(JSONObject o) {
+    private void showManualWallet(JSONArray providers) {
+        JSONObject manual = null;
+        if (providers != null) for (int i = 0; i < providers.length(); i++) {
+            JSONObject c = providers.optJSONObject(i);
+            if (c != null && "manual".equals(c.optString("provider"))) {
+                manual = c;
+            }
+        }
+        JSONObject pub = manual == null ? null
+                : manual.optJSONObject("public_config");
+        screen("محفظة فودافون كاش", true);
+        info("هذا الرقم يظهر للمشتري في شاشة الدفع الأصلية مع المبلغ. "
+                + "يُحفظ على السيرفر فقط، ويمكن تغييره هنا في أي وقت. "
+                + "لا يُفعَّل أي طلب إلا بعد اعتمادك إثبات التحويل.");
+        EditTextBoldCursor number = field("رقم المحفظة (11 رقمًا يبدأ بـ01)", false);
+        number.setInputType(InputType.TYPE_CLASS_PHONE);
+        if (pub != null) number.setText(pub.optString("wallet_number", ""));
+        EditTextBoldCursor name = field("اسم صاحب المحفظة (اختياري)", false);
+        if (pub != null) name.setText(pub.optString("wallet_name", ""));
+        EditTextBoldCursor instructions = field("تعليمات إضافية للمشتري (اختياري)", false);
+        if (pub != null) instructions.setText(pub.optString("instructions", ""));
+        row("حفظ رقم المحفظة", null, false, v -> {
+            String value = number.getText().toString()
+                    .replaceAll("[^0-9]", "");
+            if (!value.matches("^01[0125][0-9]{8}$")) {
+                toast("رقم المحفظة يجب أن يكون 11 رقمًا يبدأ بـ010 أو 011 أو 012 أو 015");
+                return;
+            }
+            confirmSummary("حفظ محفظة فودافون كاش",
+                    new String[]{"المحفظة", "الأثر"},
+                    new String[]{"01*******" + value.substring(9),
+                            "يظهر الرقم للمشترين عند الشراء اليدوي"},
+                    "حفظ", false,
+                    () -> rpc("admin_set_manual_wallet", obj(
+                            "p_wallet_number", value,
+                            "p_wallet_name", name.getText().toString().trim(),
+                            "p_instructions",
+                            instructions.getText().toString().trim()),
+                            (rows, error) -> ui(() -> {
+                                toast(error == null ? "تم حفظ المحفظة"
+                                        : friendlyError(error));
+                                if (error == null) showPayments();
+                            })));
+        });
+        shadow();
+    }
+
+    private void orderReview(JSONObject o) {
         String id = o.optString("id");
-        boolean manualPending = "manual".equals(o.optString("provider"))
-                && ("pending".equals(o.optString("status"))
-                        || "awaiting_payment".equals(o.optString("status")));
+        screen("مراجعة طلب الدفع", true);
+        info("الطلب: " + o.optString("sku")
+                + "\nالمبلغ: " + (o.optLong("amount_minor") / 100.0)
+                + " " + o.optString("currency", "EGP")
+                + "\nالمشتري: " + o.optString("buyer_name", "")
+                + (o.optString("buyer_username").isEmpty() ? ""
+                        : " (@" + o.optString("buyer_username") + ")")
+                + "\nالحالة: " + o.optString("status")
+                + (o.optString("manual_txn_id").isEmpty()
+                        || o.isNull("manual_txn_id") ? ""
+                        : "\nرقم العملية: " + o.optString("manual_txn_id"))
+                + (o.optString("review_note").isEmpty()
+                        || o.isNull("review_note") ? ""
+                        : "\nملاحظة المراجعة: " + o.optString("review_note")));
+        String proofPath = o.isNull("proof_path") ? ""
+                : o.optString("proof_path", "");
+        if (!proofPath.isEmpty()) {
+            header("إثبات التحويل (للإدارة فقط)");
+            BackupImageView proof = new BackupImageView(this);
+            proof.setRoundRadius(AndroidUtilities.dp(12));
+            proof.setBackgroundColor(Theme.getColor(
+                    Theme.key_windowBackgroundWhite));
+            root.addView(proof, LayoutHelper.createLinear(
+                    LayoutHelper.MATCH_PARENT, 320));
+            new Thread(() -> {
+                try {
+                    HttpURLConnection conn = (HttpURLConnection) new URL(
+                            BASE + "/storage/v1/object/payment-proofs/"
+                                    + proofPath).openConnection();
+                    conn.setRequestProperty("apikey", KEY);
+                    conn.setRequestProperty("Authorization",
+                            "Bearer " + token);
+                    try (java.io.InputStream in = conn.getInputStream()) {
+                        android.graphics.Bitmap bmp = android.graphics
+                                .BitmapFactory.decodeStream(in);
+                        ui(() -> {
+                            if (bmp != null) {
+                                proof.setImageDrawable(
+                                        new android.graphics.drawable
+                                                .BitmapDrawable(
+                                                        getResources(), bmp));
+                            } else {
+                                toast("تعذّر عرض صورة الإثبات");
+                            }
+                        });
+                    }
+                } catch (Exception e) {
+                    ui(() -> toast("تعذّر تحميل صورة الإثبات"));
+                }
+            }).start();
+            shadow();
+        }
+        boolean reviewable = "manual".equals(o.optString("provider"))
+                && ("pending_review".equals(o.optString("status"))
+                        || "awaiting_payment".equals(o.optString("status"))
+                        || "pending".equals(o.optString("status")));
+        if (reviewable) {
+            row("اعتماد التحويل وتفعيل الطلب", null, true, v ->
+                    confirmSummary("اعتماد دفعة فودافون كاش",
+                            new String[]{"الطلب", "المبلغ", "الأثر"},
+                            new String[]{o.optString("sku"),
+                                    (o.optLong("amount_minor") / 100.0) + " "
+                                            + o.optString("currency", "EGP"),
+                                    "تفعيل فوري وإشعار المشتري"},
+                            "اعتماد وتفعيل", false,
+                            () -> rpc("admin_confirm_manual_payment", obj(
+                                    "p_order", id, "p_note",
+                                    "vodafone cash transfer approved"),
+                                    (rows, error) -> ui(() -> {
+                                        toast(error == null
+                                                ? "تم الاعتماد والتفعيل"
+                                                : friendlyError(error));
+                                        if (error == null) showPayments();
+                                    }))));
+            EditTextBoldCursor reason = field("سبب الرفض (يصل للمشتري)", false);
+            row("رفض الطلب", null, false, v -> {
+                String value = reason.getText().toString().trim();
+                if (value.length() < 3) {
+                    toast("اكتب سبب الرفض أولًا");
+                    return;
+                }
+                confirmSummary("رفض طلب الدفع",
+                        new String[]{"الطلب", "السبب", "الأثر"},
+                        new String[]{o.optString("sku"), value,
+                                "إشعار المشتري بالسبب دون تفعيل"},
+                        "رفض الطلب", true,
+                        () -> rpc("admin_reject_manual_payment", obj(
+                                "p_order", id, "p_note", value),
+                                (rows, error) -> ui(() -> {
+                                    toast(error == null ? "تم رفض الطلب"
+                                            : friendlyError(error));
+                                    if (error == null) showPayments();
+                                })));
+            });
+        }
+        shadow();
+    }
+
+    private void orderSheet(JSONObject o) {
+        if ("manual".equals(o.optString("provider"))) {
+            orderReview(o);
+            return;
+        }
+        String id = o.optString("id");
+        boolean manualPending = false;
         String[] items = manualPending
                 ? new String[]{"تأكيد استلام التحويل وتفعيل الطلب",
                         "رفض الطلب", "تسجيل استرداد وإلغاء التفعيل"}

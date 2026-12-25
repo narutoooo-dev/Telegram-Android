@@ -22,7 +22,7 @@ import java.util.UUID;
  * behind original screens. Payment/TURN/SFU/provider keys are honest blockers,
  * never fake success.
  */
-final class FlashEconomy {
+public final class FlashEconomy {
 
     private FlashEconomy() {}
 
@@ -48,7 +48,10 @@ final class FlashEconomy {
                 org.telegram.tgnet.Vector<TL_stars.TL_starsTopupOption> options =
                         new org.telegram.tgnet.Vector<>(
                                 TL_stars.TL_starsTopupOption::TLdeserialize);
-                if (configured) {
+                // Admin Stars prices always show in the original
+                // screen; checkout itself is gated by the provider
+                // (Vodafone Cash wallet set in Admin / Kashier).
+                {
                     for (int i = 0; i < plans.length(); i++) {
                         JSONObject plan = plans.optJSONObject(i);
                         if (plan == null) continue;
@@ -2581,6 +2584,10 @@ final class FlashEconomy {
 
     private static void startCheckout(JSONObject plan, String provider,
                                       String recipient, RequestDelegate cb) {
+        if ("manual".equals(provider)) {
+            manualCheckout(plan, recipient, cb);
+            return;
+        }
         try {
             JSONObject body = new JSONObject()
                     .put("plan_id", plan.optString("id"))
@@ -2630,6 +2637,195 @@ final class FlashEconomy {
                     });
         } catch (Exception e) {
             FlashBridge.err(cb, 500, "PAYMENT_CHECKOUT_FAILED");
+        }
+    }
+
+
+    /**
+     * Vodafone Cash manual checkout: create the order on our server
+     * (wallet number comes from Admin config, never from the app),
+     * then open the ORIGINAL payment form showing wallet + amount.
+     * The buyer transfers, attaches proof or the transfer reference
+     * in that same original form, and the order waits for Admin
+     * review (pending_review). Nothing is claimed paid here.
+     */
+    private static void manualCheckout(JSONObject plan, String recipient,
+                                       RequestDelegate cb) {
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_plan", plan.optString("id"))
+                    .put("p_provider", "manual")
+                    .put("p_recipient", recipient == null
+                            ? JSONObject.NULL : recipient)
+                    .put("p_idempotency_key",
+                            "app-" + UUID.randomUUID().toString());
+            FlashBridge.client().rpc("create_payment_order", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject order = unwrap(rows);
+                            if (order == null) {
+                                FlashBridge.err(cb, 500,
+                                        "PAYMENT_CHECKOUT_FAILED");
+                                return;
+                            }
+                            String wallet = order.optString(
+                                    "wallet_number", "");
+                            if (wallet.isEmpty()) {
+                                FlashBridge.err(cb, 403,
+                                        "PAYMENT_NOT_CONFIGURED");
+                                return;
+                            }
+                            String amount = String.format(
+                                    java.util.Locale.US, "%.2f",
+                                    plan.optLong("amount_minor", 0) / 100.0);
+                            TLRPC.TL_payments_paymentForm form =
+                                    new TLRPC.TL_payments_paymentForm();
+                            form.form_id = FlashBridge.longId(
+                                    order.optString("id", ""));
+                            form.title = plan.optString("title", "Flash");
+                            StringBuilder desc = new StringBuilder();
+                            desc.append("حوّل ").append(amount).append(' ')
+                                .append(plan.optString("currency", "EGP"))
+                                .append(" عبر فودافون كاش إلى الرقم: ")
+                                .append(wallet);
+                            String walletName = order.optString(
+                                    "wallet_name", "");
+                            if (!walletName.isEmpty()) {
+                                desc.append(" (").append(walletName)
+                                    .append(')');
+                            }
+                            desc.append("\nثم أدخل رقم العملية أو أرفق "
+                                    + "إثبات التحويل واضغط إرسال للمراجعة. "
+                                    + "يُفعَّل طلبك بعد اعتماد الإدارة.");
+                            String instructions = order.optString(
+                                    "manual_instructions", "");
+                            if (!instructions.isEmpty()
+                                    && !"null".equals(instructions)) {
+                                desc.append("\n").append(instructions);
+                            }
+                            form.description = desc.toString();
+                            form.native_provider = "vodafone_cash_manual";
+                            form.native_params = new TLRPC.TL_dataJSON();
+                            try {
+                                form.native_params.data = new JSONObject()
+                                        .put("order_id",
+                                                order.optString("id", ""))
+                                        .put("wallet_number", wallet)
+                                        .put("wallet_name", walletName)
+                                        .put("amount", amount)
+                                        .toString();
+                            } catch (Exception ignored) {}
+                            form.invoice = new TLRPC.TL_invoice();
+                            form.invoice.currency =
+                                    plan.optString("currency", "EGP");
+                            TLRPC.TL_labeledPrice price =
+                                    new TLRPC.TL_labeledPrice();
+                            price.label = form.title;
+                            price.amount = plan.optLong("amount_minor", 0);
+                            form.invoice.prices.add(price);
+                            FlashBridge.ok(cb, form);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb,
+                                    msg != null && msg.contains(
+                                            "wallet_not_set") ? 403 : 500,
+                                    msg != null && msg.contains(
+                                            "wallet_not_set")
+                                            ? "PAYMENT_NOT_CONFIGURED"
+                                            : "PAYMENT_CHECKOUT_FAILED");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "PAYMENT_CHECKOUT_FAILED");
+        }
+    }
+
+    private static JSONObject unwrap(JSONArray rows) {
+        if (rows == null || rows.length() == 0) return null;
+        JSONObject first = rows.optJSONObject(0);
+        if (first == null) return null;
+        // PostgREST jsonb RPC: [{fn_name: {...}}] or the object itself.
+        if (first.has("id") || first.has("status")
+                || first.has("order_id")) return first;
+        java.util.Iterator<String> keys = first.keys();
+        while (keys.hasNext()) {
+            JSONObject inner = first.optJSONObject(keys.next());
+            if (inner != null) return inner;
+        }
+        return first;
+    }
+
+    public interface ManualProofCallback {
+        void onDone(String error);
+    }
+
+    /** Upload proof (private bucket, owner-read only) + submit review. */
+    public static void submitManualProof(android.content.Context context,
+            String orderId, String txnId, android.net.Uri proofUri,
+            ManualProofCallback callback) {
+        Runnable submit = () -> submitManualProofRpc(orderId, txnId,
+                null, null, callback);
+        if (proofUri == null) {
+            submit.run();
+            return;
+        }
+        new Thread(() -> {
+            try {
+                String mime = context.getContentResolver()
+                        .getType(proofUri);
+                if (mime == null) mime = "image/jpeg";
+                java.io.InputStream in = context.getContentResolver()
+                        .openInputStream(proofUri);
+                java.io.ByteArrayOutputStream out =
+                        new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                int n;
+                while (in != null && (n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    if (out.size() > 10 * 1024 * 1024) {
+                        throw new IllegalStateException("proof_too_large");
+                    }
+                }
+                if (in != null) in.close();
+                String ext = mime.contains("png") ? ".png" : ".jpg";
+                String path = FlashBridge.client().getUserId() + "/"
+                        + UUID.randomUUID() + ext;
+                String finalMime = mime;
+                FlashFiles.upload("payment-proofs", path,
+                        out.toByteArray(), mime,
+                        () -> submitManualProofRpc(orderId, txnId, path,
+                                finalMime, callback),
+                        () -> callback.onDone("proof_upload_failed"));
+            } catch (Exception e) {
+                callback.onDone("proof_upload_failed");
+            }
+        }).start();
+    }
+
+    private static void submitManualProofRpc(String orderId, String txnId,
+            String proofPath, String proofMime,
+            ManualProofCallback callback) {
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_order", orderId)
+                    .put("p_txn_id", txnId == null || txnId.trim().isEmpty()
+                            ? JSONObject.NULL : txnId.trim())
+                    .put("p_proof_path", proofPath == null
+                            ? JSONObject.NULL : proofPath)
+                    .put("p_proof_mime", proofMime == null
+                            ? JSONObject.NULL : proofMime);
+            FlashBridge.client().rpc("submit_manual_payment_proof", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            callback.onDone(null);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            callback.onDone(msg == null
+                                    ? "submit_failed" : msg);
+                        }
+                    });
+        } catch (Exception e) {
+            callback.onDone("submit_failed");
         }
     }
 
