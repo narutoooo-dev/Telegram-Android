@@ -13370,6 +13370,28 @@ public class ChatActivity extends BaseFragment implements
                                     photos.add(info);
                                     photoEntry.reset();
                                 }
+                                if (chatAttachAlert.isBeforeAfterMode()
+                                        && photos.size() == 2) {
+                                    // Before/After: ONE message. First
+                                    // selected = before, second = after
+                                    // (selection order preserved).
+                                    SendMessagesHelper.SendingMediaInfo before =
+                                            photos.get(0);
+                                    SendMessagesHelper.SendingMediaInfo after =
+                                            photos.get(1);
+                                    before.beforeAfterPath = after.path;
+                                    before.ttl = Math.max(before.ttl, after.ttl);
+                                    before.hasMediaSpoilers =
+                                            before.hasMediaSpoilers
+                                                    || after.hasMediaSpoilers;
+                                    if (before.caption == null
+                                            || before.caption.isEmpty()) {
+                                        before.caption = after.caption;
+                                        before.entities = after.entities;
+                                    }
+                                    photos.remove(1);
+                                    chatAttachAlert.setBeforeAfterMode(false);
+                                }
                                 boolean updateStickersOrder = false;
                                 if (i == 0) {
                                     fillEditingMediaWithCaption(photos.get(0).caption, photos.get(0).entities);

@@ -1123,6 +1123,15 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
     int[] pollPhotoImageRadius = new int[4];
     ImageReceiver photoImage;
     ImageReceiver blurredPhotoImage;
+    // Before/After slider (Flash): second photo over the original
+    // photo bubble, draggable divider, Fusha labels.
+    private ImageReceiver beforeAfterImage;
+    private boolean beforeAfterActive;
+    private String beforeAfterKey;
+    private float beforeAfterFraction = 0.5f;
+    private boolean beforeAfterDragging;
+    private final Paint beforeAfterPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final TextPaint beforeAfterTextPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private ColorMatrixColorFilter fancyBlurFilter;
     private AvatarDrawable contactAvatarDrawable;
     private ChatMessageLinkPreview linkPreview;
@@ -1896,6 +1905,10 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
         blurredPhotoImage = new ImageReceiver(this);
         blurredPhotoImage.setAllowLoadingOnAttachedOnly(true);
         blurredPhotoImage.setUseRoundForThumbDrawable(true);
+        beforeAfterImage = new ImageReceiver(this);
+        beforeAfterImage.setAllowLoadingOnAttachedOnly(true);
+        beforeAfterImage.setUseRoundForThumbDrawable(true);
+        beforeAfterImage.setDelegate(this);
         radialProgress = new RadialProgress2(this, resourcesProvider);
         videoRadialProgress = new RadialProgress2(this, resourcesProvider);
         videoRadialProgress.setDrawBackground(false);
@@ -3337,6 +3350,166 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
         return roundSeekbarTouched != 0;
     }
 
+    private void setupBeforeAfter(MessageObject messageObject) {
+        beforeAfterActive = false;
+        beforeAfterDragging = false;
+        beforeAfterFraction = 0.5f;
+        beforeAfterKey = null;
+        if (messageObject == null || messageObject.messageOwner == null
+                || messageObject.messageOwner.params == null
+                || !"1".equals(messageObject.messageOwner.params
+                        .get("before_after"))) {
+            return;
+        }
+        String after = messageObject.messageOwner.params
+                .get("before_after_after");
+        String localPath = messageObject.messageOwner.params
+                .get("before_after_path");
+        try {
+            if (after != null && !after.isEmpty()) {
+                org.json.JSONObject json = new org.json.JSONObject(
+                        java.net.URLDecoder.decode(after, "UTF-8"));
+                TLRPC.TL_photo photo = org.telegram.messenger.flash
+                        .FlashFiles.photo(json);
+                if (photo == null || photo.sizes.isEmpty()) return;
+                TLRPC.PhotoSize size = photo.sizes.get(0);
+                beforeAfterImage.setImage(
+                        ImageLocation.getForPhoto(size, photo),
+                        AndroidUtilities.getPhotoSize() + "_"
+                                + AndroidUtilities.getPhotoSize(),
+                        null, null, messageObject, 0);
+                beforeAfterKey = after;
+            } else if (localPath != null && !localPath.isEmpty()) {
+                beforeAfterImage.setImage(
+                        ImageLocation.getForPath(localPath),
+                        AndroidUtilities.getPhotoSize() + "_"
+                                + AndroidUtilities.getPhotoSize(),
+                        null, null, messageObject, 0);
+                beforeAfterKey = localPath;
+            } else {
+                return;
+            }
+            beforeAfterActive = true;
+        } catch (Exception e) {
+            beforeAfterActive = false;
+        }
+    }
+
+    private boolean beforeAfterVisible() {
+        return beforeAfterActive && drawPhotoImage
+                && currentMessageObject != null
+                && currentMessageObject.type == MessageObject.TYPE_PHOTO
+                && photoImage.getVisible()
+                && !(currentMessageObject.hasMediaSpoilers()
+                        && !currentMessageObject.isMediaSpoilersRevealed);
+    }
+
+    private void drawBeforeAfter(Canvas canvas) {
+        if (!beforeAfterVisible()) return;
+        float x = photoImage.getImageX();
+        float y = photoImage.getImageY();
+        float w = photoImage.getImageWidth();
+        float h = photoImage.getImageHeight();
+        if (w <= 0 || h <= 0) return;
+        float divider = x + w * beforeAfterFraction;
+        beforeAfterImage.setImageCoords(x, y, (int) w, (int) h);
+        beforeAfterImage.setRoundRadius(photoImage.getRoundRadius());
+        beforeAfterImage.setVisible(photoImage.getVisible(), false);
+        canvas.save();
+        canvas.clipRect(divider, y, x + w, y + h);
+        beforeAfterImage.draw(canvas);
+        canvas.restore();
+        // Divider + handle
+        beforeAfterPaint.setStyle(Paint.Style.FILL);
+        beforeAfterPaint.setColor(0xFFFFFFFF);
+        beforeAfterPaint.setShadowLayer(dp(2), 0, dp(1), 0x66000000);
+        canvas.drawRect(divider - dp(1), y, divider + dp(1), y + h,
+                beforeAfterPaint);
+        canvas.drawCircle(divider, y + h / 2f, dp(16), beforeAfterPaint);
+        beforeAfterPaint.clearShadowLayer();
+        beforeAfterTextPaint.setColor(0xFF000000);
+        beforeAfterTextPaint.setTextSize(dp(15));
+        beforeAfterTextPaint.setTextAlign(Paint.Align.CENTER);
+        canvas.drawText("\u2039 \u203a", divider,
+                y + h / 2f + dp(5), beforeAfterTextPaint);
+        // Labels: before (left) / after (right), Fusha, inside bubble
+        beforeAfterTextPaint.setTextSize(dp(12));
+        drawBeforeAfterLabel(canvas, getString(R.string.BeforeAfterBefore),
+                x + dp(8), y + dp(8), true);
+        drawBeforeAfterLabel(canvas, getString(R.string.BeforeAfterAfter),
+                x + w - dp(8), y + dp(8), false);
+    }
+
+    private void drawBeforeAfterLabel(Canvas canvas, String text,
+            float edgeX, float top, boolean left) {
+        float textW = beforeAfterTextPaint.measureText(text);
+        float pad = dp(7);
+        float boxW = textW + pad * 2;
+        float boxH = dp(22);
+        float boxX = left ? edgeX : edgeX - boxW;
+        beforeAfterPaint.setColor(0x66000000);
+        canvas.drawRoundRect(boxX, top, boxX + boxW, top + boxH,
+                boxH / 2f, boxH / 2f, beforeAfterPaint);
+        beforeAfterTextPaint.setColor(0xFFFFFFFF);
+        beforeAfterTextPaint.setTextAlign(Paint.Align.CENTER);
+        canvas.drawText(text, boxX + boxW / 2f, top + dp(15.5f),
+                beforeAfterTextPaint);
+    }
+
+    private boolean checkBeforeAfterMotionEvent(MotionEvent event) {
+        if (!beforeAfterVisible() || checkBoxVisible) {
+            beforeAfterDragging = false;
+            return false;
+        }
+        float x = getEventX(event);
+        float y = getEventY(event);
+        float imgX = photoImage.getImageX();
+        float imgY = photoImage.getImageY();
+        float imgW = photoImage.getImageWidth();
+        float imgH = photoImage.getImageHeight();
+        float divider = imgX + imgW * beforeAfterFraction;
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            // Only the handle starts a drag: taps elsewhere keep the
+            // original open-photo, long-press and swipe-to-reply.
+            if (Math.abs(x - divider) <= dp(28)
+                    && y >= imgY && y <= imgY + imgH) {
+                beforeAfterDragging = true;
+                disallowLongPress = true;
+                cancelCheckLongPress();
+                if (getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                }
+                return true;
+            }
+            return false;
+        }
+        if (!beforeAfterDragging) return false;
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (event.getPointerCount() > 1) {
+                beforeAfterDragging = false;
+                if (getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(false);
+                }
+                return false;
+            }
+            beforeAfterFraction = Math.max(0.05f, Math.min(0.95f,
+                    (x - imgX) / Math.max(1f, imgW)));
+            invalidate();
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_CANCEL) {
+            beforeAfterDragging = false;
+            if (getParent() != null) {
+                getParent().requestDisallowInterceptTouchEvent(false);
+            }
+            invalidate();
+            return true;
+        }
+        return true;
+    }
+
     private boolean checkPhotoImageMotionEvent(MotionEvent event) {
         if (!drawPhotoImage && documentAttachType != DOCUMENT_ATTACH_TYPE_DOCUMENT || currentMessageObject.isSending() && buttonState != 1) {
             return false;
@@ -4411,6 +4584,9 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
         lastTouchY = getEventY(event);
         backgroundDrawable.setTouchCoords(lastTouchX, lastTouchY);
 
+        if (checkBeforeAfterMotionEvent(event)) {
+            return true;
+        }
         boolean result = checkSpoilersMotionEvent(event, 0);
 
         if (!result) {
@@ -6141,6 +6317,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 replyImageReceiver.onAttachedToWindow();
                 locationImageReceiver.onAttachedToWindow();
                 blurredPhotoImage.onAttachedToWindow();
+                beforeAfterImage.onAttachedToWindow();
                 if (photoImage.onAttachedToWindow()) {
                     if (drawPhotoImage) {
                         updateButtonState(false, false, false);
@@ -6177,6 +6354,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 locationImageReceiver.onDetachedFromWindow();
                 photoImage.onDetachedFromWindow();
                 blurredPhotoImage.onDetachedFromWindow();
+                beforeAfterImage.onDetachedFromWindow();
                 giveawayMessageCell.onDetachedFromWindow();
                 giveawayResultsMessageCell.onDetachedFromWindow();
 
@@ -6424,6 +6602,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             photoImage.setGradientBitmap(null);
             photoImage.clearDecorators();
             photoImage.setInvalidateAll(false);
+            setupBeforeAfter(messageObject);
             linkPreviewY = 0;
             factCheckY = 0;
             lastTranslated = messageObject.translated;
@@ -13002,6 +13181,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                             if (!pinchToZoomDrawing) {
                                 if (allowDrawPhotoImage()) {
                                     imageDrawn = drawPhotoImage(canvas);
+                                    drawBeforeAfter(canvas);
                                 } else {
                                     imageDrawn = true;
                                 }
@@ -13028,6 +13208,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                                         }
                                     }
                                     imageDrawn = drawPhotoImage(canvas);
+                                    drawBeforeAfter(canvas);
                                     if (needRestore) {
                                         canvas.restore();
                                     }

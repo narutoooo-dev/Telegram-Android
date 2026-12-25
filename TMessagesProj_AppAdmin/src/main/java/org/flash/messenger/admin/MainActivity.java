@@ -1395,6 +1395,8 @@ public class MainActivity extends Activity {
                 detailRowInto(statsBox, "موثّقون", String.valueOf(st.optLong("verified_users")), true);
                 detailRowInto(statsBox, "المجموعات", String.valueOf(st.optLong("groups")), true);
                 detailRowInto(statsBox, "القنوات", String.valueOf(st.optLong("channels")), true);
+                detailRowInto(statsBox, "رسائل قبل / بعد", String.valueOf(st.optLong("before_after_messages")), true);
+                detailRowInto(statsBox, "مرسلو قبل / بعد", String.valueOf(st.optLong("before_after_senders")), true);
                 detailRowInto(statsBox, "بلاغات مفتوحة", String.valueOf(st.optLong("open_reports")), false);
             } else {
                 detailRowInto(statsBox, "الإحصائيات", "غير متاحة الآن", false);

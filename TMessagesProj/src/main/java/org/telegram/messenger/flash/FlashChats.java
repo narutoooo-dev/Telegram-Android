@@ -895,7 +895,7 @@ final class FlashChats {
             TLRPC.TL_messages_sendMedia req = (TLRPC.TL_messages_sendMedia) request;
             sendMedia(req.peer, req.media, req.message, req.reply_to, req.entities,
                     req.silent, req.schedule_date, null, req.random_id,
-                    req.effect, req.invert_media, cb);
+                    req.effect, req.invert_media, req.flashBeforeAfterPath, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_messages_sendMultiMedia) {
@@ -919,7 +919,7 @@ final class FlashChats {
             for (TLRPC.TL_inputSingleMedia single : req.multi_media) {
                 sendMedia(req.peer, single.media, single.message, req.reply_to,
                         single.entities, req.silent, req.schedule_date, grouped,
-                        single.random_id, req.effect, req.invert_media,
+                        single.random_id, req.effect, req.invert_media, null,
                         (response, error) -> {
                             if (error != null && firstError[0] == null) {
                                 // A failed album item must surface as
@@ -5093,6 +5093,7 @@ final class FlashChats {
                                   boolean silent, int scheduleDate, String grouped,
                                   long randomId, long effect,
                                   boolean invertMedia,
+                                  String beforeAfterPath,
                                   RequestDelegate cb) {
         FlashBridge.resolveChat(peer, new FlashBridge.ChatResolver() {
             @Override public void onChat(String chatId, TLRPC.Peer peerTl) {
@@ -5112,6 +5113,28 @@ final class FlashChats {
                                 try {
                                     mediaJson.put("invert_media", true);
                                 } catch (Exception ignored) {}
+                            }
+                            if (beforeAfterPath != null
+                                    && !beforeAfterPath.isEmpty()) {
+                                // Before/After: upload the after photo,
+                                // then ONE send with media.after_photo.
+                                FlashBridge.uploadBeforeAfterAfter(
+                                        beforeAfterPath, chatId, after -> {
+                                    if (after == null) {
+                                        FlashBridge.err(cb, 400,
+                                                "MEDIA_INVALID");
+                                        return;
+                                    }
+                                    try {
+                                        mediaJson.put("after_photo", after);
+                                        mediaJson.put("before_after", true);
+                                    } catch (Exception ignored) {}
+                                    FlashBridge.sendToChat(chatId, peerTl,
+                                            caption, kind, mediaJson, replyTo,
+                                            entities, silent, scheduleDate,
+                                            null, randomId, effect, cb);
+                                });
+                                return;
                             }
                             FlashBridge.sendToChat(chatId, peerTl, caption, kind,
                                     mediaJson, replyTo, entities, silent,

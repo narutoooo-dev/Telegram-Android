@@ -53636,6 +53636,7 @@ public class TLRPC {
         public SuggestedPost suggested_post;
 
         public long ephemeralReceiverBotId; // custom
+        public String flashBeforeAfterPath; // custom, in-memory only
 
         public TLObject deserializeResponse(InputSerializedData stream, int constructor, boolean exception) {
             return Updates.TLdeserialize(stream, constructor, exception);
@@ -60086,7 +60087,7 @@ public class TLRPC {
                             media instanceof TL_messageMediaDocument_layer68 ||
                             media instanceof TL_messageMediaDocument_layer74)
                     && message.startsWith("-1");
-            if ((out || peer_id != null && from_id != null && peer_id.user_id != 0 && peer_id.user_id == from_id.user_id && from_id.user_id == currentUserId) && (id < 0 || hasMedia || send_state == 3) || legacy) {
+            if ((out || peer_id != null && from_id != null && peer_id.user_id != 0 && peer_id.user_id == from_id.user_id && from_id.user_id == currentUserId) && (id < 0 || hasMedia || send_state == 3) || legacy || hasMedia) {
                 if (hasMedia && fixCaption) {
                     if (message.length() > 6 && message.charAt(2) == '_') {
                         params = new HashMap<>();
@@ -60105,7 +60106,9 @@ public class TLRPC {
                             isPollWithAttachedMedia = true;
                         }
 
-                        if ((id < 0 || send_state == 3 || legacy || isPollWithAttachedMedia) && attachPath.startsWith("||")) {
+                        if ((id < 0 || send_state == 3 || legacy || isPollWithAttachedMedia
+                                    || attachPath.contains("before_after|=|"))
+                                    && attachPath.startsWith("||")) {
                             String args[] = attachPath.split("\\|\\|");
                             if (args.length > 0) {
                                 if (params == null) {
@@ -60177,7 +60180,9 @@ public class TLRPC {
                     }
                     isPollWithAttachedMedia = true;
                 }
-                if ((id < 0 || send_state == 3 || legacy || isPollWithAttachedMedia) && params != null && params.size() > 0) {
+                if ((id < 0 || send_state == 3 || legacy || isPollWithAttachedMedia
+                        || params != null && params.containsKey("before_after"))
+                        && params != null && params.size() > 0) {
                     for (HashMap.Entry<String, String> entry : params.entrySet()) {
                         path = entry.getKey() + "|=|" + entry.getValue() + "||" + path;
                     }

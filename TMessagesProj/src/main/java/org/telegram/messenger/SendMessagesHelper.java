@@ -659,6 +659,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         public long livePhotoVideoOffset;
         public long livePhotoTimestampUs;
         public int pollIndex;
+        public String beforeAfterPath;
     }
 
     @SuppressLint("MissingPermission")
@@ -6115,6 +6116,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             request.send_as = getMessagesController().getInputPeer(newMsg.from_id);
                         }
                         request.media = inputMedia;
+                        if (params != null) {
+                            request.flashBeforeAfterPath =
+                                    params.get("before_after_path");
+                        }
                         request.message = caption;
                         if (entities != null && !entities.isEmpty()) {
                             request.entities = entities;
@@ -11711,6 +11716,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 }
                                 if (parentFinal != null) {
                                     params.put("parentObject", parentFinal);
+                                }
+                                if (info.beforeAfterPath != null) {
+                                    params.put("before_after", "1");
+                                    params.put("before_after_path",
+                                            info.beforeAfterPath);
                                 }
 
                                 try {

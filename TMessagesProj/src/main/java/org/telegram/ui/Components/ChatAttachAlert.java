@@ -212,6 +212,7 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
     public static final int LAYOUT_TYPE_LINK = 15;
     public static final int LAYOUT_TYPE_RICH = 16;
     public static final int LAYOUT_TYPE_MONEY = 17;
+    public static final int LAYOUT_TYPE_BEFORE_AFTER = 18;
 
     private static final int ANIMATOR_ID_CAPTION_ABOVE = 0;
     private static final int ANIMATOR_ID_CAPTION_VISIBLE = 1;
@@ -1554,6 +1555,9 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
     private DecelerateInterpolator decelerateInterpolator = new DecelerateInterpolator();
 
     protected ChatAttachViewDelegate delegate;
+    private boolean beforeAfterMode;
+    public boolean isBeforeAfterMode() { return beforeAfterMode; }
+    public void setBeforeAfterMode(boolean value) { beforeAfterMode = value; }
     private EmojiView.EmojiViewDelegate emojiViewDelegate;
 
     /** The sheet's geometry of the frame (see computeSheetMetrics); the layouts read it, never compute their own. */
@@ -2698,7 +2702,19 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
             if (view instanceof AttachButton) {
                 final Activity activity = lastFragment.getParentActivity();
                 int num = view.getTag() instanceof Integer ? (Integer) view.getTag() : -1;
-                if (num == 1) {
+                if (num == LAYOUT_TYPE_BEFORE_AFTER) {
+                    if (!photosEnabled && checkCanRemoveRestrictionsByBoosts()) {
+                        return;
+                    }
+                    beforeAfterMode = true;
+                    if (currentAttachLayout == photoLayout) {
+                        selectedId = LAYOUT_TYPE_BEFORE_AFTER;
+                        updateButtonsCheckedState();
+                    } else {
+                        showLayout(photoLayout, LAYOUT_TYPE_BEFORE_AFTER);
+                    }
+                } else if (num == 1) {
+                    beforeAfterMode = false;
                     if (!photosEnabled && !videosEnabled && checkCanRemoveRestrictionsByBoosts()) {
                         return;
                     }
@@ -4425,6 +4441,27 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
         if (buttonPressed) {
             return false;
         }
+        if (beforeAfterMode) {
+            HashMap<Object, Object> selected = photoLayout.getSelectedPhotos();
+            boolean valid = selected.size() == 2;
+            if (valid) {
+                for (Object value : selected.values()) {
+                    MediaController.PhotoEntry entry =
+                            (MediaController.PhotoEntry) value;
+                    if (entry.isVideo || entry.isLivePhoto()) {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if (!valid) {
+                BulletinFactory.of(sizeNotifierFrameLayout, resourcesProvider)
+                        .createErrorBulletin(getString(
+                                R.string.BeforeAfterSelectTwo), resourcesProvider)
+                        .show();
+                return true;
+            }
+        }
         if (baseFragment instanceof ChatActivity) {
             ChatActivity chatActivity = (ChatActivity) baseFragment;
             TLRPC.Chat chat = chatActivity.getCurrentChat();
@@ -4568,7 +4605,7 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
             return;
         }
 
-        animatorToggleCaptionSupported.setValue(newId == LAYOUT_TYPE_PHOTO, animated);
+        animatorToggleCaptionSupported.setValue(newId == LAYOUT_TYPE_PHOTO || newId == LAYOUT_TYPE_BEFORE_AFTER, animated);
         animatorCurrentVisibleLayout.replace(newId, animated);
 
         botButtonWasVisible = false;
@@ -8341,6 +8378,7 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
         private int emojiButton;
         private int linksButton;
         private int richButton;
+        private int beforeAfterButton;
         private int buttonsCount;
 
         public ButtonsAdapter(Context context) {
@@ -8376,6 +8414,7 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
             if (position == linksButton) return getString(R.string.ChatLink);
             if (position == emojiButton) return getString(R.string.ChatEmoji);
             if (position == richButton) return getString(R.string.AttachArticle);
+            if (position == beforeAfterButton) return getString(R.string.BeforeAfterAttach);
             return "";
         }
 
@@ -8487,6 +8526,10 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
                     } else if (position == emojiButton) {
                         attachButton.setTextAndIcon(LAYOUT_TYPE_EMOJI, getString(R.string.ChatEmoji), GlassTabView.TabAnimation.EMOJI);
                         attachButton.setTag(LAYOUT_TYPE_EMOJI);
+                    } else if (position == beforeAfterButton) {
+                        attachButton.setTextAndIcon(LAYOUT_TYPE_BEFORE_AFTER, getString(R.string.BeforeAfterAttach), GlassTabView.TabAnimation.GALLERY);
+                        attachButton.setTag(LAYOUT_TYPE_BEFORE_AFTER);
+                        err = !checkPhotoAndCameraPermission(mContext);
                     } else if (position == richButton) {
                         attachButton.setTextAndIcon(LAYOUT_TYPE_RICH, getString(R.string.AttachArticle), GlassTabView.TabAnimation.ARTICLE);
                         attachButton.setTag(LAYOUT_TYPE_RICH);
@@ -8557,6 +8600,7 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
             stickerButton = -1;
             linksButton = -1;
             richButton = -1;
+            beforeAfterButton = -1;
             emojiButton = -1;
             attachBotsStartRow = -1;
             attachBotsEndRow = -1;
@@ -8609,6 +8653,12 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
                 TLRPC.Chat chat = baseFragment instanceof ChatActivity ? ((ChatActivity) baseFragment).getCurrentChat() : null;
                 final boolean paidUser = user != null && ((ChatActivity) baseFragment).getMessagesController().getSendPaidMessagesStars(user.id) > 0;
                 galleryButton = buttonsCount++;
+                if (photosEnabled
+                        && org.telegram.messenger.flash.FlashBridge.beforeAfterActive()
+                        && !((ChatActivity) baseFragment).isSecretChat()
+                        && ((ChatActivity) baseFragment).getChatMode() != ChatActivity.MODE_QUICK_REPLIES) {
+                    beforeAfterButton = buttonsCount++;
+                }
                 documentButton = buttonsCount++;
                 if (MessagesController.getInstance(currentAccount).config.walletAvailable.get() && ((ChatActivity) baseFragment).getChatMode() == ChatActivity.MODE_DEFAULT && isMoneyTabRecipient(user)) {
                     moneyButton = buttonsCount++;

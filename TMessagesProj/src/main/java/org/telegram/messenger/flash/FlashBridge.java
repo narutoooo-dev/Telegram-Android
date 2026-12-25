@@ -1918,6 +1918,9 @@ public final class FlashBridge {
             } else if ("app_config".equals(table)
                     || "feature_flags".equals(table)
                     || "app_limits".equals(table)) {
+                // Before/After scope flip applies realtime, no restart.
+                beforeAfterFlagAt = 0;
+                refreshBeforeAfterFlag();
                 // Admin rollout/config change: reload config + dialogs
                 // so gated surfaces move without an app restart.
                 loadAppConfig(() -> AndroidUtilitiesRun(() -> {
@@ -2506,13 +2509,22 @@ public final class FlashBridge {
             if (pkg != null && pkg.contains("debug")) {
                 return "before_after_debug";
             }
+            // Debug build shares the Release package name; the
+            // debuggable flag is the only truthful variant signal.
+            android.content.Context ctx = org.telegram.messenger
+                    .ApplicationLoader.applicationContext;
+            if (ctx != null && (ctx.getApplicationInfo().flags
+                    & android.content.pm.ApplicationInfo
+                            .FLAG_DEBUGGABLE) != 0) {
+                return "before_after_debug";
+            }
             return "before_after_release";
         } catch (Throwable e) {
             return "before_after_release";
         }
     }
 
-    static boolean beforeAfterActive() {
+    public static boolean beforeAfterActive() {
         refreshBeforeAfterFlag();
         return beforeAfterEnabled;
     }
@@ -5793,16 +5805,27 @@ public final class FlashBridge {
         if (kind == null) kind = "text";
         String text = msg.optString("text", "");
         message.message = text == null ? "" : text;
-        if (msg.optBoolean("before_after", false) && beforeAfterActive()) {
-            // Before/After (Beta variants only, 2026-12-24): the
-            // pair marker + order live on the server row, so every
-            // device sees the same pair; Beta renders the Fusha
-            // labels inside the original photo bubble caption.
-            // Release/Admin/Standalone/Huawei/Debug render the
-            // underlying grouped photos unchanged.
-            String label = "\u0642\u0628\u0644 / \u0628\u0639\u062f";
-            message.message = message.message.isEmpty() ? label
-                    : label + "\n" + message.message;
+        // Before/After: one row, media = before photo,
+        // media.after_photo = after photo (order on the server).
+        // The cell slider reads params; caption stays the user's.
+        // Rendering is never gated: old pairs always show, the flag
+        // only gates sending new ones from the attach menu.
+        JSONObject baMedia = msg.optJSONObject("media");
+        JSONObject afterPhoto = baMedia == null ? null
+                : baMedia.optJSONObject("after_photo");
+        if ((msg.optBoolean("before_after", false) || afterPhoto != null)
+                && afterPhoto != null
+                && cleanText(afterPhoto.optString("path", null)) != null) {
+            try {
+                if (message.params == null) {
+                    message.params = new HashMap<>();
+                }
+                message.params.put("before_after", "1");
+                message.params.put("before_after_after",
+                        java.net.URLEncoder.encode(
+                                afterPhoto.toString(), "UTF-8"));
+                message.grouped_id = 0;
+            } catch (Exception ignored) {}
         }
         message.out = sender != null && sender.equals(client().getUserId());
         // Original semantics: unread=true until the relevant read marker
@@ -11203,6 +11226,65 @@ public final class FlashBridge {
         return found.startsWith("http") ? found : "https://" + found;
     }
 
+    public interface BeforeAfterCallback {
+        void onAfter(JSONObject afterPhoto);
+    }
+
+    /** Upload the second (after) photo of a Before/After pair:
+     *  decode, honour EXIF orientation, cap at 2560px, JPEG. The
+     *  before photo goes through the original upload path; this
+     *  mirrors its result shape (mediaJson) for media.after_photo. */
+    public static void uploadBeforeAfterAfter(String localPath,
+            String chatUuid, BeforeAfterCallback callback) {
+        new Thread(() -> {
+            try {
+                android.graphics.BitmapFactory.Options bounds =
+                        new android.graphics.BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                android.graphics.BitmapFactory.decodeFile(localPath, bounds);
+                int sample = 1;
+                while (Math.max(bounds.outWidth, bounds.outHeight)
+                        / (sample * 2) >= 2560) {
+                    sample *= 2;
+                }
+                android.graphics.BitmapFactory.Options opts =
+                        new android.graphics.BitmapFactory.Options();
+                opts.inSampleSize = sample;
+                android.graphics.Bitmap bitmap = android.graphics
+                        .BitmapFactory.decodeFile(localPath, opts);
+                if (bitmap == null) { callback.onAfter(null); return; }
+                int orientation = org.telegram.messenger.AndroidUtilities
+                        .getImageOrientation(localPath).first;
+                if (orientation != 0) {
+                    android.graphics.Matrix matrix =
+                            new android.graphics.Matrix();
+                    matrix.postRotate(orientation);
+                    bitmap = android.graphics.Bitmap.createBitmap(bitmap,
+                            0, 0, bitmap.getWidth(), bitmap.getHeight(),
+                            matrix, true);
+                }
+                java.io.ByteArrayOutputStream out =
+                        new java.io.ByteArrayOutputStream();
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG,
+                        90, out);
+                byte[] bytes = out.toByteArray();
+                String prefix = chatUuid + "/" + client().getUserId();
+                String path = FlashFiles.newPath(prefix,
+                        "after.jpg", "image/jpeg");
+                int w = bitmap.getWidth(), h = bitmap.getHeight();
+                FlashFiles.upload("media", path, bytes, "image/jpeg",
+                        () -> callback.onAfter(FlashFiles.mediaJson(
+                                "media", path, "image/jpeg", w, h, 0,
+                                bytes.length, "after.jpg", "photo")),
+                        () -> callback.onAfter(null));
+            } catch (Throwable e) {
+                if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+                FileLog.e(e);
+                callback.onAfter(null);
+            }
+        }).start();
+    }
+
     static void uploadInputMedia(TLRPC.InputMedia input, String bucket, String prefix,
                                  MediaCallback callback) {
         // Spoiler / self-destruct TTL ride on every InputMedia; the old
@@ -12655,7 +12737,15 @@ public final class FlashBridge {
                             ? "r" + randomId
                             : UUID.randomUUID().toString())
                     .put("p_silent", silent);
-            if (groupedId != null) args.put("p_grouped_id", groupedId);
+            boolean beforeAfter = sentMedia.optJSONObject("after_photo") != null
+                    && cleanText(sentMedia.optJSONObject("after_photo")
+                            .optString("path", null)) != null;
+            if (beforeAfter) {
+                sentMedia.put("before_after", true);
+                args.put("p_before_after", true);
+            } else if (groupedId != null) {
+                args.put("p_grouped_id", groupedId);
+            }
             int ttl = mediaJson.optInt("ttl_seconds", 0);
             if (ttl > 0) args.put("p_ttl_seconds", ttl);
             if (replyTo != null) {
@@ -13894,7 +13984,8 @@ public final class FlashBridge {
                 } else {
                     JSONObject merged = newMedia;
                     for (String key : new String[]{"quote", "forward", "rich",
-                            "effect", "webpage", "invert_media"}) {
+                            "effect", "webpage", "invert_media",
+                            "after_photo", "before_after"}) {
                         if (media.has(key) && !merged.has(key)) {
                             merged.put(key, media.get(key));
                         }

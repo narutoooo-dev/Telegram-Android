@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="BeforeAfterAttach">إرسال كقبل / بعد</string>
+    <string name="BeforeAfterBefore">قبل</string>
+    <string name="BeforeAfterAfter">بعد</string>
+    <string name="BeforeAfterSelectTwo">اختر صورتين بالترتيب: الأولى قبل والثانية بعد</string>
+</resources>

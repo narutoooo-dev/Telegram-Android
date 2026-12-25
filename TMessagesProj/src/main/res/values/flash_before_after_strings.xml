@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="BeforeAfterAttach">Before / After</string>
+    <string name="BeforeAfterBefore">Before</string>
+    <string name="BeforeAfterAfter">After</string>
+    <string name="BeforeAfterSelectTwo">Select two photos in order: the first is Before and the second is After</string>
+</resources>
