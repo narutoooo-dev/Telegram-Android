@@ -55,7 +55,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 
 /**
- * Flash Admin (org.flash.messenger.admin).
+ * Flash X Admin (org.flash.messenger.admin).
  * UI is built ONLY from the fork's original Telegram components:
  * LoginActivity original phone-stage components (RLottieImageView, OutlineTextContainerView,
  * EditTextBoldCursor, FragmentFloatingButton + TransformableLoginButtonView),
@@ -324,6 +324,41 @@ public class MainActivity extends Activity {
         TextInfoPrivacyCell cell = new TextInfoPrivacyCell(this);
         cell.setText(text);
         root.addView(cell, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+    }
+
+    /**
+     * Same footer logic as the main app settings/profile footer
+     * (SettingsActivity.getVersionName): app name with its version on
+     * top, copyright line under it, no universal/abi line. The Admin
+     * name stays distinct so the two apps are never confused.
+     */
+    private String adminFooterText() {
+        try {
+            android.content.pm.PackageInfo pInfo = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0);
+            return String.format(java.util.Locale.US,
+                    "Flash X Admin v%s\n\u00A9\uFE0F Flash Team - 2026",
+                    pInfo.versionName);
+        } catch (Exception e) {
+            return "Flash X Admin\n\u00A9\uFE0F Flash Team - 2026";
+        }
+    }
+
+    private TextInfoPrivacyCell adminFooterCell() {
+        TextInfoPrivacyCell cell = new TextInfoPrivacyCell(this);
+        cell.getTextView().setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.getTextView().setTextColor(
+                Theme.getColor(Theme.key_windowBackgroundWhiteGrayText3));
+        cell.getTextView().setMovementMethod(null);
+        cell.setText(adminFooterText());
+        cell.getTextView().setPadding(0, AndroidUtilities.dp(14),
+                0, AndroidUtilities.dp(14));
+        return cell;
+    }
+
+    private void adminFooter() {
+        root.addView(adminFooterCell(), LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
     }
 
@@ -1201,6 +1236,11 @@ public class MainActivity extends Activity {
         icon.setDrawBackground(false);
         floating.addView(icon, LayoutHelper.createFrame(56, 56, Gravity.CENTER));
         floating.addAdditionalView(icon);
+        View footerSpacer = new View(this);
+        column.addView(footerSpacer, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, 0, 1f));
+        column.addView(adminFooterCell(), LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         frame.addView(floating, FragmentFloatingButton.createDefaultLayoutParamsBig());
         floating.setOnClickListener(v -> {
             if (pendingSessionId == null) {
@@ -1338,6 +1378,8 @@ public class MainActivity extends Activity {
             clearSessionLocal();
             showLogin();
         });
+        shadow();
+        adminFooter();
     }
 
     // ---------- home: owner profile preview + stats detail cells + icon menu ----------
@@ -1402,6 +1444,7 @@ public class MainActivity extends Activity {
                         }));
         logout.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         shadow();
+        adminFooter();
         rpc("admin_stats", new JSONObject(), (rows, error) -> ui(() -> {
             statsBox.removeAllViews();
             if (rows != null && rows.length() > 0) {
@@ -5881,6 +5924,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 
