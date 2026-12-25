@@ -2,6 +2,7 @@ package org.telegram.messenger.flash;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.telegram.messenger.FileLog;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.RequestDelegate;
@@ -2594,6 +2595,7 @@ final class FlashExtra {
             FlashBridge.client().rpc("resolve_phone", args,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
+                          try {
                             JSONObject profile = rows.length() > 0
                                     ? rows.optJSONObject(0) : null;
                             if (profile == null) {
@@ -2607,6 +2609,15 @@ final class FlashExtra {
                             res.peer = peer;
                             res.users.add(FlashBridge.toUser(profile, false));
                             FlashBridge.ok(cb, res);
+                          } catch (Throwable e) {
+                            // Never leave the New Contact phone check
+                            // spinning: safeSuccess swallows throws.
+                            if (e instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) e;
+                            }
+                            FileLog.e("resolvePhone mapping", e);
+                            FlashBridge.err(cb, 400, "PHONE_NOT_OCCUPIED");
+                          }
                         }
                         @Override public void onError(int code, String msg) {
                             FlashBridge.err(cb, 400, "PHONE_NOT_OCCUPIED");
@@ -3343,6 +3354,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 

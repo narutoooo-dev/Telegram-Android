@@ -7784,6 +7784,15 @@ public class MessagesController extends BaseController implements NotificationCe
         return dialogsEndReached.get(folderId);
     }
 
+    /** Flash fork: the internal dialogs load is the complete server
+     *  list (all folders), so no folder has another page. Without
+     *  this the archive folder kept endReached=false (only set when
+     *  1..19 archived dialogs existed) and showed the skeleton row. */
+    public void putDialogsEndReached(int folderId) {
+        dialogsEndReached.put(folderId, true);
+        serverDialogsEndReached.put(folderId, true);
+    }
+
     public boolean isLoadingDialogs(int folderId) {
         return loadingDialogs.get(folderId);
     }
@@ -11919,7 +11928,30 @@ public class MessagesController extends BaseController implements NotificationCe
 
                 if (loadType != DIALOGS_LOAD_TYPE_CHANNEL && loadType != DIALOGS_LOAD_TYPE_UNKNOWN && loadType != DIALOGS_LOAD_TYPE_FILTER_CACHE) {
                     if (!migrate) {
-                        dialogsEndReached.put(folderId, (dialogsRes.dialogs.size() == 0 || dialogsRes.dialogs.size() != count) && loadType == 0);
+                        // Flash fork: get_dialogs_full returns the
+                        // complete list and res.count is the number
+                        // matching this request before the page limit,
+                        // so count <= size means this page is the last
+                        // one even when size == requested count. A
+                        // cache load (loadType 1) must never clear an
+                        // end already reached: it flipped the flag
+                        // back to false after the server load, the
+                        // adapter re-added the flicker/skeleton row,
+                        // and checkListLoad then only ever reloaded
+                        // from cache (loadFromCache = !endReached),
+                        // so the skeleton never resolved. Preserve
+                        // the flag on cache loads; serverDialogsEndReached
+                        // below still drives the server fetch.
+                        boolean endReached;
+                        if (loadType == DIALOGS_LOAD_TYPE_CACHE) {
+                            endReached = dialogsEndReached.get(folderId);
+                        } else {
+                            endReached = loadType == 0
+                                    && (dialogsRes.dialogs.size() == 0
+                                        || dialogsRes.dialogs.size() != count
+                                        || dialogsRes.count <= dialogsRes.dialogs.size());
+                        }
+                        dialogsEndReached.put(folderId, endReached);
                         if (archivedDialogsCount > 0 && archivedDialogsCount < 20 && folderId == 0) {
                             dialogsEndReached.put(1, true);
                             long[] dialogsLoadOffsetArchived = getUserConfig().getDialogLoadOffsets(folderId);
@@ -11927,8 +11959,8 @@ public class MessagesController extends BaseController implements NotificationCe
                                 serverDialogsEndReached.put(1, true);
                             }
                         }
-                        if (!fromCache) {
-                            serverDialogsEndReached.put(folderId, (dialogsRes.dialogs.size() == 0 || dialogsRes.dialogs.size() != count) && loadType == 0);
+                        if (!fromCache && loadType == 0) {
+                            serverDialogsEndReached.put(folderId, endReached);
                         }
                     }
                 }

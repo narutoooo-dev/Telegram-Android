@@ -684,13 +684,16 @@ public final class FlashFiles {
         if (req.location instanceof TLRPC.TL_inputPeerPhotoFileLocation) {
             TLRPC.TL_inputPeerPhotoFileLocation peerLocation =
                     (TLRPC.TL_inputPeerPhotoFileLocation) req.location;
-            FlashBridge.resolvePeerAvatar(peerLocation.peer, path -> {
-                if (path == null) {
-                    FlashBridge.err(cb, 404, "FILE_REFERENCE_EXPIRED");
-                } else {
-                    downloadRange("avatars", path, req.offset, req.limit, cb);
-                }
-            });
+            FlashBridge.resolvePeerAvatar(peerLocation.peer,
+                    (bucket, path) -> {
+                        if (bucket == null || path == null) {
+                            FlashBridge.err(cb, 404,
+                                    "FILE_REFERENCE_EXPIRED");
+                        } else {
+                            downloadRange(bucket, path,
+                                    req.offset, req.limit, cb);
+                        }
+                    });
             return;
         }
         FlashBridge.err(cb, 404, "FILE_REFERENCE_EXPIRED");

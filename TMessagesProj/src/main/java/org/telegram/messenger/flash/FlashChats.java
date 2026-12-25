@@ -2,6 +2,7 @@ package org.telegram.messenger.flash;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.telegram.messenger.FileLog;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -5755,12 +5756,25 @@ final class FlashChats {
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             FlashBridge.loadProfiles(single(userId), users -> {
-                                for (TLRPC.User user : users) {
-                                    user.contact = true;
+                                try {
+                                    for (TLRPC.User user : users) {
+                                        user.contact = true;
+                                    }
+                                    TLRPC.TL_updates res =
+                                            new TLRPC.TL_updates();
+                                    res.users.addAll(users);
+                                    FlashBridge.ok(cb, res);
+                                } catch (Throwable e) {
+                                    if (e instanceof VirtualMachineError) {
+                                        throw (VirtualMachineError) e;
+                                    }
+                                    FileLog.e("addContact answer", e);
+                                    // Row already saved server-side;
+                                    // still answer so the original
+                                    // screen stops loading.
+                                    FlashBridge.ok(cb,
+                                            new TLRPC.TL_updates());
                                 }
-                                TLRPC.TL_updates res = new TLRPC.TL_updates();
-                                res.users.addAll(users);
-                                FlashBridge.ok(cb, res);
                             });
                         }
                         @Override public void onError(int code, String msg) {
@@ -5982,7 +5996,13 @@ final class FlashChats {
             return;
         }
         TLRPC.TL_inputPhoneContact contact = contacts.get(index);
-        Runnable next = () -> importContactAt(contacts, index + 1, res, cb);
+        java.util.concurrent.atomic.AtomicBoolean advanced =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable next = () -> {
+            if (advanced.compareAndSet(false, true)) {
+                importContactAt(contacts, index + 1, res, cb);
+            }
+        };
         if (contact == null || contact.phone == null
                 || contact.phone.trim().isEmpty()) {
             next.run();
@@ -5994,6 +6014,7 @@ final class FlashChats {
             FlashBridge.client().rpc("resolve_phone", args,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
+                          try {
                             JSONObject profile = rows.length() > 0
                                     ? rows.optJSONObject(0) : null;
                             String userId = profile == null ? null
@@ -6042,6 +6063,19 @@ final class FlashChats {
                             } catch (Exception e) {
                                 next.run();
                             }
+                          } catch (Throwable e) {
+                            // Mapping throw (e.g. toUser on a partial
+                            // profile row): the chain MUST still
+                            // advance or the original New Contact
+                            // sheet spins forever with no answer.
+                            // FlashSupabaseClient.safeSuccess would
+                            // otherwise swallow this silently.
+                            if (e instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) e;
+                            }
+                            FileLog.e("importContacts mapping", e);
+                            next.run();
+                          }
                         }
                         @Override public void onError(int code, String msg) {
                             next.run();
@@ -7674,6 +7708,7 @@ final class FlashChats {
                 });
     }
 }
+
 
 
 

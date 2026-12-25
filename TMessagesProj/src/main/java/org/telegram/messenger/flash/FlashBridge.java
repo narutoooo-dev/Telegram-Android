@@ -1228,6 +1228,7 @@ public final class FlashBridge {
                 // Settings/privacy (track J): realtime row is raw;
                 // re-read scrubbed so tightening photo/about/last-seen
                 // actually removes it on the second account live.
+                invalidateAvatarCache(record.optString("id", null));
                 ArrayList<String> one = new ArrayList<>();
                 one.add(record.optString("id"));
                 loadProfiles(one, users -> {
@@ -1252,6 +1253,7 @@ public final class FlashBridge {
                 // through and the dialog stayed until a manual resync.
                 loadDialogs(null);
             } else if ("profiles".equals(table) && record != null) {
+                invalidateAvatarCache(record.optString("id", null));
                 TLRPC.TL_updates updates = new TLRPC.TL_updates();
                 TLRPC.TL_user user = toUser(record,
                         record.optString("id").equals(client().getUserId()));
@@ -1278,6 +1280,10 @@ public final class FlashBridge {
                 // the original profile + chat list without a reload.
                 // botUser() recomputes bot_can_edit for THIS viewer, so
                 // the pencil never leaks to appointed/ordinary accounts.
+                invalidateAvatarCache(record.optString("id", null));
+                botRowCache.put(record.optString("id"), record);
+                botRowCacheAt.put(record.optString("id"),
+                        System.currentTimeMillis());
                 ensureSelfProfile(() -> {
                     TLRPC.TL_updates updates = new TLRPC.TL_updates();
                     TLRPC.TL_user user = botUser(record);
@@ -1435,6 +1441,7 @@ public final class FlashBridge {
                             }
                         });
             } else if ("chats".equals(table) && record != null) {
+                invalidateAvatarCache(record.optString("id", null));
                 noteNoForwards(record);
                 // Settings/theme/background changed on another device or
                 // by another admin: push the chat object + the original
@@ -4374,9 +4381,26 @@ public final class FlashBridge {
                 }));
     }
 
+    /** A peer photo changed server-side: drop the 5-minute avatar
+     *  path cache (incl. negative answers) and the 60-second bot row
+     *  cache, or the new photo stays a letter avatar until expiry. */
+    static void invalidateAvatarCache(String uuid) {
+        if (uuid == null || uuid.isEmpty()) return;
+        avatarPathCache.remove("user:" + uuid);
+        avatarPathCacheAt.remove("user:" + uuid);
+        avatarPathCache.remove("chat:" + uuid);
+        avatarPathCacheAt.remove("chat:" + uuid);
+        botRowCache.remove(uuid);
+        botRowCacheAt.remove(uuid);
+    }
+
     /** Push a fresh bot row into the original UI (profile/chat list). */
     static void pushBotRow(JSONObject bot) {
         if (bot == null) return;
+        invalidateAvatarCache(bot.optString("id", null));
+        botRowCache.put(bot.optString("id"), bot);
+        botRowCacheAt.put(bot.optString("id"),
+                System.currentTimeMillis());
         TLRPC.TL_updates updates = new TLRPC.TL_updates();
         TLRPC.TL_user user = botUser(bot);
         updates.users.add(user);
@@ -7232,12 +7256,21 @@ public final class FlashBridge {
                                                     && d.top_message
                                                         >= req.offset_id));
                                     }
+                                    // res.count = dialogs matching this
+                                    // request BEFORE the page limit, so
+                                    // the loader can tell a complete
+                                    // page (count <= returned) from a
+                                    // truncated one even when the page
+                                    // is exactly req.limit long. Setting
+                                    // it to the truncated size made an
+                                    // exact-limit complete page look
+                                    // like more pages exist (skeleton).
+                                    res.count = res.dialogs.size();
                                     if (req.limit > 0
                                             && res.dialogs.size() > req.limit) {
                                         res.dialogs.subList(req.limit,
                                                 res.dialogs.size()).clear();
                                     }
-                                    res.count = res.dialogs.size();
                                 }
                                 // Heal false local read state: the
                                 // original dialogs_read_*_max maps only
@@ -7282,6 +7315,12 @@ public final class FlashBridge {
                                                     res, null, null, 0, 0,
                                                     res.dialogs.size() + 1,
                                                     0, false, false, false);
+                                            // Complete list, all folders:
+                                            // archive has no next page
+                                            // either (its skeleton row
+                                            // otherwise never cleared
+                                            // when 0 or >=20 archived).
+                                            controller.putDialogsEndReached(1);
                                             NotificationCenter.getInstance(
                                                     UserConfig.selectedAccount)
                                                     .postNotificationName(
@@ -8393,8 +8432,20 @@ public final class FlashBridge {
             String me = client().getUserId();
             synchronized (result) {
                 for (JSONObject profile : profileRows) {
-                    result.add(toUser(profile, me != null
-                            && me.equals(profile.optString("id"))));
+                    try {
+                        result.add(toUser(profile, me != null
+                                && me.equals(profile.optString("id"))));
+                    } catch (Throwable e) {
+                        // One unmappable row must not kill the whole
+                        // join: callers (add-contact, contacts list,
+                        // profile) wait on this callback to stop
+                        // their loading state, and safeSuccess
+                        // swallows the throw silently.
+                        if (e instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) e;
+                        }
+                        FileLog.e("loadProfiles toUser", e);
+                    }
                 }
                 for (TLRPC.User bot : bots) {
                     boolean present = false;
@@ -10477,41 +10528,65 @@ public final class FlashBridge {
 
     interface StringCallback { void onString(String value); }
 
-    static void resolvePeerAvatar(TLRPC.InputPeer input, StringCallback callback) {
+    interface AvatarFileCallback {
+        void onAvatar(String bucket, String path);
+    }
+
+    /**
+     * Peer-photo downloads carry no file_reference (FileLoadOperation
+     * builds TL_inputPeerPhotoFileLocation from peer + photo_id only),
+     * so the storage bucket/path must be resolved server-side here.
+     * Bots have no profiles row: BotFather's photo lives in
+     * bots.photo_url / bots.photo_media, and resolving only
+     * profiles.avatar_url answered FILE_REFERENCE_EXPIRED for every
+     * bot, leaving the letter avatar in list/profile/search even
+     * though botUser() had built a real photo object.
+     */
+    static void resolvePeerAvatar(TLRPC.InputPeer input,
+                                  AvatarFileCallback callback) {
         peerIds(input, (authorId, chatId, peer) -> {
             String cacheKey = chatId != null ? "chat:" + chatId
                     : authorId != null ? "user:" + authorId : null;
             if (cacheKey != null) {
-                String cachedPath = avatarPathCache.get(cacheKey);
+                String cached = avatarPathCache.get(cacheKey);
                 Long at = avatarPathCacheAt.get(cacheKey);
-                if (cachedPath != null && at != null
+                if (cached != null && at != null
                         && System.currentTimeMillis() - at < 300_000L) {
-                    callback.onString(cachedPath.isEmpty()
-                            ? null : cachedPath);
+                    int sep = cached.indexOf('\n');
+                    if (sep > 0) {
+                        callback.onAvatar(cached.substring(0, sep),
+                                cached.substring(sep + 1));
+                    } else {
+                        callback.onAvatar(null, null);
+                    }
                     return;
                 }
             }
-            java.util.function.Consumer<String> answer = path -> {
-                if (cacheKey != null) {
-                    avatarPathCache.put(cacheKey,
-                            path == null ? "" : path);
-                    avatarPathCacheAt.put(cacheKey,
-                            System.currentTimeMillis());
-                }
-                callback.onString(path);
-            };
+            java.util.function.BiConsumer<String, String> answer =
+                    (bucket, path) -> {
+                        if (cacheKey != null) {
+                            avatarPathCache.put(cacheKey,
+                                    bucket == null || path == null
+                                            ? "" : bucket + "\n" + path);
+                            avatarPathCacheAt.put(cacheKey,
+                                    System.currentTimeMillis());
+                        }
+                        callback.onAvatar(bucket, path);
+                    };
             if (chatId != null) {
                 client().select("chats", "id=eq." + chatId + "&select=avatar_url",
                         new FlashSupabaseClient.Callback<JSONArray>() {
                             @Override public void onSuccess(JSONArray rows) {
                                 JSONObject row = rows.length() > 0
                                         ? rows.optJSONObject(0) : null;
-                                answer.accept(row == null ? null
+                                String path = row == null ? null
                                         : FlashFiles.avatarPath(
-                                                row.optString("avatar_url", null)));
+                                                row.optString("avatar_url", null));
+                                answer.accept(path == null ? null : "avatars",
+                                        path);
                             }
                             @Override public void onError(int code, String msg) {
-                                answer.accept(null);
+                                answer.accept(null, null);
                             }
                         });
             } else if (authorId != null) {
@@ -10520,18 +10595,56 @@ public final class FlashBridge {
                             @Override public void onSuccess(JSONArray rows) {
                                 JSONObject row = rows.length() > 0
                                         ? rows.optJSONObject(0) : null;
-                                answer.accept(row == null ? null
+                                String path = row == null ? null
                                         : FlashFiles.avatarPath(
-                                                row.optString("avatar_url", null)));
+                                                row.optString("avatar_url", null));
+                                if (path != null) {
+                                    answer.accept("avatars", path);
+                                } else {
+                                    resolveBotAvatar(authorId, answer);
+                                }
                             }
                             @Override public void onError(int code, String msg) {
-                                answer.accept(null);
+                                resolveBotAvatar(authorId, answer);
                             }
                         });
             } else {
-                answer.accept(null);
+                answer.accept(null, null);
             }
         });
+    }
+
+    /** Bot peer photo, mirroring botUser(): photo_media (its own
+     *  bucket, usually media) wins over photo_url (avatars bucket). */
+    private static void resolveBotAvatar(
+            String botId,
+            java.util.function.BiConsumer<String, String> answer) {
+        client().select("bots",
+                "id=eq." + botId + "&select=photo_url,photo_media",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject bot = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        if (bot == null) {
+                            answer.accept(null, null);
+                            return;
+                        }
+                        JSONObject media = bot.optJSONObject("photo_media");
+                        if (media != null
+                                && !media.optString("path", "").isEmpty()) {
+                            answer.accept(
+                                    media.optString("bucket", "media"),
+                                    media.optString("path", ""));
+                            return;
+                        }
+                        String path = FlashFiles.avatarPath(
+                                bot.optString("photo_url", null));
+                        answer.accept(path == null ? null : "avatars", path);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        answer.accept(null, null);
+                    }
+                });
     }
 
     interface MediaCallback { void onMedia(JSONObject media, String kind); }
