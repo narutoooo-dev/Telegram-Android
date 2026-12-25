@@ -1500,9 +1500,9 @@ public final class FlashBridge {
             TLRPC.Peer peer = peerCache[currentAccount()].get(chatUuid);
             boolean mine = userId.equals(client().getUserId());
             if (peer == null) {
-                Map<String, Integer>[] caches = mine
-                        ? inboxSeqByChat : outboxSeqByChat;
-                Map<String, Integer> cache = caches[currentAccount()];
+                Map<String, Integer> cache = mine
+                        ? inboxSeqByChat[currentAccount()]
+                        : outboxSeqByChat[currentAccount()];
                 Integer prev = cache.get(chatUuid);
                 cache.put(chatUuid,
                         prev == null ? seq : Math.max(prev, seq));
@@ -15391,6 +15391,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 
