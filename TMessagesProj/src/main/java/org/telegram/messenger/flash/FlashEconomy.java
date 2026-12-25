@@ -2876,6 +2876,19 @@ public final class FlashEconomy {
                                 @Override public void onSuccess(JSONArray rows) {
                                     JSONObject row = rows.length() > 0
                                             ? rows.optJSONObject(0) : null;
+                                    // Paint the edited menu / next
+                                    // prompt in the OPEN chat now;
+                                    // realtime alone left the tap
+                                    // looking ignored on a dead join
+                                    // until exit/re-enter (BotFather).
+                                    String resultId = row == null ? null
+                                            : FlashBridge.cleanText(
+                                                    row.optString(
+                                                            "message_id",
+                                                            null));
+                                    FlashBridge.deliverBotCallbackMessage(
+                                            chatId, peerTl, messageUuid,
+                                            resultId, req.msg_id);
                                     TLRPC.TL_messages_botCallbackAnswer answer =
                                             new TLRPC.TL_messages_botCallbackAnswer();
                                     String text = row == null ? ""
@@ -3317,8 +3330,3 @@ public final class FlashEconomy {
         FlashCalls.realtimeCall(record);
     }
 }
-
-
-
-
-

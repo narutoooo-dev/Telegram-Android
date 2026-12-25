@@ -784,6 +784,12 @@ public final class FlashBridge {
     private static final Map<String, String> directChatCache =
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final Set<String> seenMessageIds[] = perAccountSets();
+    // Message ids whose realtime delivery threw once and was retried
+    // via fetchNewerMessages; a second failure is not retried again
+    // (deterministic bad row), history/re-entry remains the heal.
+    private static final Set<String> realtimeRecoveredIds[] =
+            perAccountSets();
+    private static final long[] lastDeltaResyncAt = new long[4];
     // Last truthful read markers seen per chat (dialogs/history/realtime),
     // so a dialogs snapshot taken before a realtime receipt cannot
     // regress ticks, and history can render ticks before its marker
@@ -2369,6 +2375,34 @@ public final class FlashBridge {
             // dialogs/profile/story surfaces above update instantly.
         } catch (Exception e) {
             FileLog.e(e);
+            // A throw after the dedup mark (toMessage/push) used to
+            // lose this INSERT for the whole session: seenMessageIds
+            // dropped the realtime copy and registerMessageRow had
+            // already advanced the seq cursor past it, so delta
+            // resync never refetched it -- the BotFather reply only
+            // appeared after leaving/re-entering. Un-consume dedup
+            // and refetch the seq window once.
+            if ("messages".equals(table) && "INSERT".equals(event)
+                    && record != null) {
+                String id = record.optString("id", null);
+                String chatUuid = cleanText(
+                        record.optString("chat_id", null));
+                long seq = record.optLong("seq", 0);
+                if (id != null && chatUuid != null && seq > 1
+                        && realtimeRecoveredIds[currentAccount()]
+                                .add(id)) {
+                    seenMessageIds[currentAccount()].remove(id);
+                    TLRPC.Peer peer =
+                            peerCache[currentAccount()].get(chatUuid);
+                    if (peer != null) {
+                        FlashGuard.delayed("rt-recover-" + id, 800,
+                                () -> fetchNewerMessages(chatUuid, peer,
+                                        (int) seq - 1));
+                    } else {
+                        loadDialogs(null);
+                    }
+                }
+            }
         }
     }
 
@@ -3166,6 +3200,14 @@ public final class FlashBridge {
             if (now - lastStartupSyncAt[currentAccount()] < 15_000) {
                 FlashConnection.refresh();
                 try { startRealtime(); } catch (Throwable e) {
+                    if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+                    FileLog.e(e);
+                }
+                // Return from background: the socket can survive
+                // frozen with no reconnect event, so missed INSERTs
+                // (BotFather/bot replies) need the seq-delta merge
+                // here too; deltaResync throttles itself.
+                try { deltaResync(); } catch (Throwable e) {
                     if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
                     FileLog.e(e);
                 }
@@ -8932,6 +8974,11 @@ public final class FlashBridge {
      * a delta row belongs to a chat this device does not know yet.
      */
     private static void deltaResync() {
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastDeltaResyncAt[currentAccount()] < 5_000) {
+            return;
+        }
+        lastDeltaResyncAt[currentAccount()] = nowMs;
         FlashSecret.syncSoon(true);
         long after = globalMaxSeq[currentAccount()].get();
         if (after <= 0 || !client().isLoggedIn()) {
@@ -8951,10 +8998,28 @@ public final class FlashBridge {
                             row.optString("chat_id", null));
                     if (chatUuid == null
                             || peerCache[currentAccount()].get(chatUuid) == null) {
+                        // Advance the seq cursor even when skipping:
+                        // otherwise every resync refetches this same
+                        // window forever and newer rows behind it
+                        // (BotFather reply in a known chat) never
+                        // arrive. Dialogs + its top-delta deliver
+                        // this chat's rows once the peer exists;
+                        // seenMessageIds is NOT marked here.
+                        registerMessageRow(row);
                         needDialogs = true;
                         continue;
                     }
                     handleRealtimeChange("messages", "INSERT", row, null);
+                }
+                if (rows.length() >= 200) {
+                    // Full window: more missed rows may sit behind
+                    // it. Continue from the advanced cursor instead
+                    // of stopping at 200 (loss after a long offline
+                    // stretch); the throttle is bypassed by clearing
+                    // the stamp, the delayed call re-stamps it.
+                    lastDeltaResyncAt[currentAccount()] = 0;
+                    FlashGuard.delayed("delta-resync-more", 600,
+                            FlashBridge::deltaResync);
                 }
                 refreshMyReadMarkers();
                 // Deletes/edits/other-party read markers missed while
@@ -12756,10 +12821,18 @@ public final class FlashBridge {
                             JSONObject row = rows.optJSONObject(i);
                             if (row == null) continue;
                             registerMessageRow(row);
+                            if (seenMessageIds[currentAccount()]
+                                    .contains(row.optString("id"))) {
+                                continue;
+                            }
+                            // Build BEFORE consuming dedup: a throw
+                            // in toMessage after the seen mark lost
+                            // the reply for the session (realtime
+                            // copy dropped as duplicate).
+                            TLRPC.Message message = toMessage(row, peer);
                             if (!seenMessageIds[currentAccount()].add(row.optString("id"))) {
                                 continue;
                             }
-                            TLRPC.Message message = toMessage(row, peer);
                             message.unread = true;
                             TLRPC.TL_updates updates =
                                     new TLRPC.TL_updates();
@@ -12796,13 +12869,70 @@ public final class FlashBridge {
                         }
                     }
                     @Override public void onError(int code, String msg) {
-                        // Realtime remains the delivery path; this fetch
-                        // is only an immediacy guarantee after send.
+                        // A failed immediacy fetch must not silently
+                        // fall back to a possibly dead socket: retry
+                        // on the same schedule as the empty case.
                         FileLog.e("FlashBridge fetchNewer failed: " + msg);
+                        if (attempt < 3) {
+                            long delay = attempt == 0 ? 800
+                                    : attempt == 1 ? 2000 : 4000;
+                            FlashGuard.delayed(
+                                    "bot-reply-" + chatUuid + "-" + afterSeq,
+                                    delay,
+                                    () -> fetchNewerMessages(chatUuid, peer,
+                                            afterSeq, attempt + 1));
+                        }
                     }
                 });
     }
 
+
+    /**
+     * Inline-button (BotFather menu) result delivery: the callback RPC
+     * edits the tapped menu message or inserts the next prompt, and
+     * previously only the realtime socket repainted the open chat --
+     * a dead/expired join meant the tap looked ignored until
+     * exit/re-enter. Fetch the exact result row the RPC returned and
+     * merge it through the same edit/insert path as realtime; edit
+     * repaints are idempotent and insert dedup is by message id, so
+     * the realtime copy arriving too is harmless. Order is the
+     * server seq, never arrival order.
+     */
+    static void deliverBotCallbackMessage(String chatUuid,
+            TLRPC.Peer peer, String tappedUuid, String resultUuid,
+            int tappedSeq) {
+        if (chatUuid == null || peer == null) return;
+        cachePeer(chatUuid,
+                chatTypeOf(chatUuid) == null ? "direct"
+                        : chatTypeOf(chatUuid), peer);
+        if (resultUuid == null) {
+            // No result id (older server / refused tap): anything
+            // newer than the tapped message still paints now.
+            if (tappedSeq > 0) {
+                fetchNewerMessages(chatUuid, peer, tappedSeq);
+            }
+            return;
+        }
+        loadMessageRow(resultUuid, row -> {
+            if (row == null) {
+                if (tappedSeq > 0) {
+                    fetchNewerMessages(chatUuid, peer, tappedSeq);
+                }
+                return;
+            }
+            if (resultUuid.equals(tappedUuid)) {
+                handleRealtimeChange("messages", "UPDATE", row, null);
+            } else {
+                handleRealtimeChange("messages", "INSERT", row, null);
+                // A confirm action can also insert follow-up rows
+                // after the result; sweep the window after it.
+                long seq = row.optLong("seq", 0);
+                if (seq > 0 && seq <= Integer.MAX_VALUE) {
+                    fetchNewerMessages(chatUuid, peer, (int) seq);
+                }
+            }
+        });
+    }
 
     // ---------- rich message / rich quote serialization ----------
     // Original TL payloads ride base64 in messages.media jsonb
@@ -14959,30 +15089,3 @@ public final class FlashBridge {
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
