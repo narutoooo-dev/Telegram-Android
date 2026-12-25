@@ -10,6 +10,8 @@ import android.content.SharedPreferences;
 import android.os.Build;
 
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.Person;
+import androidx.core.app.RemoteInput;
 
 import com.google.firebase.messaging.FirebaseMessaging;
 
@@ -33,9 +35,12 @@ import java.util.Map;
  * service hands those to handlePush() here, which posts a notification
  * with the original small icon and the original open-chat intent
  * (action "com.tmessages.openchat" + userId/chatId extras, exactly what
- * LaunchActivity already handles). No new screens. Reply/mark-read
- * inline actions are NOT faked: they need the original
- * NotificationCallbackReceiver wired to our server first.
+ * LaunchActivity already handles). No new screens. Reply reuses the
+ * original WearReplyReceiver; Mark-as-read / Mute run through
+ * FlashNotificationReceiver against our server. Notifications group
+ * per chat (MessagingStyle, last messages kept) with a summary,
+ * clear when the chat is read, and dedupe against realtime delivery
+ * so push + socket never double-notify the same message.
  *
  * Push SENDING is server-side only (Firebase service-account key in
  * Supabase Edge Function secrets, entered securely by Naruto, never in
@@ -196,7 +201,111 @@ public final class FlashPush {
 
     // ---------- displaying a push (receiver side, killed app) ----------
 
+    // message uuid -> noted-at ms (realtime already delivered it).
+    private static final Map<String, Long> realtimeNoted =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    // message uuid -> pending display runnable (foreground race).
+    private static final Map<String, Runnable> pendingDisplays =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    // chat uuid -> message uuid currently displayed by push.
+    private static final Map<String, String> displayedByChat =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final android.os.Handler pushHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /** Realtime delivered this message: cancel a pending push display
+     *  for it, and clear an already-displayed push notification so the
+     *  original NotificationsController entry is the only one. */
+    public static void noteRealtimeMessage(String messageId, String chatUuid) {
+        if (messageId == null || messageId.isEmpty()) return;
+        realtimeNoted.put(messageId, System.currentTimeMillis());
+        Runnable pending = pendingDisplays.remove(messageId);
+        if (pending != null) pushHandler.removeCallbacks(pending);
+        if (chatUuid != null && messageId.equals(displayedByChat.get(chatUuid))) {
+            clearChatNotification(chatUuid);
+        }
+        // Bound the dedupe set.
+        if (realtimeNoted.size() > 200) {
+            long cutoff = System.currentTimeMillis() - 600_000;
+            realtimeNoted.entrySet().removeIf(e -> e.getValue() < cutoff);
+        }
+    }
+
+    /** Clear push notifications for a chat (read in app, mark-read
+     *  action, delete). Also drops its grouped message history. */
+    public static void clearChatNotification(String chatUuid) {
+        if (chatUuid == null || chatUuid.isEmpty()) return;
+        displayedByChat.remove(chatUuid);
+        try {
+            prefs().edit().remove("hist_" + chatUuid).apply();
+        } catch (Exception ignored) {}
+        try {
+            Context context = ApplicationLoader.applicationContext;
+            NotificationManager manager = (NotificationManager)
+                    context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            manager.cancel(chatUuid + ":0", 1001);
+            try {
+                for (android.service.notification.StatusBarNotification sbn
+                        : manager.getActiveNotifications()) {
+                    String tag = sbn.getTag();
+                    if (tag != null && tag.startsWith(chatUuid + ":")) {
+                        manager.cancel(tag, sbn.getId());
+                    }
+                }
+            } catch (Exception ignored) {}
+            // Summary only while at least one chat notification stays.
+            boolean anyLeft = false;
+            try {
+                for (android.service.notification.StatusBarNotification sbn
+                        : manager.getActiveNotifications()) {
+                    Notification n = sbn.getNotification();
+                    if ("flash_messages".equals(n.getGroup())
+                            && (n.flags & Notification
+                                    .FLAG_GROUP_SUMMARY) == 0) {
+                        anyLeft = true;
+                        break;
+                    }
+                }
+            } catch (Exception ignored) {}
+            if (!anyLeft) manager.cancel("flash_summary", 1000);
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
     public static void handlePush(Map<String, String> data) {
+        try {
+            if (data == null) return;
+            String messageId = data.getOrDefault("message_id", "");
+            if (!messageId.isEmpty()
+                    && realtimeNoted.containsKey(messageId)) {
+                return; // realtime already notified via original path
+            }
+            boolean foreground = !ApplicationLoader.mainInterfacePaused;
+            if (foreground && !messageId.isEmpty()
+                    && !"call".equals(data.get("flash_type"))) {
+                // App open: realtime + original NotificationsController
+                // own the notification (incl. open-chat suppression).
+                // Give the socket a short race window; display only
+                // if realtime is dead and never noted the message.
+                Runnable display = () -> {
+                    pendingDisplays.remove(messageId);
+                    if (!realtimeNoted.containsKey(messageId)) {
+                        displayPush(data);
+                    }
+                };
+                pendingDisplays.put(messageId, display);
+                pushHandler.postDelayed(display, 1200);
+                return;
+            }
+            displayPush(data);
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    private static void displayPush(Map<String, String> data) {
         try {
             Context context = ApplicationLoader.applicationContext;
             if (context == null || data == null) return;
@@ -204,12 +313,18 @@ public final class FlashPush {
             boolean isCall = "call".equals(type);
             String title = data.getOrDefault("title", "Flash");
             String body = data.getOrDefault("body", "");
+            String senderName = data.getOrDefault("sender_name", title);
+            String chatType = data.getOrDefault("chat_type", "direct");
+            boolean isGroup = !"direct".equals(chatType)
+                    && !"private".equals(chatType);
             long userId = parseLong(data.get("sender_dialog_id"));
             long chatId = parseLong(data.get("chat_dialog_id"));
             long topicId = parseLong(data.get("topic_id"));
             long messageSeq = parseLong(data.get("message_seq"));
             long secretChatId = parseLong(data.get("secret_chat_id"));
             String chatUuid = data.getOrDefault("chat_id", "");
+            String messageId = data.getOrDefault("message_id", "");
+            long dialogId = chatId != 0 ? -chatId : userId;
 
             ensureChannels(context);
 
@@ -219,15 +334,11 @@ public final class FlashPush {
                     | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             if (secretChatId != 0
                     && secretChatId <= Integer.MAX_VALUE) {
-                // Original openchat encId extra -> secret chat.
-                // LaunchActivity checks it only when chat/user are 0.
                 intent.putExtra("encId", (int) secretChatId);
             } else {
                 if (chatId != 0) intent.putExtra("chatId", chatId);
                 if (userId != 0) intent.putExtra("userId", userId);
             }
-            // Original LaunchActivity openchat extras: land in the
-            // exact topic/message, not the forum topic list.
             if (topicId != 0) intent.putExtra("topicId", topicId);
             if (messageSeq != 0 && messageSeq <= Integer.MAX_VALUE) {
                 intent.putExtra("message_id", (int) messageSeq);
@@ -245,7 +356,6 @@ public final class FlashPush {
                     .setSmallIcon(R.drawable.notification)
                     .setContentTitle(title)
                     .setContentText(body)
-                    .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
                     .setContentIntent(content)
                     .setAutoCancel(!isCall)
                     .setCategory(isCall ? NotificationCompat.CATEGORY_CALL
@@ -253,26 +363,162 @@ public final class FlashPush {
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setDefaults(Notification.DEFAULT_SOUND
                             | Notification.DEFAULT_VIBRATE)
-                    .setGroup(isCall ? "flash_calls" : "flash_messages");
+                    .setGroup(isCall ? "flash_calls" : "flash_messages")
+                    .setWhen(System.currentTimeMillis())
+                    .setShowWhen(true);
             if (isCall) {
                 builder.setFullScreenIntent(content, true)
                         .setOngoing(true)
                         .setTimeoutAfter(45000);
+            } else {
+                // MessagingStyle grouping per chat, like the original:
+                // last messages of this chat stack in one notification.
+                Person sender = new Person.Builder()
+                        .setName(senderName).build();
+                NotificationCompat.MessagingStyle style =
+                        new NotificationCompat.MessagingStyle(sender);
+                if (isGroup) {
+                    style.setConversationTitle(title);
+                    style.setGroupConversation(true);
+                }
+                long now = System.currentTimeMillis();
+                for (String[] past : historyOf(chatUuid)) {
+                    style.addMessage(past[1],
+                            parseLong(past[0]),
+                            new Person.Builder().setName(past[2]).build());
+                }
+                style.addMessage(body, now, sender);
+                builder.setStyle(style);
+                rememberHistory(chatUuid, now, body, senderName);
+                if (!chatUuid.isEmpty() && !messageId.isEmpty()) {
+                    displayedByChat.put(chatUuid, messageId);
+                }
+                // Reply (original WearReplyReceiver) + Mark as read +
+                // Mute. Channels cannot be replied to as a member.
+                boolean canReply = dialogId != 0 && messageSeq > 0
+                        && !"channel".equals(chatType);
+                if (canReply) {
+                    Intent replyIntent = new Intent(context,
+                            org.telegram.messenger.WearReplyReceiver.class);
+                    replyIntent.putExtra("dialog_id", dialogId);
+                    replyIntent.putExtra("max_id", (int) messageSeq);
+                    replyIntent.putExtra("topic_id", topicId);
+                    replyIntent.putExtra("currentAccount", 0);
+                    PendingIntent replyPending = PendingIntent.getBroadcast(
+                            context, requestCode, replyIntent,
+                            PendingIntent.FLAG_MUTABLE
+                                    | PendingIntent.FLAG_UPDATE_CURRENT);
+                    RemoteInput remoteInput = new RemoteInput.Builder(
+                            org.telegram.messenger.NotificationsController
+                                    .EXTRA_VOICE_REPLY)
+                            .setLabel(org.telegram.messenger.LocaleController
+                                    .getString(R.string.Reply))
+                            .build();
+                    builder.addAction(new NotificationCompat.Action.Builder(
+                            R.drawable.ic_reply_icon,
+                            org.telegram.messenger.LocaleController
+                                    .getString(R.string.Reply),
+                            replyPending)
+                            .setSemanticAction(NotificationCompat.Action
+                                    .SEMANTIC_ACTION_REPLY)
+                            .addRemoteInput(remoteInput)
+                            .setShowsUserInterface(false)
+                            .build());
+                }
+                if (!chatUuid.isEmpty() && messageSeq > 0) {
+                    builder.addAction(actionIntent(context, requestCode + 1,
+                            FlashNotificationReceiver.ACTION_MARK_READ,
+                            chatUuid, dialogId, messageSeq,
+                            R.string.MarkAsRead));
+                    builder.addAction(actionIntent(context, requestCode + 2,
+                            FlashNotificationReceiver.ACTION_MUTE,
+                            chatUuid, dialogId, messageSeq,
+                            R.string.Mute));
+                }
             }
             NotificationManager manager = (NotificationManager)
                     context.getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager != null) {
-                // One notification per chat: a newer message replaces the
-                // older one instead of stacking duplicates.
-                // One notification per topic so topics do not replace
-                // each other's alerts.
                 manager.notify(chatUuid.isEmpty() ? "flash"
                                 : chatUuid + ":" + topicId,
                         isCall ? 2001 : 1001, builder.build());
+                if (!isCall) {
+                    // Group summary so multiple chats bundle like the
+                    // original instead of flooding the shade.
+                    Notification summary = new NotificationCompat.Builder(
+                            context, CHANNEL_MESSAGES)
+                            .setSmallIcon(R.drawable.notification)
+                            .setGroup("flash_messages")
+                            .setGroupSummary(true)
+                            .setAutoCancel(true)
+                            .build();
+                    manager.notify("flash_summary", 1000, summary);
+                }
             }
         } catch (Exception e) {
             FileLog.e(e);
         }
+    }
+
+    private static NotificationCompat.Action actionIntent(
+            Context context, int requestCode, String action,
+            String chatUuid, long dialogId, long messageSeq, int labelRes) {
+        Intent intent = new Intent(context, FlashNotificationReceiver.class);
+        intent.setAction(action);
+        intent.putExtra("chat_id", chatUuid);
+        intent.putExtra("dialog_id", dialogId);
+        intent.putExtra("message_seq", messageSeq);
+        PendingIntent pending = PendingIntent.getBroadcast(context,
+                requestCode, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT
+                        | PendingIntent.FLAG_IMMUTABLE);
+        return new NotificationCompat.Action.Builder(
+                R.drawable.notification,
+                org.telegram.messenger.LocaleController.getString(labelRes),
+                pending)
+                .setShowsUserInterface(false)
+                .build();
+    }
+
+    // Last push bodies per chat (capped), for MessagingStyle stacking
+    // across process restarts. Cleared when the chat is read.
+    private static java.util.List<String[]> historyOf(String chatUuid) {
+        java.util.List<String[]> out = new java.util.ArrayList<>();
+        if (chatUuid == null || chatUuid.isEmpty()) return out;
+        try {
+            String raw = prefs().getString("hist_" + chatUuid, "");
+            if (raw == null || raw.isEmpty()) return out;
+            JSONArray array = new JSONArray(raw);
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject row = array.optJSONObject(i);
+                if (row != null) {
+                    out.add(new String[]{
+                            String.valueOf(row.optLong("at", 0)),
+                            row.optString("body", ""),
+                            row.optString("sender", "")});
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private static void rememberHistory(String chatUuid, long at,
+                                        String body, String sender) {
+        if (chatUuid == null || chatUuid.isEmpty()) return;
+        try {
+            JSONArray array = new JSONArray();
+            for (String[] past : historyOf(chatUuid)) {
+                array.put(new JSONObject()
+                        .put("at", parseLong(past[0]))
+                        .put("body", past[1])
+                        .put("sender", past[2]));
+            }
+            array.put(new JSONObject().put("at", at)
+                    .put("body", body).put("sender", sender));
+            while (array.length() > 5) array.remove(0);
+            prefs().edit().putString("hist_" + chatUuid,
+                    array.toString()).apply();
+        } catch (Exception ignored) {}
     }
 
     private static void ensureChannels(Context context) {
@@ -306,4 +552,5 @@ public final class FlashPush {
         }
     }
 }
+
 

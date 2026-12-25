@@ -831,6 +831,34 @@ final class FlashChats {
             updateDialogFilter((TLRPC.TL_messages_updateDialogFilter) request, cb);
             return true;
         }
+        if (request instanceof TLRPC.TL_messages_updateDialogFiltersOrder) {
+            updateDialogFiltersOrder(
+                    (TLRPC.TL_messages_updateDialogFiltersOrder) request, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_getSuggestedDialogFilters) {
+            // No suggested folders on our server: truthful empty
+            // vector in the original shape (was silent 406, which
+            // left the original create-folder screen loading).
+            org.telegram.tgnet.Vector<TLRPC.TL_dialogFilterSuggested> empty =
+                    new org.telegram.tgnet.Vector<>(
+                            TLRPC.TL_dialogFilterSuggested::TLdeserialize);
+            FlashBridge.ok(cb, empty);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_messages_toggleDialogFilterTags) {
+            boolean enabled = ((TLRPC.TL_messages_toggleDialogFilterTags)
+                    request).enabled;
+            FlashExtra.getSettings("settings", settings -> {
+                try { settings.put("folder_tags", enabled); }
+                catch (Exception ignored) {}
+                FlashExtra.saveSettings("settings", settings, () -> {
+                    FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                    FlashBridge.pushDialogFiltersUpdate();
+                }, cb);
+            });
+            return true;
+        }
         if (request instanceof TLRPC.TL_messages_getPinnedDialogs) {
             FlashBridge.loadDialogs((response, error) -> {
                 FlashBridge.ok(cb, peerDialogsFrom(response, null, true));
@@ -4366,6 +4394,15 @@ final class FlashChats {
                     TLRPC.TL_messages_dialogFilters res =
                             new TLRPC.TL_messages_dialogFilters();
                     res.tags_enabled = tagsEnabled;
+                    // ROOT FIX (2026-12-25 "ليه مش ظاهر الفولدرات
+                    // فوق"): the original server always returns the
+                    // default All-chats filter (id 0) first. Without
+                    // it checkLoadedRemoteFilters DELETED the local
+                    // default, leaving exactly one filter, and the
+                    // original chat list hides the folder tabs when
+                    // only one filter exists -- the created folder
+                    // was saved on the server but never showed.
+                    res.filters.add(new TLRPC.TL_dialogFilterDefault());
                     for (int i = 0; i < rows.length(); i++) {
                         JSONObject row = rows.optJSONObject(i);
                         if (row == null) continue;
@@ -4438,6 +4475,71 @@ final class FlashChats {
                     FlashBridge.err(cb, 500, "FLASH_ERROR");
                 }
             });
+        });
+    }
+
+    /** Persist folder tab order (position per client_id; id 0 is the
+     *  default All-chats tab and has no server row). Was unhandled:
+     *  reordering tabs silently reverted on reopen. */
+    private static void updateDialogFiltersOrder(
+            TLRPC.TL_messages_updateDialogFiltersOrder req,
+            RequestDelegate cb) {
+        String me = FlashBridge.client().getUserId();
+        if (me == null) {
+            FlashBridge.err(cb, 401, "AUTH_REQUIRED");
+            return;
+        }
+        FlashBridge.client().select("chat_folders",
+                "owner_id=eq." + me + "&select=id,client_id",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+            @Override public void onSuccess(JSONArray rows) {
+                java.util.Map<Integer, String> byClientId =
+                        new java.util.HashMap<>();
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONObject row = rows.optJSONObject(i);
+                    if (row == null) continue;
+                    int clientId = row.optInt("client_id", 0);
+                    int id = clientId != 0 ? clientId
+                            : FlashBridge.intId(row.optString("id"));
+                    byClientId.put(id, row.optString("id"));
+                }
+                java.util.concurrent.atomic.AtomicInteger pending =
+                        new java.util.concurrent.atomic.AtomicInteger(0);
+                Runnable done = () -> {
+                    if (pending.decrementAndGet() <= 0) {
+                        FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        FlashBridge.pushDialogFiltersUpdate();
+                    }
+                };
+                int position = 0;
+                for (Integer filterId : req.order) {
+                    if (filterId == null || filterId == 0) continue;
+                    String rowId = byClientId.get(filterId);
+                    if (rowId == null) continue;
+                    pending.incrementAndGet();
+                    try {
+                        FlashBridge.client().update("chat_folders",
+                                "id=eq." + rowId + "&owner_id=eq." + me,
+                                new JSONObject().put("position", position),
+                                new FlashSupabaseClient
+                                        .Callback<JSONArray>() {
+                                    @Override public void onSuccess(
+                                            JSONArray r) { done.run(); }
+                                    @Override public void onError(
+                                            int c, String m) { done.run(); }
+                                });
+                    } catch (Exception e) {
+                        done.run();
+                    }
+                    position++;
+                }
+                if (pending.get() == 0) {
+                    FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                }
+            }
+            @Override public void onError(int c, String m) {
+                FlashBridge.err(cb, 500, "FLASH_ERROR");
+            }
         });
     }
 
@@ -4558,6 +4660,17 @@ final class FlashChats {
                                             + "&owner_id=eq." + me,
                                     row, done);
                         } else {
+                            if (clientId == 0) {
+                                // Stable nonzero id so the folder the
+                                // user just created keeps its identity
+                                // on reload/reorder (hash-of-uuid
+                                // changed it under the open screen).
+                                int generated = (int) (System
+                                        .currentTimeMillis() & 0x3fffffff);
+                                if (generated == 0) generated = 1;
+                                try { row.put("client_id", generated); }
+                                catch (Exception ignored) {}
+                            }
                             row.put("position", maxPosition + 1);
                             FlashBridge.client().insert("chat_folders",
                                     row, done);
@@ -7721,6 +7834,7 @@ final class FlashChats {
                 });
     }
 }
+
 
 
 

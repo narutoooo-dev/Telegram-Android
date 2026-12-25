@@ -719,10 +719,15 @@ public final class FlashSupabaseClient {
                                         Callback<JSONArray> callback,
                                         int transientRetriesLeft,
                                         String label, int code, String msg) {
-        long delayMs = transientRetriesLeft >= 7 ? 1000
-                : transientRetriesLeft == 6 ? 3000
-                : transientRetriesLeft == 5 ? 10000
-                : transientRetriesLeft == 4 ? 30000 : 60000;
+        // Faster ladder (2026-12-25 clock-stuck report): first
+        // retries land in 0.5/1.5/4 s instead of 1/3/10 s; the long
+        // tail still covers a silent session renewal, but the user
+        // sees the tick move within seconds on a blip.
+        long delayMs = transientRetriesLeft >= 7 ? 500
+                : transientRetriesLeft == 6 ? 1500
+                : transientRetriesLeft == 5 ? 4000
+                : transientRetriesLeft == 4 ? 10000
+                : transientRetriesLeft == 3 ? 20000 : 30000;
         FileLog.e("FlashSupabaseClient " + label + " transient http="
                 + code + " " + truncateForLog(msg)
                 + "; retrying in " + delayMs + "ms");
@@ -1182,7 +1187,16 @@ public final class FlashSupabaseClient {
         boolean retryableRead = "flash_bootstrap".equals(fn)
                 || "get_dialogs_full".equals(fn)
                 || "flash_chat_history".equals(fn)
-                || "flash_history_page".equals(fn);
+                || "flash_history_page".equals(fn)
+                // Idempotent writes: read cursor is monotonic,
+                // delete is tombstone-idempotent, presence is a
+                // heartbeat stamp. One blip used to lose the read
+                // mark forever (sender stuck on one tick) or leave
+                // a deleted message alive on the server.
+                || "mark_read_seq".equals(fn)
+                || "mark_read".equals(fn)
+                || "flash_delete_messages".equals(fn)
+                || "flash_presence_heartbeat".equals(fn);
         // 7 attempts (1s/3s/10s/30s/60s/60s): a send that lands
         // during a silent session renewal or a network blip stays in
         // the original "sending" state and completes by itself
@@ -1205,6 +1219,7 @@ public final class FlashSupabaseClient {
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, false, callback);
     }
 }
+
 
 
 

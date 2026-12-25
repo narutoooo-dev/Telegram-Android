@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit;
 public final class FlashRealtimeTransport {
     public interface Listener {
         void onPostgresChange(String table, String event, JSONObject record, JSONObject oldRecord);
-        void onTyping(String chatId, String userId, boolean typing);
+        void onTyping(String chatId, String userId, boolean typing, String action);
         void onReconnectResync();
     }
 
@@ -58,6 +58,15 @@ public final class FlashRealtimeTransport {
     private final FlashSupabaseClient client;
     private final Listener listener;
     private final Set<String> joinedChats = ConcurrentHashMap.newKeySet();
+    // Chats whose phx_join the server acked, join ref -> chat, and the
+    // latest typing payload queued while joining. Broadcasting before
+    // the join ack was silently dropped by Realtime, so the first
+    // typing in a chat never reached the peer.
+    private final Set<String> ackedChats = ConcurrentHashMap.newKeySet();
+    private final Map<String, String> joinRefChat =
+            new ConcurrentHashMap<>();
+    private final Map<String, JSONObject> pendingTyping =
+            new ConcurrentHashMap<>();
     private final ScheduledExecutorService scheduler =
             Executors.newSingleThreadScheduledExecutor();
     private volatile WebSocket socket;
@@ -116,6 +125,11 @@ public final class FlashRealtimeTransport {
     }
 
     public static void sendTyping(String chatId, boolean typing) {
+        sendTyping(chatId, typing, null);
+    }
+
+    public static void sendTyping(String chatId, boolean typing,
+                                  String action) {
         FlashRealtimeTransport t = instance;
         if (t == null || chatId == null) return;
         joinChat(chatId);
@@ -124,8 +138,27 @@ public final class FlashRealtimeTransport {
                     .put("user_id", t.client.getUserId())
                     .put("chat_id", chatId)
                     .put("typing", typing)
+                    .put("action", action == null ? "" : action)
                     .put("at", System.currentTimeMillis());
-            t.send(t.frame("realtime:chat:" + chatId, "broadcast",
+            if (!t.ackedChats.contains(chatId)
+                    || t.socket == null || !t.socket.isOpen()) {
+                // Queue latest only; flushed on join ack / reconnect.
+                t.pendingTyping.put(chatId, payload);
+                if (t.socket == null || !t.socket.isOpen()) {
+                    FlashRealtimeTransport.start(t.client, t.listener);
+                }
+                return;
+            }
+            t.sendTypingFrame(chatId, payload);
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    private void sendTypingFrame(String chatId, JSONObject payload) {
+        try {
+            payload.put("at", System.currentTimeMillis());
+            send(frame("realtime:chat:" + chatId, "broadcast",
                     new JSONObject().put("type", "broadcast")
                             .put("event", "typing").put("payload", payload)));
         } catch (Exception e) {
@@ -170,6 +203,8 @@ public final class FlashRealtimeTransport {
                     @Override public void onDisconnected(WebSocket websocket,
                             WebSocketFrame serverCloseFrame,
                             WebSocketFrame clientCloseFrame, boolean closedByServer) {
+                        ackedChats.clear();
+                        joinRefChat.clear();
                         FlashConnection.onRealtimeClosed();
                         scheduleReconnect();
                     }
@@ -290,9 +325,12 @@ public final class FlashRealtimeTransport {
             JSONObject config = new JSONObject()
                     .put("broadcast", new JSONObject().put("self", false))
                     .put("presence", new JSONObject().put("key", client.getUserId()));
-            send(frame("realtime:chat:" + chatId, "phx_join",
+            String joinFrame = frame("realtime:chat:" + chatId, "phx_join",
                     new JSONObject().put("config", config)
-                            .put("access_token", client.getAccessToken())));
+                            .put("access_token", client.getAccessToken()));
+            // frame() just bumped ref; remember it for the ack.
+            joinRefChat.put(String.valueOf(ref), chatId);
+            send(joinFrame);
         } catch (Exception e) {
             FileLog.e(e);
         }
@@ -319,6 +357,21 @@ public final class FlashRealtimeTransport {
                 if ("error".equals(payload.optString("status"))) {
                     reconnectAfterChannelError(topic + " "
                             + payload.optJSONObject("response"));
+                    return;
+                }
+                String ackedChat = joinRefChat.remove(
+                        json.optString("ref"));
+                if (ackedChat == null && topic.startsWith("realtime:chat:")) {
+                    ackedChat = topic.substring("realtime:chat:".length());
+                }
+                if (ackedChat != null) {
+                    ackedChats.add(ackedChat);
+                    JSONObject queued = pendingTyping.remove(ackedChat);
+                    if (queued != null
+                            && System.currentTimeMillis()
+                                    - queued.optLong("at", 0) < 10_000) {
+                        sendTypingFrame(ackedChat, queued);
+                    }
                 }
                 return;
             }
@@ -347,7 +400,8 @@ public final class FlashRealtimeTransport {
                     if (at > 0 && Math.abs(System.currentTimeMillis()
                             - at) > 10_000) return;
                     listener.onTyping(chatId, p.optString("user_id"),
-                            p.optBoolean("typing", true));
+                            p.optBoolean("typing", true),
+                            p.optString("action", null));
                 }
             }
         } catch (Exception e) {
@@ -360,6 +414,7 @@ public final class FlashRealtimeTransport {
         }
     }
 }
+
 
 
 

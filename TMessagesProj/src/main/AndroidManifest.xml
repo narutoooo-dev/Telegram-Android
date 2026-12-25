@@ -615,6 +615,8 @@
 
         <receiver android:name=".WearReplyReceiver" android:enabled="true"/>
 
+        <receiver android:name=".flash.FlashNotificationReceiver" android:enabled="true" android:exported="false"/>
+
         <service
             android:name=".WearAuthListenerService"
             android:exported="true">
@@ -746,6 +748,7 @@
     </application>
 
 </manifest>
+
 
 
 

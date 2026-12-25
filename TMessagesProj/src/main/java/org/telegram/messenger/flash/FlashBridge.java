@@ -544,6 +544,16 @@ public final class FlashBridge {
      *  updateDeleteMessages. */
     private static void pushDeleteUpdate(String chatUuid, TLRPC.Peer peer,
                                          int seq) {
+        // A cached history page still containing the deleted row was
+        // served on re-entry; sortMessageRows dropped the row but
+        // count still included it, so the original screen kept a
+        // loading placeholder forever ("قاعد يحمل ع الفاضي").
+        historyPrefetch.clear();
+        historyPrefetchAt.clear();
+        if (chatUuid != null) {
+            try { FlashPush.clearChatNotification(chatUuid); }
+            catch (Throwable ignored) {}
+        }
         if (seq <= 0) { loadDialogs(null); return; }
         TLRPC.TL_updates updates = new TLRPC.TL_updates();
         if (peer instanceof TLRPC.TL_peerChannel) {
@@ -867,8 +877,9 @@ public final class FlashBridge {
                     JSONObject record, JSONObject oldRecord) {
                 handleRealtimeChange(table, event, record, oldRecord);
             }
-            @Override public void onTyping(String chatId, String userId, boolean typing) {
-                handleTyping(chatId, userId, typing);
+            @Override public void onTyping(String chatId, String userId,
+                                           boolean typing, String action) {
+                handleTyping(chatId, userId, typing, action);
             }
             public void onReconnectResync() {
                 // Replay queued offline deletes first so the resync
@@ -883,10 +894,132 @@ public final class FlashBridge {
         });
     }
 
+    // Channel pts the original controller currently believes in, per
+    // channel dialog id. Dialog/history answers refresh it (they are
+    // what the controller copies into channelsPts); normalized updates
+    // keep it unchanged.
+    private static final Map<Long, Integer> channelPtsById =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    static void noteChannelPts(long channelId, int pts) {
+        if (channelId != 0 && pts > 0) {
+            channelPtsById.put(channelId, pts);
+        }
+    }
+
+    private static int currentChannelPts(long channelId) {
+        Integer cached = channelPtsById.get(channelId);
+        if (cached != null && cached > 0) return cached;
+        int pts = 1;
+        try {
+            pts = Math.max(1, MessagesStorage.getInstance(
+                    UserConfig.selectedAccount)
+                    .getChannelPtsSync(channelId));
+        } catch (Throwable ignored) {}
+        channelPtsById.put(channelId, pts);
+        return pts;
+    }
+
+    /**
+     * ROOT FIX (2026-12-25, folders/ticks/delete-stuck/slow-chat):
+     * our server has no MTProto pts log, but fabricated updates used
+     * pts = message seq with pts_count = 1 (or pts = 0 for read
+     * markers). The original processUpdates only applies an update
+     * immediately when lastPts + pts_count == pts; a global seq
+     * almost never satisfies that, so new messages, read ticks and
+     * deletes sat in updatesQueuePts for 1.5 s, then triggered
+     * getDifference, whose empty answer never advances pts -- the
+     * update was dropped/delayed and only a dialogs/history reload
+     * eventually painted it (one tick while the peer was in the
+     * chat typing, spinner after delete, messages out of order).
+     * Normalize every pts-bearing update to pts = current pts,
+     * pts_count = 0: lastPts + 0 == pts always applies at once, in
+     * arrival order, and pts itself never moves. Message order is
+     * the server seq (message id), not pts.
+     */
+    static void normalizeUpdatePts(TLRPC.TL_updates updates) {
+        if (updates == null || updates.updates == null) return;
+        int lastPts;
+        try {
+            lastPts = MessagesStorage.getInstance(
+                    UserConfig.selectedAccount).getLastPtsValue();
+        } catch (Throwable e) {
+            lastPts = 1;
+        }
+        for (TLRPC.Update update : updates.updates) {
+            if (update instanceof TL_update.TL_updateNewMessage) {
+                TL_update.TL_updateNewMessage u =
+                        (TL_update.TL_updateNewMessage) update;
+                u.pts = lastPts; u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updateEditMessage) {
+                TL_update.TL_updateEditMessage u =
+                        (TL_update.TL_updateEditMessage) update;
+                u.pts = lastPts; u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updateDeleteMessages) {
+                TL_update.TL_updateDeleteMessages u =
+                        (TL_update.TL_updateDeleteMessages) update;
+                u.pts = lastPts; u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updateReadHistoryInbox) {
+                TL_update.TL_updateReadHistoryInbox u =
+                        (TL_update.TL_updateReadHistoryInbox) update;
+                u.pts = lastPts; u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updateReadHistoryOutbox) {
+                TL_update.TL_updateReadHistoryOutbox u =
+                        (TL_update.TL_updateReadHistoryOutbox) update;
+                u.pts = lastPts; u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updateReadMessagesContents) {
+                TL_update.TL_updateReadMessagesContents u =
+                        (TL_update.TL_updateReadMessagesContents) update;
+                u.pts = lastPts; u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updatePinnedMessages) {
+                TL_update.TL_updatePinnedMessages u =
+                        (TL_update.TL_updatePinnedMessages) update;
+                u.pts = lastPts; u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updateFolderPeers) {
+                TL_update.TL_updateFolderPeers u =
+                        (TL_update.TL_updateFolderPeers) update;
+                u.pts = lastPts; u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updateNewChannelMessage) {
+                TL_update.TL_updateNewChannelMessage u =
+                        (TL_update.TL_updateNewChannelMessage) update;
+                long channelId = u.message != null
+                        && u.message.peer_id != null
+                        ? u.message.peer_id.channel_id : 0;
+                u.pts = currentChannelPts(channelId);
+                u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updateEditChannelMessage) {
+                TL_update.TL_updateEditChannelMessage u =
+                        (TL_update.TL_updateEditChannelMessage) update;
+                long channelId = u.message != null
+                        && u.message.peer_id != null
+                        ? u.message.peer_id.channel_id : 0;
+                u.pts = currentChannelPts(channelId);
+                u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updateDeleteChannelMessages) {
+                TL_update.TL_updateDeleteChannelMessages u =
+                        (TL_update.TL_updateDeleteChannelMessages) update;
+                u.pts = currentChannelPts(u.channel_id);
+                u.pts_count = 0;
+            } else if (update instanceof TL_update.TL_updatePinnedChannelMessages) {
+                TL_update.TL_updatePinnedChannelMessages u =
+                        (TL_update.TL_updatePinnedChannelMessages) update;
+                u.pts = currentChannelPts(u.channel_id);
+                u.pts_count = 0;
+            }
+        }
+        updates.pts = lastPts;
+        updates.pts_count = 0;
+        updates.seq = 0;
+    }
+
     static void pushUpdates(TLRPC.TL_updates updates) {
         sanitizeIdentityResult(updates);
         AndroidUtilitiesRun(() -> {
             try {
+                // Normalize on the UI thread, serialized with
+                // processUpdates, so lastPts/channelPts are read at
+                // apply time, not at enqueue time.
+                normalizeUpdatePts(updates);
                 MessagesController.getInstance(UserConfig.selectedAccount)
                         .processUpdates(updates, false);
             } catch (Exception e) {
@@ -899,14 +1032,61 @@ public final class FlashBridge {
         org.telegram.messenger.AndroidUtilities.runOnUIThread(r);
     }
 
+    /** Original SendMessageAction shapes by TL class name (typing,
+     *  recording voice, uploading photo, ...): the broadcast carries
+     *  the class name so the original header shows the exact action,
+     *  not generic typing for everything. */
+    static TLRPC.SendMessageAction typingActionOf(String name) {
+        if (name == null) return new TLRPC.TL_sendMessageTypingAction();
+        switch (name) {
+            case "TL_sendMessageRecordAudioAction":
+                return new TLRPC.TL_sendMessageRecordAudioAction();
+            case "TL_sendMessageUploadAudioAction":
+                return new TLRPC.TL_sendMessageUploadAudioAction();
+            case "TL_sendMessageRecordRoundAction":
+                return new TLRPC.TL_sendMessageRecordRoundAction();
+            case "TL_sendMessageUploadRoundAction":
+                return new TLRPC.TL_sendMessageUploadRoundAction();
+            case "TL_sendMessageUploadPhotoAction":
+                return new TLRPC.TL_sendMessageUploadPhotoAction();
+            case "TL_sendMessageUploadVideoAction":
+                return new TLRPC.TL_sendMessageUploadVideoAction();
+            case "TL_sendMessageUploadDocumentAction":
+                return new TLRPC.TL_sendMessageUploadDocumentAction();
+            case "TL_sendMessageChooseStickerAction":
+                return new TLRPC.TL_sendMessageChooseStickerAction();
+            case "TL_sendMessageGeoLocationAction":
+                return new TLRPC.TL_sendMessageGeoLocationAction();
+            case "TL_sendMessageChooseContactAction":
+                return new TLRPC.TL_sendMessageChooseContactAction();
+            case "TL_sendMessageRecordVideoAction":
+                return new TLRPC.TL_sendMessageRecordVideoAction();
+            case "TL_sendMessageGamePlayAction":
+                return new TLRPC.TL_sendMessageGamePlayAction();
+            default:
+                return new TLRPC.TL_sendMessageTypingAction();
+        }
+    }
+
     private static void handleTyping(String chatId, String userId, boolean typing) {
+        handleTyping(chatId, userId, typing, null);
+    }
+
+    static void handleTyping(String chatId, String userId, boolean typing,
+                             String actionName) {
         if (chatId == null || userId == null || userId.equals(client().getUserId())) return;
         TLRPC.Peer peer = peerCache.get(chatId);
-        if (peer == null) return;
+        if (peer == null) {
+            // Chat not in dialog cache yet (opened from search/profile):
+            // resync dialogs so the peer exists; the sender repeats
+            // typing every few seconds while composing.
+            loadDialogs(null);
+            return;
+        }
         TLRPC.TL_updates updates = new TLRPC.TL_updates();
-        TLRPC.SendMessageAction action = typing
-                ? new TLRPC.TL_sendMessageTypingAction()
-                : new TLRPC.TL_sendMessageCancelAction();
+        TLRPC.SendMessageAction action = !typing
+                ? new TLRPC.TL_sendMessageCancelAction()
+                : typingActionOf(actionName);
         if (peer instanceof TLRPC.TL_peerUser) {
             TL_update.TL_updateUserTyping update = new TL_update.TL_updateUserTyping();
             update.user_id = longId(userId);
@@ -932,47 +1112,97 @@ public final class FlashBridge {
         pushUpdates(updates);
     }
 
-    /** True when a chat_members change is only a read/delivered marker:
-     *  push the original read update live, no dialogs reload. */
+    // reader userId -> [visible?1:0, fetchedAtMs] for hide-read-marks.
+    private static final Map<String, long[]> readMarksVisibleCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Push an outbox read marker unless either side hid read marks
+     *  (original Premium privacy; dialogs already gate this, realtime
+     *  did not, so ticks leaked live then vanished on reload). */
+    private static void pushOutboxMarker(String chatUuid, TLRPC.Peer peer,
+                                         String readerId, int seq) {
+        long[] cached = readMarksVisibleCache.get(readerId);
+        if (cached != null
+                && System.currentTimeMillis() - cached[1] < 60_000) {
+            if (cached[0] == 1) pushReadMarkers(chatUuid, peer, 0, seq);
+            return;
+        }
+        try {
+            client().rpc("flash_read_marks_visible",
+                    new JSONObject().put("p_reader", readerId),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            boolean visible = rows.length() > 0
+                                    && (rows.optBoolean(0, true)
+                                    || (rows.optJSONObject(0) != null
+                                        && rows.optJSONObject(0)
+                                                .optBoolean(
+                                                "flash_read_marks_visible",
+                                                true)));
+                            readMarksVisibleCache.put(readerId,
+                                    new long[]{visible ? 1 : 0,
+                                            System.currentTimeMillis()});
+                            if (visible) {
+                                pushReadMarkers(chatUuid, peer, 0, seq);
+                            }
+                        }
+                        @Override public void onError(int c, String m) {
+                            // Pre-migration server: keep old behaviour
+                            // rather than losing ticks entirely.
+                            pushReadMarkers(chatUuid, peer, 0, seq);
+                        }
+                    });
+        } catch (Exception e) {
+            pushReadMarkers(chatUuid, peer, 0, seq);
+        }
+    }
+
+    /** True when a chat_members change is ONLY a read marker (caller
+     *  then skips the dialogs reload). The marker itself is pushed
+     *  live in every case where last_read_seq advanced -- the old
+     *  code returned false without pushing whenever any identity
+     *  field changed in the same update, and resolved the seq via
+     *  an extra HTTP select, so two ticks lagged or never landed
+     *  while the recipient was inside the chat. */
     private static boolean handleMemberReadChange(String event,
             JSONObject record, JSONObject oldRecord) {
-        if (record == null || oldRecord == null
-                || !"UPDATE".equals(event)) {
+        if (record == null || !"UPDATE".equals(event)) {
             return false;
         }
+        String chatUuid = cleanText(record.optString("chat_id", null));
+        String userId = cleanText(record.optString("user_id", null));
+        long seqLong = record.optLong("last_read_seq", 0);
+        long oldSeq = oldRecord == null ? 0
+                : oldRecord.optLong("last_read_seq", 0);
+        if (chatUuid != null && userId != null && seqLong > oldSeq
+                && seqLong <= Integer.MAX_VALUE) {
+            int seq = (int) seqLong;
+            TLRPC.Peer peer = peerCache.get(chatUuid);
+            boolean mine = userId.equals(client().getUserId());
+            if (peer == null) {
+                Map<String, Integer> cache = mine
+                        ? inboxSeqByChat : outboxSeqByChat;
+                Integer prev = cache.get(chatUuid);
+                cache.put(chatUuid,
+                        prev == null ? seq : Math.max(prev, seq));
+            } else if (mine) {
+                pushReadMarkers(chatUuid, peer, seq, 0);
+                try { FlashPush.clearChatNotification(chatUuid); }
+                catch (Throwable ignored) {}
+            } else {
+                pushOutboxMarker(chatUuid, peer, userId, seq);
+            }
+        }
+        if (oldRecord == null) return false;
         String[] identityFields = {"role", "custom_title", "admin_rights",
                 "banned_rights", "in_news", "is_muted", "is_pinned",
-                "is_archived", "folder_id", "draft_text", "is_unread_marked"};
+                "is_archived", "folder_id", "draft_text", "is_unread_marked",
+                "notify_settings", "unread_mention_count"};
         for (String field : identityFields) {
             String now = String.valueOf(record.opt(field));
             String before = String.valueOf(oldRecord.opt(field));
             if (!now.equals(before)) return false;
         }
-        String chatUuid = cleanText(record.optString("chat_id", null));
-        String userId = cleanText(record.optString("user_id", null));
-        String readId = cleanText(
-                record.optString("last_read_message_id", null));
-        if (chatUuid == null || userId == null || readId == null) {
-            return true;
-        }
-        TLRPC.Peer peer = peerCache.get(chatUuid);
-        boolean mine = userId.equals(client().getUserId());
-        resolveMessageSeq(readId, seq -> {
-            if (seq <= 0 || peer == null) {
-                if (seq > 0) {
-                    // Chat not in the dialog cache yet: remember the
-                    // marker so the next dialogs/history build is true.
-                    Map<String, Integer> cache = mine
-                            ? inboxSeqByChat : outboxSeqByChat;
-                    Integer prev = cache.get(chatUuid);
-                    cache.put(chatUuid,
-                            prev == null ? seq : Math.max(prev, seq));
-                }
-                return;
-            }
-            pushReadMarkers(chatUuid, peer, mine ? seq : 0,
-                    mine ? 0 : seq);
-        });
         return true;
     }
 
@@ -1002,7 +1232,7 @@ public final class FlashBridge {
                         prev == null ? seq : Math.max(prev, seq));
                 return;
             }
-            pushReadMarkers(chatUuid, peer, 0, seq);
+            pushOutboxMarker(chatUuid, peer, userId, seq);
         });
     }
 
@@ -1075,6 +1305,15 @@ public final class FlashBridge {
                 // processUpdates dedups by the same seq id.
                 if ("INSERT".equals(event)
                         && !seenMessageIds.add(msg.optString("id"))) return;
+                if ("INSERT".equals(event) && sender != null
+                        && !sender.equals(client().getUserId())) {
+                    // Realtime delivered it: a push for the same
+                    // message must not also notify (duplicate).
+                    try {
+                        FlashPush.noteRealtimeMessage(
+                                msg.optString("id"), chatUuid);
+                    } catch (Throwable ignored) {}
+                }
                 String scheduledAt = cleanText(
                         msg.optString("scheduled_at", null));
                 boolean futureScheduled = scheduledAt != null
@@ -1306,6 +1545,17 @@ public final class FlashBridge {
                 String presenceUser = record.optString("user_id");
                 if ("user_presence".equals(table)
                         && !presenceUser.equals(client().getUserId())) {
+                    // Privacy gate cached 5 min per user: an RPC per
+                    // heartbeat event delayed every online flip.
+                    long[] gate = presenceGateCache.get(presenceUser);
+                    if (gate != null && System.currentTimeMillis()
+                            - gate[1] < 300_000) {
+                        if (gate[0] == 1) {
+                            handleRealtimeChange("user_presence_self",
+                                    event, record, oldRecord);
+                        }
+                        return;
+                    }
                     try {
                         client().rpc("flash_privacy_allows",
                                 new JSONObject()
@@ -1322,6 +1572,9 @@ public final class FlashBridge {
                                                         .optBoolean(
                                                         "flash_privacy_allows",
                                                         false)));
+                                        presenceGateCache.put(presenceUser,
+                                                new long[]{allowed ? 1 : 0,
+                                                        System.currentTimeMillis()});
                                         if (allowed) {
                                             handleRealtimeChange(
                                                     "user_presence_self",
@@ -2299,6 +2552,32 @@ public final class FlashBridge {
     static void ok(RequestDelegate cb, TLObject res) {
         if (cb == null) return;
         sanitizeIdentityResult(res);
+        // Same pts root fix for request acks: send/delete/read
+        // responses feed processNewDifferenceParams, which queued
+        // the ack (clock stuck) when pts was the message seq.
+        try {
+            if (res instanceof TLRPC.TL_updates) {
+                normalizeUpdatePts((TLRPC.TL_updates) res);
+            } else if (res instanceof TLRPC.TL_updateShortSentMessage) {
+                TLRPC.TL_updateShortSentMessage shortRes =
+                        (TLRPC.TL_updateShortSentMessage) res;
+                shortRes.pts = MessagesStorage.getInstance(
+                        UserConfig.selectedAccount).getLastPtsValue();
+                shortRes.pts_count = 0;
+            } else if (res instanceof TLRPC.TL_messages_affectedMessages) {
+                TLRPC.TL_messages_affectedMessages affected =
+                        (TLRPC.TL_messages_affectedMessages) res;
+                affected.pts = MessagesStorage.getInstance(
+                        UserConfig.selectedAccount).getLastPtsValue();
+                affected.pts_count = 0;
+            } else if (res instanceof TLRPC.TL_messages_affectedHistory) {
+                TLRPC.TL_messages_affectedHistory affected =
+                        (TLRPC.TL_messages_affectedHistory) res;
+                affected.pts = MessagesStorage.getInstance(
+                        UserConfig.selectedAccount).getLastPtsValue();
+                affected.pts_count = 0;
+            }
+        } catch (Throwable ignored) {}
         // A throwing original-screen callback must not kill the process
         // (pool/UI thread). It also must not turn a SUCCESSFUL server
         // action into the generic "An error occurred." banner (that was
@@ -2728,7 +3007,10 @@ public final class FlashBridge {
                 resolveChat(req.peer, new ChatResolver() {
                     @Override public void onChat(String chatUuid, TLRPC.Peer peer) {
                         FlashRealtimeTransport.sendTyping(chatUuid,
-                                !(req.action instanceof TLRPC.TL_sendMessageCancelAction));
+                                !(req.action instanceof TLRPC.TL_sendMessageCancelAction),
+                                req.action == null ? null
+                                        : req.action.getClass()
+                                                .getSimpleName());
                     }
                     @Override public void onError() {}
                 });
@@ -3535,6 +3817,8 @@ public final class FlashBridge {
                 });
     }
 
+    private static final Map<String, long[]> presenceGateCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile boolean presenceOnline;
     private static volatile long presenceBeatAt;
 
@@ -3583,8 +3867,10 @@ public final class FlashBridge {
     /** Called from the realtime heartbeat (25s): refresh online stamp
      *  at most every 60s so peers can expire us after ~2.5 minutes. */
     static void presenceHeartbeatTick() {
+        // 45 s beat vs 150 s server expiry: one missed beat (network
+        // blip) no longer flips the user offline for peers.
         if (presenceOnline
-                && System.currentTimeMillis() - presenceBeatAt > 60_000) {
+                && System.currentTimeMillis() - presenceBeatAt > 45_000) {
             setPresence(true);
         }
     }
@@ -3610,7 +3896,7 @@ public final class FlashBridge {
         for (String id : ids) {
             if (id == null || id.equals(client().getUserId())) continue;
             long[] cached = presenceByUser.get(id);
-            if (cached == null || now - cached[3] > 60_000) want.add(id);
+            if (cached == null || now - cached[3] > 30_000) want.add(id);
         }
         if (want.isEmpty()) return;
         try {
@@ -7169,6 +7455,7 @@ public final class FlashBridge {
                                     // chats and channel difference never ran.
                                     dialog.flags |= 1;
                                     dialog.pts = Math.max(1, dialog.top_message);
+                                    noteChannelPts(-dialog.id, dialog.pts);
                                 }
                                 res.dialogs.add(dialog);
                                 if (!"direct".equals(type)) {
@@ -7858,6 +8145,15 @@ public final class FlashBridge {
         if (members != null) registerMembers(chatUuid, members);
         boolean channelPeer = peer instanceof TLRPC.TL_peerChannel;
         int total = (int) result.optLong("count", 0);
+        // Rows filtered locally (tombstoned delete racing this page)
+        // must not stay in count: count > messages made the original
+        // screen treat the page as a slice with more history and
+        // keep loading after a delete, incl. empty-after-delete.
+        int filteredOut = (rows == null ? 0 : rows.length())
+                - sorted.size();
+        if (filteredOut > 0 && total > 0) {
+            total = Math.max(sorted.size(), total - filteredOut);
+        }
         TLRPC.messages_Messages res = channelPeer
                 ? new TLRPC.TL_messages_channelMessages()
                 : total > sorted.size()
@@ -7895,6 +8191,9 @@ public final class FlashBridge {
         res.count = total > 0 ? total : res.messages.size();
         if (channelPeer) {
             res.pts = res.messages.isEmpty() ? 0 : res.messages.get(0).id;
+            if (peer instanceof TLRPC.TL_peerChannel) {
+                noteChannelPts(peer.channel_id, res.pts);
+            }
         }
         if (!res.messages.isEmpty()) {
             Integer prevTop = topSeqByChat.get(chatUuid);
@@ -8039,7 +8338,11 @@ public final class FlashBridge {
                     handleRealtimeChange("messages", "INSERT", row, null);
                 }
                 refreshMyReadMarkers();
-                if (needDialogs) loadDialogs(null);
+                // Deletes/edits/other-party read markers missed while
+                // offline have no seq>after row: always refresh the
+                // dialog list (coalesced/debounced) so previews,
+                // unread and outbox ticks heal after reconnect.
+                loadDialogs(null);
             }
             @Override public void onError(int code, String msg) {
                 loadDialogs(null);
@@ -8254,9 +8557,13 @@ public final class FlashBridge {
             if (excludeUuid == null
                     || !excludeUuid.equals(msg.optString("id"))) pageSize++;
         }
+        // Empty page (e.g. last message just deleted) must not claim
+        // a slice total: original screen would load forever on a
+        // history that no longer exists (2026-12-25 delete-stuck).
+        int effectiveTotal = pageSize == 0 ? 0 : totalCount;
         TLRPC.messages_Messages res = channelPeer
                 ? new TLRPC.TL_messages_channelMessages()
-                : totalCount > pageSize
+                : effectiveTotal > pageSize
                         ? new TLRPC.TL_messages_messagesSlice()
                         : new TLRPC.TL_messages_messages();
         Set<String> senderIds = new HashSet<>();
@@ -8289,10 +8596,14 @@ public final class FlashBridge {
                 }
                 res.messages.add(toMessage(msg, peer));
             }
-            res.count = totalCount > 0 ? totalCount : res.messages.size();
+            res.count = res.messages.isEmpty() ? 0
+                    : Math.max(effectiveTotal, res.messages.size());
             if (channelPeer) {
                 res.pts = res.messages.isEmpty() ? 0
                         : res.messages.get(0).id;
+                if (peer instanceof TLRPC.TL_peerChannel) {
+                    noteChannelPts(peer.channel_id, res.pts);
+                }
             }
             if (!res.messages.isEmpty()) {
                 Integer prevTop = topSeqByChat.get(chatUuid);
@@ -9560,6 +9871,8 @@ public final class FlashBridge {
                 // confirms it. Waiting for a dialogs refetch was the
                 // false-unread-after-reading bug.
                 pushReadMarkers(chatUuid, peer, marker, 0);
+                try { FlashPush.clearChatNotification(chatUuid); }
+                catch (Throwable ignored) {}
                 // max_id IS a server seq: mark by seq so an unmapped
                 // uuid on this device can never silently skip the
                 // server mark (v54 mark_read_seq).
@@ -10108,6 +10421,8 @@ public final class FlashBridge {
         // Tombstone locally first: any history page or realtime edit
         // racing this delete is dropped by isDeletedRow/sortMessageRows.
         deletedMessageIds.addAll(uuids);
+        historyPrefetch.clear();
+        historyPrefetchAt.clear();
         try {
             JSONArray array = new JSONArray();
             for (String uuid : uuids) array.put(uuid);
@@ -12060,14 +12375,27 @@ public final class FlashBridge {
                 // Link preview is stored with the message so every
                 // account renders the original webpage bubble; a dead
                 // link still sends as plain text.
-                fetchWebPage(url, webpage -> {
-                    if (webpage != null) {
-                        try { media.put("webpage", webpage); }
-                        catch (Exception ignored) {}
-                    }
+                // Link preview races a 2.5 s budget: a slow/dead site
+                // used to hold the pending bubble on the clock for up
+                // to the 120 s raw read timeout. Preview is stored
+                // with the message when it lands in time; otherwise
+                // the message sends as plain text with the link.
+                java.util.concurrent.atomic.AtomicBoolean previewDone =
+                        new java.util.concurrent.atomic.AtomicBoolean(false);
+                Runnable sendWithPreview = () -> {
+                    if (!previewDone.compareAndSet(false, true)) return;
                     sendToChat(chatUuid, peer, sendText, "text", media,
                             replyTo, entities, silent, scheduleDate, null,
                             randomId, effect, cb);
+                };
+                FlashGuard.delayed("link-preview-budget", 2500,
+                        sendWithPreview);
+                fetchWebPage(url, webpage -> {
+                    if (webpage != null && !previewDone.get()) {
+                        try { media.put("webpage", webpage); }
+                        catch (Exception ignored) {}
+                    }
+                    sendWithPreview.run();
                 });
             }
             @Override public void onError() { err(cb, 400, "PEER_ID_INVALID"); }
@@ -12085,7 +12413,73 @@ public final class FlashBridge {
                 silent, scheduleDate, groupedId, 0, 0, cb);
     }
 
+    // Per-chat send FIFO: server seq is assigned at insert, so two
+    // sends racing (first retrying on a network blip, second landing
+    // first) arrived out of order. Serialize sends per chat like the
+    // original queue; different chats still send in parallel. The
+    // queue releases on the ack callback (success or error), with a
+    // watchdog so a lost callback can never wedge the chat forever.
+    private static final Map<String, java.util.ArrayDeque<Runnable>>
+            sendQueues = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Set<String> sendActive =
+            java.util.Collections.newSetFromMap(
+                    new java.util.concurrent.ConcurrentHashMap<>());
+
+    private static void drainSendQueue(String chatUuid) {
+        Runnable next;
+        synchronized (sendQueues) {
+            java.util.ArrayDeque<Runnable> queue =
+                    sendQueues.get(chatUuid);
+            next = queue == null ? null : queue.poll();
+            if (next == null) sendActive.remove(chatUuid);
+        }
+        if (next != null) next.run();
+    }
+
     static void sendToChat(String chatUuid, TLRPC.Peer peer, String text, String kind,
+                           JSONObject media, TLRPC.InputReplyTo replyTo,
+                           ArrayList<TLRPC.MessageEntity> entities, boolean silent,
+                           int scheduleDate, String groupedId, long randomId,
+                           long effect, RequestDelegate cb) {
+        if (chatUuid == null) {
+            sendToChatInner(chatUuid, peer, text, kind, media, replyTo,
+                    entities, silent, scheduleDate, groupedId, randomId,
+                    effect, cb);
+            return;
+        }
+        Runnable task = () -> {
+            java.util.concurrent.atomic.AtomicBoolean released =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            Runnable release = () -> {
+                if (released.compareAndSet(false, true)) {
+                    drainSendQueue(chatUuid);
+                }
+            };
+            FlashGuard.delayed("send-queue-watchdog-" + chatUuid,
+                    120_000, release);
+            RequestDelegate wrapped = (res, error) -> {
+                try {
+                    if (cb != null) cb.run(res, error);
+                } finally {
+                    release.run();
+                }
+            };
+            sendToChatInner(chatUuid, peer, text, kind, media, replyTo,
+                    entities, silent, scheduleDate, groupedId, randomId,
+                    effect, wrapped);
+        };
+        synchronized (sendQueues) {
+            if (sendActive.contains(chatUuid)) {
+                sendQueues.computeIfAbsent(chatUuid,
+                        k -> new java.util.ArrayDeque<>()).add(task);
+                return;
+            }
+            sendActive.add(chatUuid);
+        }
+        task.run();
+    }
+
+    private static void sendToChatInner(String chatUuid, TLRPC.Peer peer, String text, String kind,
                            JSONObject media, TLRPC.InputReplyTo replyTo,
                            ArrayList<TLRPC.MessageEntity> entities, boolean silent,
                            int scheduleDate, String groupedId, long randomId,
@@ -12119,7 +12513,7 @@ public final class FlashBridge {
                         return;
                     }
                     registerMessageRow(row);
-                    sendToChat(chatUuid, peer, text, kind, media,
+                    sendToChatInner(chatUuid, peer, text, kind, media,
                             replyTo, entities, silent, scheduleDate,
                             groupedId, randomId, effect, cb);
                 }
@@ -12361,8 +12755,14 @@ public final class FlashBridge {
                             // Dedup is by message id, shared with realtime.
                             fetchNewerMessages(chatUuid, peer,
                                     (int) msg.optLong("seq", 0));
-                            attachEntitiesAndPoll(msg, entities, sendKind, sentMedia, () ->
-                                    ensureMembers(chatUuid, () -> {
+                            // Ack as soon as the row exists: members
+                            // load in background (own bubble needs no
+                            // member label) and entities were stored
+                            // in the same insert. Gating the ack on
+                            // those extra round trips kept the clock
+                            // spinning after the server had the message.
+                            ensureMembers(chatUuid, () -> {});
+                            attachEntitiesAndPoll(msg, null, sendKind, sentMedia, () -> {
                                 TLRPC.TL_updates updates = new TLRPC.TL_updates();
                                 TLRPC.Message message = toMessage(msg, peer);
                                 // Sent to server = one tick. Two ticks
@@ -12472,7 +12872,7 @@ public final class FlashBridge {
                                         ok(cb, updates);
                                     });
                                 }
-                                    }));
+                            });
                         }
                         @Override public void onError(int code, String msg) {
                             String m = msg == null ? "" : msg;
@@ -13834,6 +14234,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 
