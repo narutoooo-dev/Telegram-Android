@@ -1125,9 +1125,10 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TLRPC.TL_help_getPremiumPromo) {
-            // Original Premium screen, prices from our server plans (v22).
-            // Not configured yet (no merchant): no period options and a
-            // zero monthly amount, so nothing looks purchasable or faked.
+            // Original Premium screen, prices from Admin payment
+            // plans on our server. Prices always show; checkout and
+            // activation are gated by the configured provider
+            // (manual Admin confirmation or Kashier) in paymentForm.
             FlashEconomy.paymentPlans("premium", (configured, provider, plans) -> {
                 TLRPC.TL_help_premiumPromo res = new TLRPC.TL_help_premiumPromo();
                 res.status_text = "";
@@ -1138,7 +1139,7 @@ final class FlashExtra {
                 res.users = new ArrayList<>();
                 res.currency = "EGP";
                 res.monthly_amount = 0;
-                if (configured) {
+                {
                     for (int i = 0; i < plans.length(); i++) {
                         org.json.JSONObject plan = plans.optJSONObject(i);
                         if (plan == null) continue;
@@ -1148,6 +1149,7 @@ final class FlashExtra {
                                 plan.optInt("premium_days", 30) / 30f));
                         option.currency = plan.optString("currency", "EGP");
                         option.amount = plan.optLong("amount_minor", 0);
+                        option.can_purchase_upgrade = true;
                         res.period_options.add(option);
                         if (option.months == 1) {
                             res.monthly_amount = option.amount;

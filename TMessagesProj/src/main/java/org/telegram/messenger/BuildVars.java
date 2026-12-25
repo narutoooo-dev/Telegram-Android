@@ -41,8 +41,12 @@ public class BuildVars {
 
     public static String HUAWEI_APP_ID = "";
 
-    // You can use this flag to disable Google Play Billing (If you're making fork and want it to be in Google Play)
-    public static boolean IS_BILLING_UNAVAILABLE = true;
+    // Flash: Premium is sold through our own server (Admin plans,
+    // manual/Kashier checkout, server activation), so billing IS
+    // available here. The upstream fork default (true) made the
+    // original Premium screen say "Subscription not available" and
+    // "Official app needed" even with Admin prices configured.
+    public static boolean IS_BILLING_UNAVAILABLE = false;
 
     // works only on official app ids, disable on your forks
     public static boolean SUPPORTS_PASSKEYS = false;
@@ -65,7 +69,9 @@ public class BuildVars {
     }
 
     public static boolean useInvoiceBilling() {
-        return BillingController.billingClientEmpty || DEBUG_VERSION && false || ApplicationLoader.isStandaloneBuild() || isBetaApp() && false || isHuaweiStoreApp() || hasDirectCurrency();
+        // Flash: always invoice billing against our server plans;
+        // there is no Google Play product on this server.
+        return true;
     }
 
     private static boolean hasDirectCurrency() {

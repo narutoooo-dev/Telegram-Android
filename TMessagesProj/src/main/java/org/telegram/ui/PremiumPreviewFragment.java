@@ -63,6 +63,7 @@ import org.telegram.PhoneFormat.PhoneFormat;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.BillingController;
 import org.telegram.messenger.BuildVars;
+import org.telegram.messenger.ConnectionsManager;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.LocaleController;
@@ -1168,27 +1169,71 @@ public class PremiumPreviewFragment extends BaseFragment implements Notification
         PremiumPreviewFragment.sentPremiumButtonClick();
 
         if (BuildVars.useInvoiceBilling()) {
-            final Activity activity = fragment != null ? fragment.getParentActivity() : LaunchActivity.instance;
-            if (activity instanceof LaunchActivity) {
-                final LaunchActivity launchActivity = (LaunchActivity) activity;
-                if (selectedTier == null || selectedTier.subscriptionOption == null || selectedTier.subscriptionOption.bot_url == null) {
-                    final MessagesController messagesController = MessagesController.getInstance(account);
-                    if (!TextUtils.isEmpty(messagesController.config.premiumBotUsername.get())) {
-                        launchActivity.setNavigateToPremiumBot(true);
-                        launchActivity.onNewIntent(new Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/" + messagesController.config.premiumBotUsername.get() + "?start=" + source)), (Browser.Progress) null);
-                    } else if (!TextUtils.isEmpty(messagesController.config.premiumInvoiceSlug.get())) {
-                        launchActivity.onNewIntent(new Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/$" + messagesController.config.premiumInvoiceSlug.get())), (Browser.Progress) null);
-                    }
-                } else {
-                    final Uri uri = Uri.parse(selectedTier.subscriptionOption.bot_url);
-                    if (uri.getHost().equals("t.me")) {
-                        if (!uri.getPath().startsWith("/$") && !uri.getPath().startsWith("/invoice/")) {
-                            launchActivity.setNavigateToPremiumBot(true);
-                        }
-                    }
-                    Browser.openUrl(launchActivity, tier.subscriptionOption.bot_url);
-                }
+            // Flash: subscribe through our own server. The selected
+            // Admin plan opens the original payment form; checkout
+            // (manual confirmation in Admin, or Kashier) and Premium
+            // activation happen on our server, realtime, with no
+            // Google Play and no "official app" detour.
+            if (selectedTier == null
+                    || selectedTier.subscriptionOption == null) {
+                return;
             }
+            TLRPC.TL_inputInvoicePremiumGiftCode invoice =
+                    new TLRPC.TL_inputInvoicePremiumGiftCode();
+            TLRPC.TL_inputStorePaymentPremiumGiftCode payload =
+                    new TLRPC.TL_inputStorePaymentPremiumGiftCode();
+            payload.users = new ArrayList<>();
+            TLRPC.InputUser self = MessagesController
+                    .getInstance(account).getInputUser(
+                            UserConfig.getInstance(account)
+                                    .getClientUserId());
+            if (self != null) {
+                payload.users.add(self);
+            }
+            payload.currency =
+                    selectedTier.subscriptionOption.currency;
+            payload.amount = selectedTier.subscriptionOption.amount;
+            invoice.purpose = payload;
+            invoice.option = selectedTier.subscriptionOption;
+            TLRPC.TL_payments_getPaymentForm req =
+                    new TLRPC.TL_payments_getPaymentForm();
+            req.invoice = invoice;
+            ConnectionsManager.getInstance(account).sendRequest(req,
+                    (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+                        if (error != null) {
+                            // Manual route: the order is created and
+                            // waits for Admin confirmation; the server
+                            // instructions are the honest next step.
+                            if (fragment != null) {
+                                BulletinFactory.of(fragment)
+                                        .createErrorBulletin(
+                                                error.text)
+                                        .show();
+                            }
+                            return;
+                        }
+                        if (response instanceof TLRPC.PaymentForm) {
+                            TLRPC.PaymentForm form =
+                                    (TLRPC.PaymentForm) response;
+                            MessagesController.getInstance(account)
+                                    .putUsers(form.users, false);
+                            PaymentFormActivity paymentFormActivity =
+                                    new PaymentFormActivity(
+                                            form, invoice, fragment);
+                            if (fragment != null) {
+                                fragment.showAsSheet(
+                                        paymentFormActivity,
+                                        new BaseFragment
+                                                .BottomSheetParams());
+                            } else if (LaunchActivity
+                                    .getLastFragment() != null) {
+                                LaunchActivity.getLastFragment()
+                                        .showAsSheet(paymentFormActivity,
+                                                new BaseFragment
+                                                        .BottomSheetParams());
+                            }
+                        }
+                    }));
             return;
         }
 
