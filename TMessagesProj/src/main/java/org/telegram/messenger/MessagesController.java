@@ -9872,7 +9872,16 @@ public class MessagesController extends BaseController implements NotificationCe
                 getConnectionsManager().bindRequestToGuid(reqId, classGuid);
             } else {
                 final boolean skipPeerDialog = skipPeerDialogOnLoadGuids.contains(classGuid) && dialogs_dict.get(dialogId) == null;
-                if (!ChatObject.isMonoForum(chat) && loadDialog && !skipPeerDialog && (load_type == LOAD_AROUND_MESSAGE || load_type == LOAD_FROM_UNREAD) && last_message_id == 0) {
+                // Flash server: a dialog already in dialogs_dict has its
+                // top_message/unread from dialogs sync + realtime, and
+                // getHistory carries fresh read markers/count. The
+                // getPeerDialogs round trip in front of every chat open
+                // (a full dialogs reload on our server) is what left the
+                // last cached message alone on screen while the rest of
+                // the history waited behind it. Only an unknown dialog
+                // (first entry from contacts/search/deep link) still
+                // loads its peer dialog first.
+                if (!ChatObject.isMonoForum(chat) && loadDialog && !skipPeerDialog && dialogs_dict.get(dialogId) == null && (load_type == LOAD_AROUND_MESSAGE || load_type == LOAD_FROM_UNREAD) && last_message_id == 0) {
                     TLRPC.TL_messages_getPeerDialogs req = new TLRPC.TL_messages_getPeerDialogs();
                     TLRPC.InputPeer inputPeer = getInputPeer(dialogId);
                     TLRPC.TL_inputDialogPeer inputDialogPeer = new TLRPC.TL_inputDialogPeer();
@@ -10136,9 +10145,18 @@ public class MessagesController extends BaseController implements NotificationCe
         } else if (mode == ChatActivity.MODE_WELCOME_MESSAGES) {
             reload = ((SystemClock.elapsedRealtime() - lastWelcomeMessagesServerQueryTime.get(dialogId, 0L)) > 60 * 1000);
         } else if (mode == ChatActivity.MODE_SAVED) {
-            reload = resCount == 0 && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastSavedServerQueryTime.get(threadMessageId, 0L)) > 60 * 1000 || isCache);
+            // Flash server: cache paints instantly, then the server page
+            // syncs in the same open. An incomplete cache page (the lone
+            // top message dialogs sync stored) must fetch immediately,
+            // not after a scroll or a 60s gate; a complete history
+            // (isEnd) keeps the original gate.
+            reload = load_type == LOAD_FROM_UNREAD
+                    || (resCount < count && !isEnd)
+                    || (resCount == 0 && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastSavedServerQueryTime.get(threadMessageId, 0L)) > 60 * 1000 || isCache));
         } else {
-            reload = resCount < count && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastServerQueryTime.get(dialogId, 0L)) > 60 * 1000 || (isCache && isTopic));
+            reload = load_type == LOAD_FROM_UNREAD
+                    || (resCount < count && !isEnd)
+                    || (resCount < count && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastServerQueryTime.get(dialogId, 0L)) > 60 * 1000 || (isCache && isTopic)));
         }
         if (!DialogObject.isEncryptedDialog(dialogId) && isCache && reload) {
             if (mode == ChatActivity.MODE_SCHEDULED) {
