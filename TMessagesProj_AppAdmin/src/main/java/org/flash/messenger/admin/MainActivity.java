@@ -90,6 +90,12 @@ public class MainActivity extends Activity {
     private boolean homeShownFromCache;
     private final java.util.concurrent.ExecutorService pool =
             Executors.newFixedThreadPool(8);
+    private final java.util.concurrent.ScheduledExecutorService
+            deadlineScheduler = Executors.newScheduledThreadPool(2);
+    // Admin account bound to the saved session (JWT subject). A
+    // request started as one admin must never paint/act as another
+    // if the session changes underneath it.
+    private volatile String adminAccountId;
 
     interface Cb { void run(JSONArray rows, String error); }
 
@@ -136,6 +142,7 @@ public class MainActivity extends Activity {
         store = new FlashSessionStore(this, "flash_admin");
         token = store.get("token");
         refreshToken = store.get("refresh");
+        adminAccountId = FlashSessionStore.jwtSubject(token);
         // Migrate legacy plaintext tokens to Keystore ciphertext so the
         // update itself does not log the admin out. Only on a complete
         // read: saveSession writes null as removal, so a partial read
@@ -182,6 +189,8 @@ public class MainActivity extends Activity {
     private void saveSession(String access, String refresh) {
         token = access;
         refreshToken = refresh;
+        String subject = FlashSessionStore.jwtSubject(access);
+        if (subject != null) adminAccountId = subject;
         java.util.Map<String, String> session = new java.util.LinkedHashMap<>();
         session.put("token", access);
         session.put("refresh", refresh);
@@ -1004,9 +1013,44 @@ public class MainActivity extends Activity {
     private static final int REFRESH_REJECTED = 1;
     private static final int REFRESH_TRANSIENT = 2;
 
-    private void request(String method, String url, JSONObject body, boolean auth, Cb cb) {
-        requestInternal(method, url, body, auth, false,
-                (rows, error, code) -> cb.run(rows, error));
+    private void request(String method, String url, JSONObject body,
+                         boolean auth, Cb cb) {
+        // Total deadline + exactly-once callback for every Admin
+        // request. A lost callback left «المستخدمون» empty with no
+        // loading and no error. GETs (users/profiles lists) also
+        // retry transient failures; mutating RPCs never auto-retry.
+        final java.util.concurrent.atomic.AtomicBoolean delivered =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final String boundAccount = adminAccountId;
+        final long startedAt = System.currentTimeMillis();
+        final java.util.concurrent.ScheduledFuture<?> watchdog =
+                deadlineScheduler.schedule(() -> {
+                    if (delivered.compareAndSet(false, true)) {
+                        org.telegram.messenger.FileLog.e(
+                                "FlashAdmin request deadline method="
+                                        + method + " afterMs="
+                                        + (System.currentTimeMillis()
+                                        - startedAt));
+                        cb.run(null, "FLASH_DEADLINE_EXCEEDED");
+                    }
+                }, 30_000, java.util.concurrent.TimeUnit.MILLISECONDS);
+        Cb2 once = (rows, error, code) -> {
+            if (!delivered.compareAndSet(false, true)) {
+                org.telegram.messenger.FileLog.e(
+                        "FlashAdmin late callback dropped method="
+                                + method);
+                return;
+            }
+            watchdog.cancel(false);
+            if (boundAccount != null && adminAccountId != null
+                    && !boundAccount.equals(adminAccountId)) {
+                cb.run(null, "ADMIN_ACCOUNT_CHANGED");
+                return;
+            }
+            cb.run(rows, error);
+        };
+        int attempts = "GET".equals(method) ? 3 : 1;
+        requestInternal(method, url, body, auth, false, attempts, once);
     }
 
     /**
@@ -1020,6 +1064,12 @@ public class MainActivity extends Activity {
      */
     private void requestInternal(String method, String url, JSONObject body,
                                  boolean auth, boolean retried, Cb2 cb) {
+        requestInternal(method, url, body, auth, retried, 1, cb);
+    }
+
+    private void requestInternal(String method, String url, JSONObject body,
+                                 boolean auth, boolean retried,
+                                 int attemptsLeft, Cb2 cb) {
         pool.execute(() -> {
             String sentToken = token;
             try {
@@ -1059,13 +1109,20 @@ public class MainActivity extends Activity {
                 if (code == 401 && auth && !retried && refreshToken != null) {
                     int outcome = refreshSession(sentToken);
                     if (outcome == REFRESH_OK) {
-                        requestInternal(method, url, body, auth, true, cb);
+                        requestInternal(method, url, body, auth, true,
+                                attemptsLeft, cb);
                         return;
                     }
                     if (outcome == REFRESH_REJECTED) {
                         ui(() -> endSession("انتهت الجلسة، سجّل الدخول من جديد"));
                     }
                     cb.run(null, text, code);
+                    return;
+                }
+                if ((code == 429 || code == 502 || code == 503
+                        || code == 504) && attemptsLeft > 1) {
+                    scheduleRequestRetry(method, url, body, auth,
+                            retried, attemptsLeft, cb);
                     return;
                 }
                 if (code < 200 || code >= 300) cb.run(null, text, code);
@@ -1075,9 +1132,33 @@ public class MainActivity extends Activity {
                     cb.run(new JSONArray().put(new JSONObject(text)), null, code);
                 else cb.run(new JSONArray().put(text), null, code);
             } catch (Exception e) {
-                cb.run(null, String.valueOf(e.getMessage()), -1);
+                if (attemptsLeft > 1) {
+                    scheduleRequestRetry(method, url, body, auth,
+                            retried, attemptsLeft, cb);
+                } else {
+                    cb.run(null, String.valueOf(e.getMessage()), -1);
+                }
             }
         });
+    }
+
+    private void scheduleRequestRetry(String method, String url,
+                                      JSONObject body, boolean auth,
+                                      boolean retried, int attemptsLeft,
+                                      Cb2 cb) {
+        long delayMs = attemptsLeft >= 3 ? 500 : 1_500;
+        org.telegram.messenger.FileLog.e("FlashAdmin request transient"
+                + " method=" + method + "; retrying in " + delayMs + "ms");
+        try {
+            deadlineScheduler.schedule(() -> requestInternal(method, url,
+                    body, auth, retried, attemptsLeft - 1, cb),
+                    delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) {
+                throw (VirtualMachineError) e;
+            }
+            cb.run(null, "FLASH_DEADLINE_EXCEEDED", -2);
+        }
     }
 
     /**
@@ -1152,10 +1233,11 @@ public class MainActivity extends Activity {
                 // before the response landed): retry once after a
                 // short wait, then keep the session on anything
                 // that is not an explicit invalid/revoked grant.
-                boolean definitive = text.contains("invalid_grant")
-                        || text.contains("refresh_token_not_found")
-                        || text.contains("refresh_token_already_used")
-                        || text.contains("session_not_found")
+                // already_used/invalid_grant/not_found can be a
+                // rotation race or process death mid-rotation:
+                // keep the session (never logout for it), exactly
+                // like the main app. Only ban/revocation ends it.
+                boolean definitive = text.contains("session_not_found")
                         || text.contains("user_banned")
                         || (code == 403 && text.contains("banned"));
                 if ((code == 400 || code == 401) && !definitive
@@ -2116,12 +2198,45 @@ public class MainActivity extends Activity {
                 + (q.isEmpty() ? "" : "&or=(display_name.ilike.*" + encoded
                 + "*,username.ilike.*" + encoded + "*)");
         final int seq = ++usersRequestSeq;
+        final String boundAccount = adminAccountId;
+        final LinearLayout box = usersListBox;
+        if (box != null) {
+            box.removeAllViews();
+            TextInfoPrivacyCell loading = new TextInfoPrivacyCell(this);
+            loading.setText("جارٍ تحميل المستخدمين…");
+            addTo(box, loading);
+        }
+        // Silent session renewal before the list request; a transient
+        // refresh failure keeps the session and the request deadline/
+        // retry below still answers with a visible error + retry.
+        if (refreshToken != null && (token == null
+                || FlashSessionStore.jwtSecondsLeft(token) <= 60)) {
+            final String stale = token;
+            pool.execute(() -> refreshSession(stale));
+        }
         select("profiles", query, (rows, error) -> ui(() -> {
-            if (usersListBox == null || seq != usersRequestSeq) return;
+            if (usersListBox == null || usersListBox != box
+                    || seq != usersRequestSeq) return;
+            if (boundAccount != null && adminAccountId != null
+                    && !boundAccount.equals(adminAccountId)) return;
             usersListBox.removeAllViews();
+            if (error != null) {
+                TextInfoPrivacyCell failed = new TextInfoPrivacyCell(this);
+                failed.setText("تعذّر تحميل المستخدمين. تحقق من الاتصال"
+                        + " ثم حاول مرة أخرى.");
+                addTo(usersListBox, failed);
+                TextSettingsCell retry = new TextSettingsCell(this);
+                retry.setBackgroundColor(Theme.getColor(
+                        Theme.key_windowBackgroundWhite));
+                retry.setText("إعادة المحاولة", false);
+                retry.setOnClickListener(v -> loadUsers(q));
+                retry.setBackground(Theme.getSelectorDrawable(false));
+                addTo(usersListBox, retry);
+                return;
+            }
             if (rows == null || rows.length() == 0) {
                 TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
-                empty.setText(error != null ? "تعذّر التحميل" : "لا توجد نتائج");
+                empty.setText("لا توجد نتائج");
                 addTo(usersListBox, empty);
                 return;
             }
@@ -6986,6 +7101,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 
