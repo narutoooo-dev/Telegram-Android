@@ -13,11 +13,27 @@ public abstract class AdapterWithDiffUtils extends RecyclerListView.SelectionAda
     DiffUtilsCallback callback = new DiffUtilsCallback();
 
     public void setItems(ArrayList<? extends Item> oldItems, ArrayList<? extends Item> newItems) {
-        if (newItems == null) {
-            newItems = new ArrayList<>();
-        }
-        callback.setItems(oldItems, newItems);
+        // Snapshot both lists: callers (UniversalAdapter) reuse the
+        // same ArrayList instances for the next update, and a nested
+        // update during dispatch must not mutate the lists DiffUtil
+        // is still reading (that produced null elements and an NPE
+        // in areContentsTheSame on the channels search tab).
+        callback.setItems(snapshot(oldItems), snapshot(newItems));
         DiffUtil.calculateDiff(callback).dispatchUpdatesTo(this);
+    }
+
+    private static ArrayList<Item> snapshot(ArrayList<? extends Item> items) {
+        ArrayList<Item> copy = new ArrayList<>();
+        if (items != null) {
+            for (Item item : items) {
+                if (item != null) {
+                    copy.add(item);
+                } else {
+                    Log.e("AdapterWithDiffUtils", "null item dropped from diff list");
+                }
+            }
+        }
+        return copy;
     }
 
     public static abstract class Item {
@@ -30,14 +46,14 @@ public abstract class AdapterWithDiffUtils extends RecyclerListView.SelectionAda
         }
 
         boolean compare(Item item) {
-            if (viewType != item.viewType) {
+            if (item == null || viewType != item.viewType) {
                 return false;
             }
             return this.equals(item);
         }
 
         boolean compareContents(Item item) {
-            if (viewType != item.viewType) {
+            if (item == null || viewType != item.viewType) {
                 return false;
             }
             return this.contentsEquals(item);
@@ -60,12 +76,12 @@ public abstract class AdapterWithDiffUtils extends RecyclerListView.SelectionAda
 
         @Override
         public int getOldListSize() {
-            return oldItems.size();
+            return oldItems == null ? 0 : oldItems.size();
         }
 
         @Override
         public int getNewListSize() {
-            return newItems.size();
+            return newItems == null ? 0 : newItems.size();
         }
 
         @Override
@@ -79,3 +95,4 @@ public abstract class AdapterWithDiffUtils extends RecyclerListView.SelectionAda
         }
     }
 }
+

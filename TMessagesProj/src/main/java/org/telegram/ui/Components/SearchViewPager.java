@@ -1424,17 +1424,22 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
 
     @Override
     public void didReceivedNotification(int id, int account, Object... args) {
+        if (account != currentAccount) {
+            return;
+        }
         if (id == NotificationCenter.channelRecommendationsLoaded) {
+            if (channelsSearchAdapter == null) return;
             channelsEmptyView.showProgress(MessagesController.getInstance(currentAccount).getChannelRecommendations(0) != null, true);
             channelsSearchAdapter.updateMyChannels();
             channelsSearchAdapter.update(true);
         } else if (id == NotificationCenter.dialogDeleted || id == NotificationCenter.dialogsNeedReload) {
+            if (channelsSearchAdapter == null) return;
             channelsSearchAdapter.updateMyChannels();
             channelsSearchAdapter.update(true);
         } else if (id == NotificationCenter.reloadWebappsHints) {
-            botsSearchAdapter.update(true);
+            if (botsSearchAdapter != null) botsSearchAdapter.update(true);
         } else if (id == NotificationCenter.storiesListUpdated) {
-            if (args[0] == hashtagSearchAdapter.list) {
+            if (hashtagSearchAdapter != null && args != null && args.length > 0 && args[0] == hashtagSearchAdapter.list) {
                 hashtagSearchAdapter.update(true);
             }
         }
@@ -1692,3 +1697,4 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
         }
     }
 }
+

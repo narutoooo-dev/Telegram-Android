@@ -86,7 +86,10 @@ public class DialogsChannelsAdapter extends UniversalAdapter {
                 if (!expandedMyChannels)
                     count = Math.min(5, count);
                 for (int i = 0; i < count; ++i) {
-                    items.add(UItem.asProfileCell(myChannels.get(i)).withUsername(true));
+                    TLRPC.Chat chat = myChannels.get(i);
+                    if (chat != null) {
+                        items.add(UItem.asProfileCell(chat).withUsername(true));
+                    }
                 }
             }
             MessagesController.ChannelRecommendations recommendations = MessagesController.getInstance(currentAccount).getCachedChannelRecommendations(0);
@@ -104,7 +107,9 @@ public class DialogsChannelsAdapter extends UniversalAdapter {
                     items.add(UItem.asGraySection(getString(R.string.SearchRecommendedChannels)));
                 }
                 for (TLRPC.Chat chat : chats) {
-                    items.add(UItem.asProfileCell(chat));
+                    if (chat != null) {
+                        items.add(UItem.asProfileCell(chat));
+                    }
                 }
             } else {
                 items.add(UItem.asFlicker(FlickerLoadingView.GRAY_SECTION));
@@ -116,16 +121,19 @@ public class DialogsChannelsAdapter extends UniversalAdapter {
         } else {
             ArrayList<TLRPC.Chat> foundChannels = new ArrayList<>();
             for (TLRPC.Chat chat : searchMyChannels) {
+                if (chat == null) continue;
                 TLRPC.Chat localChat = MessagesController.getInstance(currentAccount).getChat(chat.id);
                 if (ChatObject.isNotInChat(chat) && (localChat == null || ChatObject.isNotInChat(localChat)))
                     foundChannels.add(chat);
             }
             for (TLRPC.Chat chat : searchRecommendedChannels) {
+                if (chat == null) continue;
                 TLRPC.Chat localChat = MessagesController.getInstance(currentAccount).getChat(chat.id);
                 if (ChatObject.isNotInChat(chat) && (localChat == null || ChatObject.isNotInChat(localChat)))
                     foundChannels.add(chat);
             }
             for (TLRPC.Chat chat : searchChannels) {
+                if (chat == null) continue;
                 TLRPC.Chat localChat = MessagesController.getInstance(currentAccount).getChat(chat.id);
                 if (ChatObject.isNotInChat(chat) && (localChat == null || ChatObject.isNotInChat(localChat)))
                     foundChannels.add(chat);
@@ -140,13 +148,18 @@ public class DialogsChannelsAdapter extends UniversalAdapter {
                 if (!expandedSearchChannels && !messages.isEmpty())
                     count = Math.min(5, count);
                 for (int i = 0; i < count; ++i) {
-                    items.add(UItem.asProfileCell(foundChannels.get(i)));
+                    TLRPC.Chat chat = foundChannels.get(i);
+                    if (chat != null) {
+                        items.add(UItem.asProfileCell(chat));
+                    }
                 }
             }
             if (!messages.isEmpty()) {
                 items.add(UItem.asGraySection(getString(R.string.SearchMessages)));
                 for (MessageObject message : messages) {
-                    items.add(UItem.asSearchMessage(message));
+                    if (message != null) {
+                        items.add(UItem.asSearchMessage(message));
+                    }
                 }
                 if (hasMore) {
                     items.add(UItem.asFlicker(FlickerLoadingView.DIALOG_TYPE));
@@ -294,7 +307,7 @@ public class DialogsChannelsAdapter extends UniversalAdapter {
                             TLRPC.Chat localChat = MessagesController.getInstance(currentAccount).getChat(chat.id);
                             if (!(ChatObject.isNotInChat(chat) && (localChat == null || ChatObject.isNotInChat(localChat))))
                                 continue;
-                            String t = chat.title.toLowerCase(), tT = AndroidUtilities.translitSafe(t);
+                            String t = chat.title == null ? "" : chat.title.toLowerCase(), tT = AndroidUtilities.translitSafe(t);
                             if (
                                 t.startsWith(q) || t.contains(" " + q) ||
                                 tT.startsWith(qT) || tT.contains(" " + qT)
@@ -413,3 +426,4 @@ public class DialogsChannelsAdapter extends UniversalAdapter {
         return false;
     }
 }
+

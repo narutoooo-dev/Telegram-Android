@@ -295,6 +295,13 @@ public class UniversalAdapter extends AdapterWithDiffUtils {
     }
 
     public void update(boolean animated) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            // Adapter data and DiffUtil are UI-thread only; a
+            // notification posted from a background callback must
+            // not mutate items concurrently with a UI update.
+            AndroidUtilities.runOnUIThread(() -> update(animated));
+            return;
+        }
         if (listView != null && listView.isComputingLayout()) {
             listView.post(() -> updateInternal(animated));
         } else {
@@ -302,9 +309,36 @@ public class UniversalAdapter extends AdapterWithDiffUtils {
         }
     }
 
+    private boolean updatingItems;
+    private boolean updatePending;
+    private boolean updatePendingAnimated;
+
     private void updateInternal(boolean animated) {
         if (listView != null && listView.isComputingLayout())
             return;
+        if (updatingItems) {
+            // Reentrant update (fillItems/dispatch triggered a
+            // notification): queue one follow-up instead of
+            // clearing/refilling the lists mid-diff.
+            updatePending = true;
+            updatePendingAnimated |= animated;
+            return;
+        }
+        updatingItems = true;
+        try {
+            updateInternalLocked(animated);
+        } finally {
+            updatingItems = false;
+        }
+        if (updatePending) {
+            boolean pendingAnimated = updatePendingAnimated;
+            updatePending = false;
+            updatePendingAnimated = false;
+            update(pendingAnimated);
+        }
+    }
+
+    private void updateInternalLocked(boolean animated) {
         oldItems.clear();
         oldItems.addAll(items);
         items.clear();
@@ -313,6 +347,7 @@ public class UniversalAdapter extends AdapterWithDiffUtils {
         reorderSections.clear();
         if (fillItems != null) {
             fillItems.run(items, this);
+            items.removeIf(item -> item == null);
             updateReorderSections();
             if (animated) {
                 setItems(oldItems, items);
@@ -330,6 +365,7 @@ public class UniversalAdapter extends AdapterWithDiffUtils {
         reorderSections.clear();
         if (fillItems != null) {
             fillItems.run(items, this);
+            items.removeIf(item -> item == null);
         }
         updateReorderSections();
     }
@@ -1328,3 +1364,4 @@ public class UniversalAdapter extends AdapterWithDiffUtils {
         }
     }
 }
+
