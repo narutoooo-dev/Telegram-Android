@@ -1540,13 +1540,19 @@ public final class FlashEconomy {
 
     private static void updateGiftPrice(TL_stars.updateStarGiftPrice req,
                                         RequestDelegate cb) {
+        // Price in TON screen: our market is internal (no external
+        // TON/blockchain). The entered TON amount is the internal
+        // GRAM amount; at the server rate 1 GRAM = 1 Star it lists
+        // for that many Stars and settles atomically on our server.
+        // Rejecting it left Put for Sale with a generic error.
+        long price;
         if (req.resell_amount instanceof TL_stars.TL_starsTonAmount) {
-            // Our market settles in Stars only (no TON wallet).
-            FlashBridge.err(cb, 400, "STARGIFT_RESELL_TON_UNSUPPORTED");
-            return;
+            long nano = req.resell_amount.amount;
+            price = nano <= 0 ? 0 : Math.max(1, nano / 1000000000L);
+        } else {
+            price = req.resell_amount == null ? 0
+                    : req.resell_amount.amount;
         }
-        long price = req.resell_amount == null ? 0
-                : req.resell_amount.amount;
         resolveOwnership(req.stargift, own -> {
             if (own == null) {
                 FlashBridge.err(cb, 400, "GIFT_NOT_FOUND");
