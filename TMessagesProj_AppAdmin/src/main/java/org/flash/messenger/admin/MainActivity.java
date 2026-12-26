@@ -2442,6 +2442,13 @@ public class MainActivity extends Activity {
                 "تنفيذ", true,
                 () -> rpcDone("admin_public_photo",
                         obj("p_remove_user", u.optString("id")))));
+        row("إزالة فيديو البروفايل المخالف", null, false, v -> confirmSummary(
+                "إزالة فيديو البروفايل",
+                new String[]{"المستخدم"},
+                new String[]{u.optString("display_name", "")},
+                "تنفيذ", true,
+                () -> rpcDone("admin_profile_video",
+                        obj("p_remove_user", u.optString("id")))));
         shadow();
         header("التحذيرات والحظر");
         row(u.optBoolean("is_scam") ? "إزالة تحذير SCAM" : "وضع تحذير SCAM", null, true,

@@ -2330,8 +2330,16 @@ final class FlashExtra {
     private static void uploadProfilePhoto(TLRPC.TL_photos_uploadProfilePhoto req,
                                            RequestDelegate cb) {
         String me = FlashBridge.client().getUserId();
-        if (me == null || req.file == null) {
+        if (me == null || (req.file == null && req.video == null)) {
             FlashBridge.err(cb, 400, "PHOTO_INVALID");
+            return;
+        }
+        // Animated profile photo (original): req.video carries the
+        // profile video, req.file the still frame. The old handler
+        // ignored req.video entirely, so a Premium profile video
+        // either errored (video-only) or silently became static.
+        if (req.video != null && req.bot == null && !req.fallback) {
+            uploadProfileVideo(req, cb);
             return;
         }
         byte[] bytes = FlashFiles.assemble(req.file);
@@ -2360,6 +2368,78 @@ final class FlashExtra {
                 setAvatar(path, bytes.length, cb, req.fallback);
             }
         }, () -> FlashBridge.err(cb, 500, "FLASH_ERROR"));
+    }
+
+    private static void uploadProfileVideo(
+            TLRPC.TL_photos_uploadProfilePhoto req, RequestDelegate cb) {
+        String me = FlashBridge.client().getUserId();
+        byte[] videoBytes = FlashFiles.assemble(req.video);
+        byte[] frameBytes = req.file == null ? null
+                : FlashFiles.assemble(req.file);
+        if (me == null || videoBytes == null) {
+            FlashBridge.err(cb, 400, "PHOTO_INVALID");
+            return;
+        }
+        String videoMime = FlashFiles.mime(req.video.name, "video/mp4");
+        String videoPath = FlashFiles.newPath(me, req.video.name, videoMime);
+        FlashFiles.upload("avatars", videoPath, videoBytes, videoMime, () -> {
+            FlashFiles.forget(req.video);
+            if (frameBytes != null) {
+                String frameMime = FlashFiles.mime(req.file.name,
+                        "image/jpeg");
+                String framePath = FlashFiles.newPath(me, req.file.name,
+                        frameMime);
+                FlashFiles.upload("avatars", framePath, frameBytes,
+                        frameMime, () -> {
+                    FlashFiles.forget(req.file);
+                    setAvatarVideo(framePath, frameBytes.length, videoPath,
+                            videoBytes.length, req.video_start_ts, cb);
+                }, () -> FlashBridge.err(cb, 500, "FLASH_ERROR"));
+            } else {
+                setAvatarVideo(null, 0, videoPath, videoBytes.length,
+                        req.video_start_ts, cb);
+            }
+        }, () -> FlashBridge.err(cb, 500, "FLASH_ERROR"));
+    }
+
+    private static void setAvatarVideo(String framePath, long frameSize,
+            String videoPath, long videoSize, double startTs,
+            RequestDelegate cb) {
+        String me = FlashBridge.client().getUserId();
+        try {
+            JSONObject patch = new JSONObject()
+                    .put("avatar_video_url", videoPath)
+                    .put("avatar_video_start_ts", startTs);
+            if (framePath != null) patch.put("avatar_url", framePath);
+            FlashBridge.client().update("profiles", "id=eq." + me, patch,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            TLRPC.TL_photos_photo res =
+                                    new TLRPC.TL_photos_photo();
+                            try {
+                                JSONObject media = FlashFiles.mediaJson(
+                                        "avatars",
+                                        framePath == null ? videoPath
+                                                : framePath,
+                                        "image/jpeg", 640, 640, 0,
+                                        frameSize, "avatar.jpg", "photo");
+                                media.put("video_path", videoPath);
+                                media.put("video_size_bytes", videoSize);
+                                media.put("video_start_ts", startTs);
+                                res.photo = FlashFiles.photo(media);
+                            } catch (Exception e) {
+                                res.photo = new TLRPC.TL_photoEmpty();
+                            }
+                            FlashBridge.ok(cb, res);
+                            FlashBridge.loadDialogs(null);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
     }
 
     private static void setBotPhoto(String botId, String path, long size,
@@ -2466,10 +2546,16 @@ final class FlashExtra {
                                     RequestDelegate cb) {
         String me = FlashBridge.client().getUserId();
         try {
+            JSONObject clearPatch = new JSONObject().put(fallback
+                    ? "fallback_avatar_url" : "avatar_url",
+                    JSONObject.NULL);
+            if (!fallback) {
+                try {
+                    clearPatch.put("avatar_video_url", JSONObject.NULL);
+                } catch (Exception ignored) {}
+            }
             FlashBridge.client().update("profiles", "id=eq." + me,
-                    new JSONObject().put(fallback
-                            ? "fallback_avatar_url" : "avatar_url",
-                            JSONObject.NULL),
+                    clearPatch,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             TLRPC.TL_photos_photo res =
@@ -2605,10 +2691,27 @@ final class FlashExtra {
                                 : row.optString("avatar_url", null);
                         if (avatar != null && !avatar.isEmpty()
                                 && !"null".equals(avatar)) {
-                            res.photos.add(FlashFiles.photo(FlashFiles.mediaJson(
+                            JSONObject media = FlashFiles.mediaJson(
                                     "avatars", FlashFiles.avatarPath(avatar),
                                     "image/jpeg", 640, 640, 0, 0,
-                                    "avatar.jpg", "photo")));
+                                    "avatar.jpg", "photo");
+                            // Server sends avatar_video_url only
+                            // while the owner is Premium and photo
+                            // privacy allows this viewer; otherwise
+                            // the still frame alone (original).
+                            String video = row.optString(
+                                    "avatar_video_url", null);
+                            if (video != null && !video.isEmpty()
+                                    && !"null".equals(video)) {
+                                try {
+                                    media.put("video_path",
+                                            FlashFiles.avatarPath(video));
+                                    media.put("video_start_ts",
+                                            row.optDouble(
+                                            "avatar_video_start_ts", 0));
+                                } catch (Exception ignored) {}
+                            }
+                            res.photos.add(FlashFiles.photo(media));
                         }
                         FlashBridge.ok(cb, res);
                     }

@@ -4957,7 +4957,17 @@ public final class FlashBridge {
         user.mutual_contact = profile.optBoolean("_mutual_contact", false);
         user.close_friend = profile.optBoolean("_close_friend", false);
         user.access_hash = user.id;
-        user.photo = FlashFiles.userPhoto(profile.optString("avatar_url", null), uid);
+        String avatarVideo = profile.optString("avatar_video_url", null);
+        user.photo = FlashFiles.userPhoto(
+                profile.optString("avatar_url", null), uid,
+                // Owner-Premium gate (Naruto 2026-12-26): a free
+                // owner's profile video never animates for others;
+                // a Premium owner's animates for every viewer.
+                // Server also strips the path; this is the second
+                // line so a stale/leaked path cannot animate.
+                premium && avatarVideo != null
+                        && !avatarVideo.isEmpty()
+                        && !"null".equals(avatarVideo));
         String phone = phoneByUser[currentAccount()].get(uid);
         if (self && (phone == null || phone.isEmpty())) phone = selfPhone();
         // Number only where it belongs (Naruto 2026-12-25: the

@@ -296,6 +296,28 @@ public final class FlashFiles {
         photoSize.size = (int) Math.min(Integer.MAX_VALUE, Math.max(1, size));
         photoSize.location = location(photo.file_reference, photo.id);
         photo.sizes.add(photoSize);
+        // Animated profile photo (original TL_photo.video_sizes):
+        // without it the original profile/chat-list avatar has no
+        // video to play and stays a static frame.
+        String videoPath = media.optString("video_path", "");
+        if (!videoPath.isEmpty()) {
+            TLRPC.TL_videoSize videoSize = new TLRPC.TL_videoSize();
+            videoSize.type = "u";
+            videoSize.w = width;
+            videoSize.h = height;
+            videoSize.size = (int) Math.min(Integer.MAX_VALUE,
+                    Math.max(1, media.optLong("video_size_bytes", 1)));
+            videoSize.video_start_ts =
+                    media.optDouble("video_start_ts", 0);
+            videoSize.location = location(reference(
+                    media.optString("video_bucket", bucket), videoPath,
+                    media.optString("video_mime", "video/mp4"),
+                    media.optLong("video_size_bytes", 0),
+                    width, height, 0, "avatar.mp4"),
+                    stableId("avatar-video/" + videoPath));
+            photo.video_sizes.add(videoSize);
+            photo.flags |= 1 << 1; // video_sizes present
+        }
         return photo;
     }
 
@@ -615,9 +637,19 @@ public final class FlashFiles {
     }
 
     public static TLRPC.UserProfilePhoto userPhoto(String avatarUrl, String userUuid) {
+        return userPhoto(avatarUrl, userUuid, false);
+    }
+
+    public static TLRPC.UserProfilePhoto userPhoto(String avatarUrl,
+            String userUuid, boolean hasVideo) {
         String path = avatarPath(avatarUrl);
         if (path == null) return new TLRPC.TL_userProfilePhotoEmpty();
         TLRPC.TL_userProfilePhoto photo = new TLRPC.TL_userProfilePhoto();
+        // Original has_video flag: server only sends the video path
+        // while the profile owner is Premium, so this flag alone
+        // decides animation for every viewer (free included).
+        photo.has_video = hasVideo;
+        if (hasVideo) photo.flags |= 1;
         photo.photo_id = stableId("avatars/" + path);
         byte[] ref = reference("avatars", path, "image/jpeg", 0, 640, 640, 0, "avatar.jpg");
         photo.photo_small = location(ref, photo.photo_id);

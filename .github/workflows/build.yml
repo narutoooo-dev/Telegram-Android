@@ -156,6 +156,17 @@ jobs:
           fi
           echo "APK installable: signed, not testOnly, lottie_meta.bin present"
 
+      # R8 mapping for crash deobfuscation (recursion crash
+      # 2026-12-26 could not be decoded: no mapping was kept).
+      - name: Upload R8 mapping
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flash-x-${{ matrix.variant }}-mapping
+          path: |
+            **/outputs/mapping/**/mapping.txt
+          if-no-files-found: ignore
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:

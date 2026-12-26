@@ -4260,8 +4260,19 @@ final class FlashThemes {
             for (int i = 0; i < STANDARD_REACTIONS.length; i++) {
                 String emoticon = STANDARD_REACTIONS[i];
                 seen.add(normalizeReaction(emoticon));
+                // Original reaction movement: select/appear/activate/
+                // effect animations are real animated documents.
+                // TL_documentEmpty in every slot (the old code) made
+                // reactions static and ugly. Static icon stays the
+                // bundled standard emoji; animation slots use the
+                // animated pack document for this emoticon when one
+                // exists (tgs/webm/gif), exactly the original shape.
+                JSONObject bestItem = best.get(normalizeReaction(emoticon));
+                TLRPC.Document anim = bestItem != null
+                        && isAnimatedItem(bestItem)
+                        ? itemDocument(bestItem, true) : null;
                 res.reactions.add(availableReaction(emoticon, null,
-                        false, 0x464C0000L + i + 1));
+                        false, 0x464C0000L + i + 1, anim));
             }
             // Special/custom emoticons beyond the standard set.
             // Special pack first (its order), then the rest.
@@ -4282,20 +4293,30 @@ final class FlashThemes {
                     if (document == null) continue;
                     res.reactions.add(availableReaction(emoticon,
                             document,
-                            !chosen.optBoolean("is_free", true), 0));
+                            !chosen.optBoolean("is_free", true), 0,
+                            document));
                 }
             }
             // Versioned hash: caches written by the pack-twin
             // handler must be replaced, not kept as not-modified.
             res.hash = (int) idsHash(statusIdsFromReactions(res))
-                    ^ 0x040861;
+                    ^ 0x040862;
             FlashBridge.ok(cb, res);
         });
     }
 
+    private static boolean isAnimatedItem(JSONObject item) {
+        String mime = item.optString("mime_type", "").toLowerCase();
+        String path = item.optString("path", "").toLowerCase();
+        return mime.contains("tgsticker") || mime.contains("tgsdice")
+                || "video/webm".equals(mime) || "image/gif".equals(mime)
+                || path.endsWith(".tgs") || path.endsWith(".webm")
+                || path.endsWith(".gif");
+    }
+
     private static TLRPC.TL_availableReaction availableReaction(
             String emoticon, TLRPC.Document document, boolean premium,
-            long emptyId) {
+            long emptyId, TLRPC.Document animDocument) {
         TLRPC.TL_availableReaction reaction =
                 new TLRPC.TL_availableReaction();
         reaction.reaction = emoticon;
@@ -4306,13 +4327,15 @@ final class FlashThemes {
             empty.id = emptyId;
             document = empty;
         }
+        TLRPC.Document anim = animDocument != null
+                ? animDocument : document;
         reaction.static_icon = document;
-        reaction.select_animation = document;
-        reaction.appear_animation = document;
-        reaction.activate_animation = document;
-        reaction.effect_animation = document;
-        reaction.around_animation = document;
-        reaction.center_icon = document;
+        reaction.select_animation = anim;
+        reaction.appear_animation = anim;
+        reaction.activate_animation = anim;
+        reaction.effect_animation = anim;
+        reaction.around_animation = anim;
+        reaction.center_icon = anim;
         reaction.flags |= 1 << 1; // around + center present
         if (premium) reaction.flags |= 1 << 2;
         return reaction;
