@@ -160,6 +160,14 @@ public final class FlashEconomy {
                     (TL_stars.getUniqueStarGiftValueInfo) request, cb);
             return true;
         }
+        if (request instanceof TL_payments.TL_sendStarGiftOffer
+                || request instanceof TL_payments.TL_resolveStarGiftOffer) {
+            // Gift offers are deferred: the internal marketplace is
+            // fixed-price only, so the original offer sheet gets an
+            // honest refusal instead of a fake success.
+            FlashBridge.err(cb, 403, "STARGIFT_OFFER_UNAVAILABLE");
+            return true;
+        }
         if (request instanceof TL_payments.TL_getStarGiftActiveAuctions) {
             // No auction gifts in the exact 12-gift catalog: honest
             // empty list so the original auctions tab finishes loading.
@@ -266,53 +274,83 @@ public final class FlashEconomy {
     // ---------- Stars / gifts ----------
 
     private static void starsStatus(RequestDelegate cb) {
-        String me = FlashBridge.client().getUserId();
-        FlashBridge.client().select("stars_balances",
-                "user_id=eq." + me + "&select=*",
-                new FlashSupabaseClient.Callback<JSONArray>() {
-                    @Override public void onSuccess(JSONArray rows) {
-                        JSONObject row = rows.length() > 0 ? rows.optJSONObject(0) : null;
-                        long balance = row == null ? 0 : row.optLong("balance", 0);
-                        TL_stars.TL_payments_starsStatus res =
-                                new TL_stars.TL_payments_starsStatus();
-                        res.balance = TL_stars.StarsAmount.ofStars(balance);
-                        res.next_offset = "";
-                        FlashBridge.client().select("stars_ledger",
-                                "user_id=eq." + me
-                                        + "&select=*&order=created_at.desc&limit=50",
-                                new FlashSupabaseClient.Callback<JSONArray>() {
-                                    @Override public void onSuccess(JSONArray ledger) {
-                                        for (int i = 0; i < ledger.length(); i++) {
-                                            JSONObject entry = ledger.optJSONObject(i);
-                                            if (entry == null) continue;
-                                            TL_stars.TL_starsTransaction tx =
-                                                    new TL_stars.TL_starsTransaction();
-                                            tx.id = entry.optString("id", "");
-                                            tx.amount = TL_stars.StarsAmount.ofStars(
-                                                    entry.optLong("delta", 0));
-                                            tx.date = (int) FlashBridge.epochSeconds(
-                                                    entry.optString("created_at", null));
-                                            tx.title = entry.optString("note", "");
-                                            tx.description = "";
-                                            tx.peer = new TL_stars
-                                                    .TL_starsTransactionPeerUnsupported();
-                                            res.history.add(tx);
-                                        }
-                                        FlashBridge.ok(cb, res);
+        // Balance + history from flash_stars_history: when the user
+        // enabled "hide channel name" in Privacy, the server already
+        // replaced channel/post titles with the generic "Channel"
+        // (amount and date untouched), so this screen can never
+        // render the real name.
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_limit", 50).put("p_offset", 0);
+            FlashBridge.client().rpc("flash_stars_history", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject res0 = null;
+                            try {
+                                Object v = rows.length() > 0
+                                        ? rows.opt(0) : null;
+                                if (v instanceof JSONObject) {
+                                    res0 = (JSONObject) v;
+                                } else if (v instanceof String) {
+                                    res0 = new JSONObject((String) v);
+                                }
+                            } catch (Exception ignored) {}
+                            TL_stars.TL_payments_starsStatus res =
+                                    new TL_stars.TL_payments_starsStatus();
+                            res.balance = TL_stars.StarsAmount.ofStars(
+                                    res0 == null ? 0
+                                            : res0.optLong("balance", 0));
+                            res.next_offset = "";
+                            if (res0 != null) {
+                                FlashBridge.noteStarsHistoryPrivacy(
+                                        res0.optBoolean("hide_channel",
+                                                false));
+                                JSONArray history =
+                                        res0.optJSONArray("history");
+                                if (history != null) {
+                                    for (int i = 0;
+                                            i < history.length(); i++) {
+                                        JSONObject entry =
+                                                history.optJSONObject(i);
+                                        if (entry == null) continue;
+                                        TL_stars.TL_starsTransaction tx =
+                                                new TL_stars
+                                                        .TL_starsTransaction();
+                                        tx.id = entry.optString("id", "");
+                                        tx.amount = TL_stars.StarsAmount
+                                                .ofStars(entry.optLong(
+                                                        "delta", 0));
+                                        tx.date = (int) FlashBridge
+                                                .epochSeconds(entry
+                                                        .optString(
+                                                                "created_at",
+                                                                null));
+                                        tx.title = entry.optString(
+                                                "title", "");
+                                        tx.description = "";
+                                        tx.peer = new TL_stars
+                                                .TL_starsTransactionPeerUnsupported();
+                                        res.history.add(tx);
                                     }
-                                    @Override public void onError(int code, String msg) {
-                                        FlashBridge.ok(cb, res);
-                                    }
-                                });
-                    }
-                    @Override public void onError(int code, String msg) {
-                        TL_stars.TL_payments_starsStatus res =
-                                new TL_stars.TL_payments_starsStatus();
-                        res.balance = TL_stars.StarsAmount.ofStars(0);
-                        res.next_offset = "";
-                        FlashBridge.ok(cb, res);
-                    }
-                });
+                                }
+                            }
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            TL_stars.TL_payments_starsStatus res =
+                                    new TL_stars.TL_payments_starsStatus();
+                            res.balance = TL_stars.StarsAmount.ofStars(0);
+                            res.next_offset = "";
+                            FlashBridge.ok(cb, res);
+                        }
+                    });
+        } catch (Exception e) {
+            TL_stars.TL_payments_starsStatus res =
+                    new TL_stars.TL_payments_starsStatus();
+            res.balance = TL_stars.StarsAmount.ofStars(0);
+            res.next_offset = "";
+            FlashBridge.ok(cb, res);
+        }
     }
 
     private static TL_stars.TL_starGift toStarGift(JSONObject row) {
@@ -1881,6 +1919,27 @@ public final class FlashEconomy {
         if (m.contains("blocked")) return "USER_BLOCKED";
         if (m.contains("bad_recipient")) return "PEER_ID_INVALID";
         if (m.contains("not_collectible")) return "STARGIFT_NOT_COLLECTIBLE";
+        if (m.contains("marketplace_disabled")) return "MARKETPLACE_DISABLED";
+        if (m.contains("already_listed")) return "STARGIFT_ALREADY_LISTED";
+        if (m.contains("own_listing")) return "STARGIFT_OWN_GIFT";
+        if (m.contains("bad_price")) return "STARGIFT_PRICE_INVALID";
+        if (m.contains("too_many_listings")) return "MARKETPLACE_LIMIT";
+        if (m.contains("listing_not_available")
+                || m.contains("username_unavailable")
+                || m.contains("listing_not_found")) {
+            return "STARGIFT_UNAVAILABLE";
+        }
+        if (m.contains("auction_unavailable")) {
+            return "STARGIFT_AUCTION_UNAVAILABLE";
+        }
+        if (m.contains("account_banned")) return "USER_BANNED";
+        if (m.contains("economy_frozen") || m.contains("account_frozen")) {
+            return "ECONOMY_FROZEN";
+        }
+        if (m.contains("username_not_sellable")
+                || m.contains("username_not_owned")) {
+            return "USERNAME_NOT_SELLABLE";
+        }
         if (m.contains("own_gift")) return "STARGIFT_OWN_GIFT";
         if (m.contains("pin_limit")) return "STARGIFT_PIN_LIMIT";
         if (m.contains("craft_unavailable")
@@ -3350,3 +3409,4 @@ public final class FlashEconomy {
         FlashCalls.realtimeCall(record);
     }
 }
+

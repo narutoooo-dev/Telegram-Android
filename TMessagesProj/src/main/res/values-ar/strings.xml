@@ -265,6 +265,17 @@
     <string name="CollectibleUsernameBoughtSuccess">أصبح @%s لك الآن</string>
     <string name="CollectibleUsernameInsufficient">لا توجد نجوم كافية لشراء اسم المستخدم هذا</string>
     <string name="CollectibleUsernameUnavailable">لم يعد اسم المستخدم هذا متاحًا</string>
+    <string name="CollectibleUsernameForSale">اسم المستخدم هذا معروض للبيع في السوق الداخلي مقابل **%1$s**</string>
+    <string name="CollectibleUsernameListedByYou">لقد عرضت اسم المستخدم هذا للبيع في السوق الداخلي مقابل **%1$s**</string>
+    <string name="CollectibleUsernameSell">عرض للبيع</string>
+    <string name="CollectibleUsernameSellTitle">عرض @%1$s للبيع</string>
+    <string name="CollectibleUsernameSellHint">السعر بالنجوم (من %1$s إلى %2$s)</string>
+    <string name="CollectibleUsernameSellPriceInvalid">أدخل سعرًا صحيحًا بالنجوم ضمن الحد المسموح</string>
+    <string name="CollectibleUsernameListed">تم عرض اسم المستخدم للبيع في السوق الداخلي</string>
+    <string name="CollectibleUsernameUnlist">إلغاء العرض</string>
+    <string name="CollectibleUsernameUnlisted">تم إلغاء عرض اسم المستخدم للبيع</string>
+    <string name="PrivacyHideChannelStarsHistory">إخفاء اسم القناة في سجل النجوم</string>
+    <string name="PrivacyHideChannelStarsHistoryInfo">عند التفعيل يظهر في سجل النجوم اسم عام «Channel» بدل اسم القناة أو المنشور، مع بقاء المبلغ والتاريخ كما هما.</string>
     <string name="UsernameInvalid">عذرًا، اسم المستخدم غير صالح.</string>
     <string name="UsernameInvalidShort">يجب ألا يقل اسم المستخدم عن 5 أحرف.</string>
     <string name="UsernameInvalidShortPurchase">يجب أن يحتوي اسم المستخدم الأساسي على 5 أحرف على الأقل.\nمع ذلك، فإن أسماء المستخدم القصيرة القابلة للتحصيل بما في ذلك هذا الاسم متاحة للشراء. **معرفة المزيد…**</string>
@@ -1268,5 +1279,6 @@
     <string name="AppIconRoyalGold">الذهبي الملكي</string>
     <string name="AppIconCrown">التاج</string>
 </resources>
+
 
 

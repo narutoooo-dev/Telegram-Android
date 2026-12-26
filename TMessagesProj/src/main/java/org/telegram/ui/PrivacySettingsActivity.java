@@ -47,6 +47,7 @@ import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
+import org.telegram.messenger.flash.FlashBridge;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
@@ -109,6 +110,9 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
     private int musicRow;
     @Keep
     private int giftsRow;
+    @Keep
+    private int starsHistoryRow;
+    private int starsHistoryDetailRow;
     @Keep
     private int birthdayRow;
     @Keep
@@ -200,6 +204,12 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
         }
 
         updateRows();
+        org.telegram.messenger.flash.FlashBridge.loadStarsHistoryPrivacy(
+                () -> AndroidUtilities.runOnUIThread(() -> {
+                    if (listAdapter != null && starsHistoryRow >= 0) {
+                        listAdapter.notifyItemChanged(starsHistoryRow);
+                    }
+                }));
         loadPasswordSettings();
         loadPasskeys();
 
@@ -573,6 +583,23 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                 final TextCheckCell cell = (TextCheckCell) view;
                 archiveChats = !archiveChats;
                 cell.setChecked(archiveChats);
+            } else if (position == starsHistoryRow) {
+                boolean hide = !org.telegram.messenger.flash.FlashBridge
+                        .starsHistoryHideChannel();
+                if (view instanceof TextCheckCell) {
+                    ((TextCheckCell) view).setChecked(hide);
+                }
+                org.telegram.messenger.flash.FlashBridge
+                        .setStarsHistoryPrivacy(hide, error -> {
+                            if (error != null) {
+                                AndroidUtilities.runOnUIThread(() -> {
+                                    if (listAdapter != null) {
+                                        listAdapter.notifyItemChanged(
+                                                starsHistoryRow);
+                                    }
+                                });
+                            }
+                        });
             } else if (position == contactsSyncRow) {
                 newSync = !newSync;
                 if (view instanceof TextCheckCell) {
@@ -764,6 +791,8 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
         }
         birthdayRow = rowCount++;
         giftsRow = rowCount++;
+        starsHistoryRow = rowCount++;
+        starsHistoryDetailRow = rowCount++;
         bioRow = rowCount++;
         musicRow = rowCount++;
         groupsRow = rowCount++;
@@ -1052,7 +1081,7 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                     position == deleteAccountRow && !getContactsController().getLoadingDeleteInfo() ||
                     position == newChatsRow && !getContactsController().getLoadingGlobalSettings() ||
                     position == emailLoginRow || position == paymentsClearRow || position == secretMapRow ||
-                    position == contactsSyncRow || position == passportRow || position == contactsDeleteRow ||
+                    position == contactsSyncRow || position == starsHistoryRow || position == passportRow || position == contactsDeleteRow ||
                     position == contactsSuggestRow || position == autoDeleteMesages || position == botsBiometryRow;
         }
 
@@ -1259,6 +1288,8 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                         privacyCell.setText(getString("SecretWebPageInfo", R.string.SecretWebPageInfo));
                     } else if (position == botsDetailRow) {
                         privacyCell.setText(getString("PrivacyBotsInfo", R.string.PrivacyBotsInfo));
+                    } else if (position == starsHistoryDetailRow) {
+                        privacyCell.setText(getString(R.string.PrivacyHideChannelStarsHistoryInfo));
                     } else if (position == privacyShadowRow) {
                         privacyCell.setText(getString(R.string.PrivacyInvitesInfo));
                     } else if (position == contactsDetailRow) {
@@ -1294,6 +1325,8 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                     TextCheckCell textCheckCell = (TextCheckCell) holder.itemView;
                     if (position == secretWebpageRow) {
                         textCheckCell.setTextAndCheck(getString("SecretWebPage", R.string.SecretWebPage), getMessagesController().secretWebpagePreview == 1, false);
+                    } else if (position == starsHistoryRow) {
+                        textCheckCell.setTextAndCheck(getString(R.string.PrivacyHideChannelStarsHistory), org.telegram.messenger.flash.FlashBridge.starsHistoryHideChannel(), true);
                     } else if (position == contactsSyncRow) {
                         textCheckCell.setTextAndCheck(getString("SyncContacts", R.string.SyncContacts), newSync, true);
                     } else if (position == contactsSuggestRow) {
@@ -1409,11 +1442,11 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
                     position == deleteAccountRow || position == webSessionsRow || position == groupsRow || position == paymentsClearRow ||
                     position == secretMapRow || position == contactsDeleteRow || position == botsBiometryRow) {
                 return 0;
-            } else if (position == privacyShadowRow || position == deleteAccountDetailRow || position == groupsDetailRow || position == sessionsDetailRow || position == secretDetailRow || position == botsDetailRow || position == contactsDetailRow || position == newChatsSectionRow) {
+            } else if (position == privacyShadowRow || position == deleteAccountDetailRow || position == groupsDetailRow || position == sessionsDetailRow || position == secretDetailRow || position == botsDetailRow || position == contactsDetailRow || position == newChatsSectionRow || position == starsHistoryDetailRow) {
                 return 1;
             } else if (position == securitySectionRow || position == advancedSectionRow || position == privacySectionRow || position == secretSectionRow || position == botsSectionRow || position == contactsSectionRow || position == newChatsHeaderRow) {
                 return 2;
-            } else if (position == secretWebpageRow || position == contactsSyncRow || position == contactsSuggestRow || position == newChatsRow) {
+            } else if (position == secretWebpageRow || position == contactsSyncRow || position == contactsSuggestRow || position == newChatsRow || position == starsHistoryRow) {
                 return 3;
             } else if (position == botsAndWebsitesShadowRow) {
                 return 4;
@@ -1481,3 +1514,4 @@ public class PrivacySettingsActivity extends BaseFragment implements Notificatio
         keys.add(Theme.key_actionBarDefault);
     }
 }
+

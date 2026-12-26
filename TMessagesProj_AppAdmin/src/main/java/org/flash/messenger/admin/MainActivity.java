@@ -1423,6 +1423,7 @@ public class MainActivity extends Activity {
         iconRow("حالة السيرفر والإيرادات والتخزين", R.drawable.msg_recent, true, v -> showStatus());
         iconRow("أسعار البريميوم وحزم النجوم", R.drawable.msg_premium_liststar, true, v -> showPricing());
         iconRow("مزادات اليوزرات", R.drawable.msg_link, true, v -> showAuctions());
+        iconRow("السوق والعمولة", R.drawable.msg_gift_premium, true, v -> showMarketplace());
         iconRow("التجميد (حساب / مجموعة / قناة / مجتمع / بوت / اقتصاد)", R.drawable.msg_archive, true, v -> showFreezes());
         iconRow("سجل التدقيق", R.drawable.msg_archive, false, v -> showAudit());
         shadow();
@@ -5230,6 +5231,237 @@ public class MainActivity extends Activity {
                                         "owner recorded refund"));
                             }
                         }));
+    }
+
+    // ---------- internal marketplace (fixed price, Stars only) ----------
+    // Owner sets commission/open-close; appointed admins can view and
+    // stop a listing. Every write is confirmed and audited server-side.
+    private void showMarketplace() {
+        screen("السوق والعمولة", true);
+        info("سوق داخلي بالنجوم للهدايا المطوّرة واليوزرات المميزة بسعر ثابت. لا توجد مزادات أو عروض أو TON. العمولة تُطبق على الإعلانات الجديدة فقط وتذهب إلى رصيد المالك، وتغيير الإعدادات للمالك فقط.");
+        header("الإحصائيات");
+        LinearLayout statsBox = new LinearLayout(this);
+        statsBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(statsBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        detailRowInto(statsBox, "الحالة", "…", false);
+        shadow();
+        header("الإعدادات (المالك فقط)");
+        final boolean[] enabled = {true};
+        final TextCheckCell toggle = new TextCheckCell(this);
+        toggle.setBackgroundColor(
+                Theme.getColor(Theme.key_windowBackgroundWhite));
+        toggle.setBackground(Theme.getSelectorDrawable(false));
+        toggle.setTextAndCheck("السوق مفتوح", true, true);
+        toggle.setOnClickListener(v -> {
+            enabled[0] = !enabled[0];
+            toggle.setTextAndCheck(enabled[0]
+                    ? "السوق مفتوح" : "السوق مغلق", enabled[0], true);
+        });
+        root.addView(toggle, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        EditTextBoldCursor commission = field("العمولة ٪ (من 0 إلى 30)", false);
+        commission.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        EditTextBoldCursor minPrice = field("أدنى سعر بالنجوم", false);
+        minPrice.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor maxPrice = field("أقصى سعر بالنجوم", false);
+        maxPrice.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor maxListings = field("أقصى إعلانات نشطة للمستخدم", false);
+        maxListings.setInputType(InputType.TYPE_CLASS_NUMBER);
+        final JSONObject[] currentConfig = {new JSONObject()};
+        row("حفظ إعدادات السوق", null, false, v -> {
+            try {
+                double pct = Double.parseDouble(
+                        commission.getText().toString().trim());
+                long bps = Math.round(pct * 100);
+                if (bps < 0 || bps > 3000 || bps % 10 != 0) {
+                    toast("العمولة من 0 إلى 30٪ بخطوة 0.1٪");
+                    return;
+                }
+                long min = Long.parseLong(minPrice.getText().toString().trim());
+                long max = Long.parseLong(maxPrice.getText().toString().trim());
+                long cap = Long.parseLong(maxListings.getText().toString().trim());
+                if (min < 1 || max < min || cap < 1 || cap > 1000) {
+                    toast("راجع حدود السعر وعدد الإعلانات");
+                    return;
+                }
+                JSONObject merged = new JSONObject(
+                        currentConfig[0].toString());
+                merged.put("marketplace_enabled", enabled[0]);
+                merged.put("marketplace_commission_bps", bps);
+                merged.put("marketplace_min_price_stars", min);
+                merged.put("marketplace_max_price_stars", max);
+                merged.put("marketplace_max_active_listings", cap);
+                confirmSummary("حفظ إعدادات السوق",
+                        new String[]{"الحالة", "العمولة", "حدود السعر",
+                                "أقصى إعلانات"},
+                        new String[]{enabled[0] ? "مفتوح" : "مغلق",
+                                pct + "٪",
+                                min + " – " + max + " نجمة",
+                                String.valueOf(cap)},
+                        "حفظ", false, () -> rpc(
+                                "admin_set_extra_features_config",
+                                obj("p_config", merged),
+                                (rows, error) -> ui(() -> {
+                                    if (error != null) {
+                                        toast(friendlyError(error));
+                                        return;
+                                    }
+                                    rpcDone("admin_set_flag", obj(
+                                            "p_key", "internal_marketplace",
+                                            "p_enabled", enabled[0],
+                                            "p_rollout", 100,
+                                            "p_audience", "beta"));
+                                    showMarketplace();
+                                })));
+            } catch (Exception e) {
+                toast("راجع الأرقام");
+            }
+        });
+        shadow();
+        header("الإعلانات النشطة");
+        LinearLayout listingsBox = new LinearLayout(this);
+        listingsBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(listingsBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        shadow();
+        header("تدقيق السوق");
+        LinearLayout auditBox = new LinearLayout(this);
+        auditBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(auditBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        shadow();
+        rpc("admin_marketplace_stats", new JSONObject(),
+                (rows, error) -> ui(() -> {
+                    statsBox.removeAllViews();
+                    JSONObject st = rows != null && rows.length() > 0
+                            ? rows.optJSONObject(0) : null;
+                    if (st == null) {
+                        detailRowInto(statsBox, "الإحصائيات",
+                                "غير متاحة الآن", false);
+                        return;
+                    }
+                    JSONObject cfg = st.optJSONObject("config");
+                    if (cfg != null) {
+                        currentConfig[0] = cfg;
+                        enabled[0] = cfg.optBoolean(
+                                "marketplace_enabled", true);
+                        toggle.setTextAndCheck(enabled[0]
+                                ? "السوق مفتوح" : "السوق مغلق",
+                                enabled[0], true);
+                        commission.setText(String.valueOf(
+                                cfg.optLong("marketplace_commission_bps", 0)
+                                        / 100.0));
+                        minPrice.setText(String.valueOf(cfg.optLong(
+                                "marketplace_min_price_stars", 10)));
+                        maxPrice.setText(String.valueOf(cfg.optLong(
+                                "marketplace_max_price_stars", 1000000)));
+                        maxListings.setText(String.valueOf(cfg.optLong(
+                                "marketplace_max_active_listings", 20)));
+                    }
+                    detailRowInto(statsBox, "إعلانات نشطة",
+                            String.valueOf(st.optLong("listings_active")), true);
+                    detailRowInto(statsBox, "مبيعات مكتملة",
+                            String.valueOf(st.optLong("listings_sold")), true);
+                    detailRowInto(statsBox, "حجم المبيعات",
+                            st.optLong("volume_stars") + " نجمة", true);
+                    detailRowInto(statsBox, "عمولة محصلة",
+                            st.optLong("commission_stars") + " نجمة", false);
+                }));
+        rpc("admin_marketplace_listings",
+                obj("p_status", "active", "p_limit", 50),
+                (rows, error) -> ui(() -> {
+                    listingsBox.removeAllViews();
+                    JSONArray list = rows != null && rows.length() > 0
+                            && rows.optJSONArray(0) != null
+                            ? rows.optJSONArray(0) : rows;
+                    if (list == null || list.length() == 0) {
+                        TextInfoPrivacyCell empty =
+                                new TextInfoPrivacyCell(this);
+                        empty.setText(error != null
+                                ? "تعذّر التحميل" : "لا توجد إعلانات نشطة");
+                        addTo(listingsBox, empty);
+                        return;
+                    }
+                    for (int i = 0; i < list.length(); i++) {
+                        JSONObject l = list.optJSONObject(i);
+                        if (l == null) continue;
+                        final JSONObject listing = l;
+                        JSONObject gift = l.optJSONObject("gift");
+                        JSONObject seller = l.optJSONObject("seller");
+                        String title = "username".equals(
+                                l.optString("item_type"))
+                                ? "@" + l.optString("username")
+                                : (gift == null ? "هدية"
+                                        : gift.optString("slug") + " #"
+                                                + gift.optLong(
+                                                        "serial_number"));
+                        String value = l.optLong("price_stars") + " نجمة"
+                                + " • عمولة "
+                                + (l.optLong("commission_bps") / 100.0) + "٪"
+                                + (seller == null ? ""
+                                        : " • @" + seller.optString(
+                                                "username"));
+                        TextDetailSettingsCell cell =
+                                new TextDetailSettingsCell(this);
+                        cell.setBackgroundColor(Theme.getColor(
+                                Theme.key_windowBackgroundWhite));
+                        cell.setTextAndValue(title, value,
+                                i < list.length() - 1);
+                        cell.setBackground(Theme.getSelectorDrawable(false));
+                        cell.setOnClickListener(v -> confirmSummary(
+                                "إيقاف هذا الإعلان",
+                                new String[]{"الإعلان", "السعر", "الإجراء"},
+                                new String[]{title,
+                                        listing.optLong("price_stars")
+                                                + " نجمة",
+                                        "إلغاء الإعلان فورًا وتسجيله في التدقيق"},
+                                "إيقاف الإعلان", true,
+                                () -> rpc("flash_marketplace_cancel_listing",
+                                        obj("p_listing",
+                                                listing.optString("id"),
+                                                "p_reason",
+                                                "admin_stop"),
+                                        (r2, e2) -> ui(() -> {
+                                            toast(e2 == null
+                                                    ? "تم إيقاف الإعلان"
+                                                    : friendlyError(e2));
+                                            if (e2 == null) {
+                                                showMarketplace();
+                                            }
+                                        }))));
+                        addTo(listingsBox, cell);
+                    }
+                }));
+        select("flash_economy_events",
+                "select=action,target_id,details,created_at"
+                        + "&action=like.marketplace%25"
+                        + "&order=created_at.desc&limit=50",
+                (rows, error) -> ui(() -> {
+                    auditBox.removeAllViews();
+                    if (rows == null || rows.length() == 0) {
+                        TextInfoPrivacyCell empty =
+                                new TextInfoPrivacyCell(this);
+                        empty.setText(error != null
+                                ? "تعذّر تحميل التدقيق"
+                                : "لا توجد عمليات سوق بعد");
+                        addTo(auditBox, empty);
+                        return;
+                    }
+                    for (int i = 0; i < rows.length(); i++) {
+                        JSONObject a = rows.optJSONObject(i);
+                        if (a == null) continue;
+                        TextDetailSettingsCell cell =
+                                new TextDetailSettingsCell(this);
+                        cell.setBackgroundColor(Theme.getColor(
+                                Theme.key_windowBackgroundWhite));
+                        cell.setTextAndValue(a.optString("action"),
+                                a.optString("created_at"),
+                                i < rows.length() - 1);
+                        addTo(auditBox, cell);
+                    }
+                }));
     }
 
     private void showAudit() {

@@ -13,6 +13,8 @@ import android.text.Spanned;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.text.InputType;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -70,9 +72,11 @@ public class FragmentUsernameBottomSheet {
                     && ownedInfo.optBoolean("is_mine", false)
                     || owner instanceof TLRPC.User
                             && ((TLRPC.User) owner).self;
+            boolean listedForSale = ownedInfo != null
+                    && !ownedInfo.isNull("listing");
             if (ownedInfo != null
                     && "owned".equals(ownedInfo.optString("status", ""))
-                    && !mine) {
+                    && !mine && !listedForSale) {
                 BaseFragment fragment = LaunchActivity.getLastFragment();
                 if (fragment != null) {
                     Bundle args = new Bundle();
@@ -148,11 +152,22 @@ public class FragmentUsernameBottomSheet {
                 : serverInfo.optLong("price_stars", 0);
         final JSONObject auction = serverInfo == null ? null
                 : serverInfo.optJSONObject("auction");
+        final JSONObject listing = serverInfo == null
+                || serverInfo.isNull("listing") ? null
+                : serverInfo.optJSONObject("listing");
+        final boolean mine = serverInfo != null
+                && serverInfo.optBoolean("is_mine", false);
+        final boolean marketplaceEnabled = serverInfo != null
+                && serverInfo.optBoolean("marketplace_enabled", false);
+        final long listingPrice = listing == null ? 0
+                : listing.optLong("price_stars", 0);
         final boolean purchasable = serverInfo != null
-                && serverInfo.optBoolean("purchasable", false)
-                && !serverInfo.optBoolean("is_mine", false);
+                && (serverInfo.optBoolean("purchasable", false)
+                        || listing != null)
+                && !mine;
         final String priceText = "XTR "
-                + LocaleController.formatNumber(serverPrice, ',');
+                + LocaleController.formatNumber(
+                        listing != null ? listingPrice : serverPrice, ',');
 
         String title;
         String message;
@@ -161,7 +176,11 @@ public class FragmentUsernameBottomSheet {
             link = MessagesController.getInstance(UserConfig.selectedAccount).linkPrefix + "/" + name;
             if ("owned".equals(serverStatus)) {
                 title = LocaleController.formatString(R.string.FragmentUsernameTitle, "@" + name);
-                if (serverPrice > 0) {
+                if (listing != null && !mine) {
+                    message = LocaleController.formatString(R.string.CollectibleUsernameForSale, priceText);
+                } else if (listing != null) {
+                    message = LocaleController.formatString(R.string.CollectibleUsernameListedByYou, priceText);
+                } else if (serverPrice > 0) {
                     message = LocaleController.formatString(R.string.CollectibleUsernameBought, LocaleController.formatShortDateTime(info.purchase_date), priceText);
                 } else if ("reserved".equals(serverKind)) {
                     message = getString(R.string.CollectibleUsernameReserved);
@@ -271,7 +290,7 @@ public class FragmentUsernameBottomSheet {
                 builder.setTitle("@" + name);
                 builder.setMessage(LocaleController.formatString(R.string.CollectibleUsernameBuyConfirm, name, priceText));
                 builder.setPositiveButton(getString(R.string.CollectibleUsernameBuy), (dialog, which) -> {
-                    FlashBridge.buyCollectibleUsername(name, error -> AndroidUtilities.runOnUIThread(() -> {
+                    java.util.function.Consumer<String> afterBuy = error -> AndroidUtilities.runOnUIThread(() -> {
                         if (error == null) {
                             BulletinFactory.of(sheet.getContainer(), resourcesProvider)
                                     .createSimpleBulletin(R.drawable.msg_premium_badge,
@@ -285,7 +304,75 @@ public class FragmentUsernameBottomSheet {
                                             : R.string.CollectibleUsernameUnavailable))
                                     .show();
                         }
-                    }));
+                    });
+                    if (listing != null) {
+                        FlashBridge.buyMarketplaceListing(
+                                listing.optString("id", ""), afterBuy);
+                    } else {
+                        FlashBridge.buyCollectibleUsername(name, afterBuy);
+                    }
+                });
+                builder.setNegativeButton(getString(R.string.Cancel), null);
+                builder.show();
+            });
+        } else if (mine && listing != null) {
+            button.setText(getString(R.string.CollectibleUsernameUnlist), false);
+            button.setOnClickListener(v -> {
+                FlashBridge.cancelMarketplaceListing(
+                        listing.optString("id", ""), name,
+                        error -> AndroidUtilities.runOnUIThread(() -> {
+                            BulletinFactory.of(sheet.getContainer(), resourcesProvider)
+                                    .createSimpleBulletin(R.drawable.msg_premium_badge,
+                                            getString(error == null
+                                                    ? R.string.CollectibleUsernameUnlisted
+                                                    : R.string.CollectibleUsernameUnavailable))
+                                    .show();
+                            if (error == null) sheet.dismiss();
+                        }));
+            });
+        } else if (mine && marketplaceEnabled
+                && "premium".equals(serverKind)
+                && "owned".equals(serverStatus)) {
+            button.setText(getString(R.string.CollectibleUsernameSell), false);
+            button.setOnClickListener(v -> {
+                long minPrice = serverInfo.optLong(
+                        "marketplace_min_price_stars", 10);
+                long maxPrice = serverInfo.optLong(
+                        "marketplace_max_price_stars", 1000000);
+                EditText priceInput = new EditText(context);
+                priceInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+                priceInput.setHint(LocaleController.formatString(
+                        R.string.CollectibleUsernameSellHint,
+                        String.valueOf(minPrice),
+                        String.valueOf(maxPrice)));
+                AlertDialog.Builder builder = new AlertDialog.Builder(context, resourcesProvider);
+                builder.setTitle(LocaleController.formatString(
+                        R.string.CollectibleUsernameSellTitle, name));
+                builder.setView(priceInput);
+                builder.setPositiveButton(getString(R.string.CollectibleUsernameSell), (dialog, which) -> {
+                    long price;
+                    try {
+                        price = Long.parseLong(
+                                priceInput.getText().toString().trim());
+                    } catch (Exception e) {
+                        price = 0;
+                    }
+                    if (price < minPrice || price > maxPrice) {
+                        BulletinFactory.of(sheet.getContainer(), resourcesProvider)
+                                .createErrorBulletin(getString(R.string.CollectibleUsernameSellPriceInvalid))
+                                .show();
+                        return;
+                    }
+                    FlashBridge.listUsernameForSale(name, price,
+                            error -> AndroidUtilities.runOnUIThread(() -> {
+                                BulletinFactory.of(sheet.getContainer(), resourcesProvider)
+                                        .createSimpleBulletin(R.drawable.msg_premium_badge,
+                                                getString(error == null
+                                                        ? R.string.CollectibleUsernameListed
+                                                        : R.string.CollectibleUsernameUnavailable))
+                                        .show();
+                                if (error == null) sheet.dismiss();
+                            }));
                 });
                 builder.setNegativeButton(getString(R.string.Cancel), null);
                 builder.show();
@@ -313,4 +400,5 @@ public class FragmentUsernameBottomSheet {
     }
 
 }
+
 

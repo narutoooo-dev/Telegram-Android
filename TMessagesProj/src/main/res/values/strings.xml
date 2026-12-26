@@ -8074,6 +8074,17 @@
     <string name="CollectibleUsernameBoughtSuccess">@%s is now yours</string>
     <string name="CollectibleUsernameInsufficient">Not enough Stars to buy this username</string>
     <string name="CollectibleUsernameUnavailable">This username is no longer available</string>
+    <string name="CollectibleUsernameForSale">This username is for sale in the internal marketplace for **%1$s**</string>
+    <string name="CollectibleUsernameListedByYou">You listed this username for sale in the internal marketplace for **%1$s**</string>
+    <string name="CollectibleUsernameSell">Sell Username</string>
+    <string name="CollectibleUsernameSellTitle">Sell @%1$s</string>
+    <string name="CollectibleUsernameSellHint">Price in Stars (%1$s to %2$s)</string>
+    <string name="CollectibleUsernameSellPriceInvalid">Enter a valid price in Stars within the allowed range</string>
+    <string name="CollectibleUsernameListed">Username listed in the internal marketplace</string>
+    <string name="CollectibleUsernameUnlist">Remove from Sale</string>
+    <string name="CollectibleUsernameUnlisted">Username removed from sale</string>
+    <string name="PrivacyHideChannelStarsHistory">Hide channel name in Stars history</string>
+    <string name="PrivacyHideChannelStarsHistoryInfo">When on, Stars history shows a generic "Channel" instead of the channel or post name. The amount and date stay unchanged.</string>
     <string name="FragmentPhoneTitle">**%s** is a collectible phone number that belongs to</string>
     <string name="FragmentPhoneMessage">This phone number was bought on **Fragment** on %1$s for **%2$s** %3$s</string>
     <string name="FragmentPhoneCopy">Copy Phone Number</string>
@@ -12199,6 +12210,7 @@
     <string name="AdsInfoCompactLaunchText">Anyone can launch ads — even with minimal budgets.</string>
     <string name="AdsInfoCompactButton">Launch your Ad</string>
 </resources>
+
 
 
 

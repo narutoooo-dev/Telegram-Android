@@ -339,7 +339,7 @@ public final class FlashBridge {
             return;
         }
         try {
-            client().rpc("collectible_username_info",
+            client().rpc("flash_username_listing",
                     new JSONObject().put("p_username", name),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
@@ -433,6 +433,158 @@ public final class FlashBridge {
                             lastSelfProfileFetchAt[currentAccount()] = 0;
                             ensureSelfProfile(null);
                             loadDialogs(null);
+                            if (done != null) done.accept(null);
+                        }
+                        @Override public void onError(int c, String m) {
+                            if (done != null) {
+                                done.accept(m == null ? "" : m);
+                            }
+                        }
+                    });
+        } catch (Exception e) {
+            if (done != null) done.accept(String.valueOf(e.getMessage()));
+        }
+    }
+
+    // ---------- Internal marketplace (fixed price, Stars only) ----------
+    // Server settles atomically (buyer debit, seller net, owner
+    // commission snapshot). Callbacks: null on success, else the
+    // server error text. No TON/blockchain anywhere in this path.
+
+    public static void buyMarketplaceListing(String listingId,
+            java.util.function.Consumer<String> done) {
+        marketplaceRpc("flash_marketplace_buy",
+                "p_listing", listingId,
+                "p_idempotency_key",
+                "username-buy:" + java.util.UUID.randomUUID(), done);
+    }
+
+    public static void listUsernameForSale(String username, long priceStars,
+            java.util.function.Consumer<String> done) {
+        String name = username == null ? ""
+                : username.trim().toLowerCase(java.util.Locale.ROOT)
+                        .replace("@", "");
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_username", name)
+                    .put("p_price", priceStars)
+                    .put("p_sale_type", "fixed")
+                    .put("p_idempotency_key",
+                            "username-list:"
+                                    + java.util.UUID.randomUUID());
+            client().rpc("flash_marketplace_list_username", args,
+                    marketplaceCallback(name, done));
+        } catch (Exception e) {
+            if (done != null) done.accept(String.valueOf(e.getMessage()));
+        }
+    }
+
+    public static void cancelMarketplaceListing(String listingId,
+            String username,
+            java.util.function.Consumer<String> done) {
+        marketplaceRpc("flash_marketplace_cancel_listing",
+                "p_listing", listingId, null, null,
+                username, done);
+    }
+
+    private static void marketplaceRpc(String fn, String k1, Object v1,
+            String k2, Object v2,
+            java.util.function.Consumer<String> done) {
+        marketplaceRpc(fn, k1, v1, k2, v2, null, done);
+    }
+
+    private static void marketplaceRpc(String fn, String k1, Object v1,
+            String k2, Object v2, String username,
+            java.util.function.Consumer<String> done) {
+        try {
+            JSONObject args = new JSONObject().put(k1, v1);
+            if (k2 != null) args.put(k2, v2);
+            client().rpc(fn, args, marketplaceCallback(username, done));
+        } catch (Exception e) {
+            if (done != null) done.accept(String.valueOf(e.getMessage()));
+        }
+    }
+
+    private static FlashSupabaseClient.Callback<JSONArray>
+            marketplaceCallback(String username,
+                    java.util.function.Consumer<String> done) {
+        return new FlashSupabaseClient.Callback<JSONArray>() {
+            @Override public void onSuccess(JSONArray rows) {
+                if (username != null) {
+                    collectibleInfoCache[currentAccount()].remove(
+                            username.trim()
+                                    .toLowerCase(java.util.Locale.ROOT)
+                                    .replace("@", ""));
+                }
+                lastSelfProfileFetchAt[currentAccount()] = 0;
+                ensureSelfProfile(null);
+                loadDialogs(null);
+                if (done != null) done.accept(null);
+            }
+            @Override public void onError(int c, String m) {
+                if (done != null) done.accept(m == null ? "" : m);
+            }
+        };
+    }
+
+    // ---------- Stars history privacy (hide channel name) ----------
+    // Cached per account for the original Privacy screen switch; the
+    // server is the truth and does the scrubbing in flash_stars_history.
+    private static final boolean[] starsHistoryHideChannel =
+            new boolean[4];
+    private static final boolean[] starsHistoryPrivacyLoaded =
+            new boolean[4];
+
+    public static boolean starsHistoryHideChannel() {
+        return starsHistoryHideChannel[currentAccount()];
+    }
+
+    static void noteStarsHistoryPrivacy(boolean hide) {
+        starsHistoryHideChannel[currentAccount()] = hide;
+        starsHistoryPrivacyLoaded[currentAccount()] = true;
+    }
+
+    public static void loadStarsHistoryPrivacy(Runnable done) {
+        if (starsHistoryPrivacyLoaded[currentAccount()]) {
+            if (done != null) done.run();
+            return;
+        }
+        try {
+            client().rpc("flash_stars_history_privacy", new JSONObject(),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            try {
+                                Object v = rows.length() > 0
+                                        ? rows.opt(0) : null;
+                                JSONObject o = v instanceof JSONObject
+                                        ? (JSONObject) v
+                                        : v instanceof String
+                                                ? new JSONObject((String) v)
+                                                : null;
+                                if (o != null) {
+                                    noteStarsHistoryPrivacy(o.optBoolean(
+                                            "hide_channel", false));
+                                }
+                            } catch (Exception ignored) {}
+                            if (done != null) done.run();
+                        }
+                        @Override public void onError(int c, String m) {
+                            if (done != null) done.run();
+                        }
+                    });
+        } catch (Exception e) {
+            if (done != null) done.run();
+        }
+    }
+
+    public static void setStarsHistoryPrivacy(boolean hide,
+            java.util.function.Consumer<String> done) {
+        noteStarsHistoryPrivacy(hide);
+        try {
+            client().rpc("flash_set_stars_history_privacy",
+                    new JSONObject().put("p_hide", hide),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
                             if (done != null) done.accept(null);
                         }
                         @Override public void onError(int c, String m) {

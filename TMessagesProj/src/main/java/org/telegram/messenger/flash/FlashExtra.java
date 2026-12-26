@@ -1017,17 +1017,40 @@ final class FlashExtra {
                     "select=key,free_value,premium_value",
                     new FlashSupabaseClient.Callback<JSONArray>() {
                 @Override public void onSuccess(JSONArray rows) {
-                    TLRPC.TL_help_appConfig res =
-                            new TLRPC.TL_help_appConfig();
-                    res.hash = 3;
-                    res.config = appConfigJson(rows);
-                    FlashBridge.ok(cb, res);
+                    // Marketplace commission/bounds live in
+                    // app_config.extra_features (Admin-owned); the
+                    // original resale sheet reads them through the
+                    // standard app-config keys below.
+                    FlashBridge.client().select("app_config",
+                            "key=eq.extra_features&select=value",
+                            new FlashSupabaseClient
+                                    .Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray cfg) {
+                            JSONObject extra = cfg.length() > 0
+                                    && cfg.optJSONObject(0) != null
+                                    ? cfg.optJSONObject(0)
+                                            .optJSONObject("value")
+                                    : null;
+                            TLRPC.TL_help_appConfig res =
+                                    new TLRPC.TL_help_appConfig();
+                            res.hash = 3;
+                            res.config = appConfigJson(rows, extra);
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int c, String m) {
+                            TLRPC.TL_help_appConfig res =
+                                    new TLRPC.TL_help_appConfig();
+                            res.hash = 3;
+                            res.config = appConfigJson(rows, null);
+                            FlashBridge.ok(cb, res);
+                        }
+                    });
                 }
                 @Override public void onError(int code, String msg) {
                     TLRPC.TL_help_appConfig res =
                             new TLRPC.TL_help_appConfig();
                     res.hash = 3;
-                    res.config = appConfigJson(null);
+                    res.config = appConfigJson(null, null);
                     FlashBridge.ok(cb, res);
                 }
             });
@@ -3443,7 +3466,8 @@ final class FlashExtra {
         return 0;
     }
 
-    private static TLRPC.JSONValue appConfigJson(JSONArray limits) {
+    private static TLRPC.JSONValue appConfigJson(JSONArray limits,
+            JSONObject extraFeatures) {
         TLRPC.TL_jsonObject res = new TLRPC.TL_jsonObject();
         // Star gifts run on our server (gifts_catalog + buy_gift_v2).
         // AppGlobalConfig defaults stargifts_blocked=true and GiftSheet
@@ -3489,6 +3513,21 @@ final class FlashExtra {
         addJson(res, "dialogs_folder_pinned_limit_premium", limitValue(limits, "pinned_in_folder", true, 200));
         addJson(res, "reactions_user_max_default", limitValue(limits, "reactions_per_message", false, 1));
         addJson(res, "reactions_user_max_premium", limitValue(limits, "reactions_per_message", true, 3));
+        // Internal marketplace: seller keeps (1000 - bps/10) permille
+        // in the original resale sheet; bounds match the server.
+        // Fragment/TON resale keys stay absent = off, honestly.
+        long commissionBps = extraFeatures == null ? 0
+                : extraFeatures.optLong("marketplace_commission_bps", 0);
+        addJson(res, "stars_stargift_resale_commission_permille",
+                1000 - commissionBps / 10);
+        addJson(res, "stars_stargift_resale_amount_min",
+                extraFeatures == null ? 10
+                        : extraFeatures.optLong(
+                                "marketplace_min_price_stars", 10));
+        addJson(res, "stars_stargift_resale_amount_max",
+                extraFeatures == null ? 1000000
+                        : extraFeatures.optLong(
+                                "marketplace_max_price_stars", 1000000));
         addJson(res, "upload_max_fileparts_default", 4000);
         addJson(res, "upload_max_fileparts_premium", 8000);
         return res;
@@ -3577,6 +3616,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 
