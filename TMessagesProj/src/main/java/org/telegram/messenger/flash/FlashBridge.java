@@ -6768,7 +6768,66 @@ public final class FlashBridge {
                 if (flat != null) message.message = flat;
             }
         }
-        if ("poll".equals(mediaKind) && media != null) {
+        if ("giveaway".equals(mediaKind) && media != null) {
+            TLRPC.TL_messageMediaGiveaway giveaway =
+                    new TLRPC.TL_messageMediaGiveaway();
+            giveaway.only_new_subscribers = media.optBoolean(
+                    "only_new_subscribers", false);
+            giveaway.winners_are_visible = media.optBoolean(
+                    "winners_are_visible", true);
+            JSONArray channels = media.optJSONArray("channels");
+            if (channels != null) {
+                for (int i = 0; i < channels.length(); i++) {
+                    String channelUuid = cleanText(
+                            channels.optString(i, null));
+                    if (channelUuid != null) {
+                        giveaway.channels.add(longId(channelUuid));
+                    }
+                }
+            }
+            if (giveaway.channels.isEmpty() && chatUuid != null) {
+                giveaway.channels.add(longId(chatUuid));
+            }
+            giveaway.prize_description = cleanText(
+                    media.optString("prize_description", null));
+            giveaway.quantity = media.optInt("quantity", 0);
+            giveaway.months = media.optInt("months", 0);
+            giveaway.stars = 0;
+            giveaway.until_date = media.optInt("until_date", 0);
+            message.media = giveaway;
+        } else if ("giveaway_results".equals(mediaKind)
+                && media != null) {
+            TLRPC.TL_messageMediaGiveawayResults results =
+                    new TLRPC.TL_messageMediaGiveawayResults();
+            results.only_new_subscribers = media.optBoolean(
+                    "only_new_subscribers", false);
+            results.refunded = media.optBoolean("refunded", false);
+            String channelUuid = cleanText(
+                    media.optString("channel_id", null));
+            results.channel_id = channelUuid != null
+                    ? longId(channelUuid)
+                    : chatUuid != null ? longId(chatUuid) : 0;
+            results.launch_msg_id = media.optInt("launch_msg_seq", 0);
+            results.winners_count = media.optInt("winners_count", 0);
+            results.unclaimed_count = media.optInt(
+                    "unclaimed_count", 0);
+            JSONArray winners = media.optJSONArray("winners");
+            if (winners != null) {
+                for (int i = 0; i < winners.length(); i++) {
+                    String winnerUuid = cleanText(
+                            winners.optString(i, null));
+                    if (winnerUuid != null) {
+                        results.winners.add(longId(winnerUuid));
+                    }
+                }
+            }
+            results.months = media.optInt("months", 0);
+            results.stars = 0;
+            results.prize_description = cleanText(
+                    media.optString("prize_description", null));
+            results.until_date = media.optInt("until_date", 0);
+            message.media = results;
+        } else if ("poll".equals(mediaKind) && media != null) {
             message.media = pollMedia(msg, media);
         } else if ("todo".equals(mediaKind) && media != null) {
             message.media = todoMedia(msg, media);
@@ -15637,6 +15696,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

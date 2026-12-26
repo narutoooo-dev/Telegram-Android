@@ -1069,14 +1069,14 @@ final class FlashExtra {
                                     : null;
                             TLRPC.TL_help_appConfig res =
                                     new TLRPC.TL_help_appConfig();
-                            res.hash = 3;
+                            res.hash = 4;
                             res.config = appConfigJson(rows, extra);
                             FlashBridge.ok(cb, res);
                         }
                         @Override public void onError(int c, String m) {
                             TLRPC.TL_help_appConfig res =
                                     new TLRPC.TL_help_appConfig();
-                            res.hash = 3;
+                            res.hash = 4;
                             res.config = appConfigJson(rows, null);
                             FlashBridge.ok(cb, res);
                         }
@@ -1085,7 +1085,7 @@ final class FlashExtra {
                 @Override public void onError(int code, String msg) {
                     TLRPC.TL_help_appConfig res =
                             new TLRPC.TL_help_appConfig();
-                    res.hash = 3;
+                    res.hash = 4;
                     res.config = appConfigJson(null, null);
                     FlashBridge.ok(cb, res);
                 }
@@ -3564,6 +3564,19 @@ final class FlashExtra {
                 extraFeatures == null ? 1000000
                         : extraFeatures.optLong(
                                 "marketplace_max_price_stars", 1000000));
+        // Channel Giveaways v1: Premium prizes, single channel.
+        // Additional channels/countries rows stay hidden (max 0);
+        // the server also rejects such payloads honestly.
+        addJsonBool(res, "giveaway_gifts_purchase_available",
+                extraFeatures != null && extraFeatures.optBoolean(
+                        "giveaways_enabled", false));
+        addJson(res, "giveaway_period_max",
+                extraFeatures == null ? 30
+                        : extraFeatures.optLong(
+                                "giveaway_max_days_ahead", 30));
+        addJson(res, "giveaway_add_peers_max", 0);
+        addJson(res, "giveaway_countries_max", 0);
+        addJson(res, "giveaway_boosts_per_premium", 4);
         addJson(res, "upload_max_fileparts_default", 4000);
         addJson(res, "upload_max_fileparts_premium", 8000);
         return res;
@@ -3652,6 +3665,7 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
+
 
 
 
