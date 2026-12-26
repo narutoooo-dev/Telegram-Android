@@ -1242,16 +1242,40 @@ public class MainActivity extends Activity {
         column.addView(adminFooterCell(), LayoutHelper.createLinear(
                 LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         frame.addView(floating, FragmentFloatingButton.createDefaultLayoutParamsBig());
+        // One tap = one start request. Repeated taps used to create
+        // (and cancel) a server session each, burning the flood quota
+        // until start was refused for an hour (2026-12-26 report).
+        final boolean[] loginInFlight = {false};
         floating.setOnClickListener(v -> {
+            if (loginInFlight[0]) return;
             if (pendingSessionId == null) {
                 // Step 1: start bot verification, open @FlashMessengerVerifyBot.
+                loginInFlight[0] = true;
                 rpcAnon("start_phone_verification",
-                        obj("p_phone", phone.getText().toString().trim()),
+                        obj("p_phone", phone.getText().toString().trim(),
+                                "p_app_target", "admin"),
                         (rows, error) -> ui(() -> {
+                            loginInFlight[0] = false;
                             JSONObject r = rows != null && rows.length() > 0
                                     ? rows.optJSONObject(0) : null;
                             if (r == null || r.has("error")) {
-                                toast("تعذّر بدء التحقق، راجع الرقم");
+                                // Say the real reason: flood_wait is not
+                                // a wrong number (that hid the 05:29 lockout).
+                                String e = r == null ? ""
+                                        : r.optString("error", "");
+                                if ("flood_wait".equals(e)) {
+                                    int mins = Math.max(1, (int) Math.ceil(
+                                            r.optInt("retry_after_seconds", 600)
+                                                    / 60.0));
+                                    toast("محاولات كثيرة، حاول بعد "
+                                            + mins + " دقيقة");
+                                } else if ("phone_invalid".equals(e)) {
+                                    toast("رقم الهاتف غير صحيح، راجعه");
+                                } else if (error != null || r == null) {
+                                    toast("تعذّر الاتصال بالخادم، حاول مرة أخرى");
+                                } else {
+                                    toast("تعذّر بدء التحقق الآن، حاول مرة أخرى");
+                                }
                                 return;
                             }
                             pendingSessionId = r.optString("session_id");
@@ -1274,9 +1298,11 @@ public class MainActivity extends Activity {
                     toast("الرمز غير صحيح");
                     return;
                 }
+                loginInFlight[0] = true;
                 request("POST", BASE + "/functions/v1/phone-login",
                         obj("session_id", pendingSessionId, "code", pendingCode), false,
                         (rows, error) -> {
+                            loginInFlight[0] = false;
                             if (error != null || rows == null || rows.length() == 0) {
                                 toast("لم يكتمل التحقق في البوت بعد");
                                 return;
@@ -6395,6 +6421,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 
