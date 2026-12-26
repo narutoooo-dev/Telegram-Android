@@ -40,7 +40,8 @@ public final class FlashRealtimeTransport {
     // cached with a 1 h TTL instead of realtime-invalidated).
     private static final String[] TABLES = {
             "messages", "message_reactions", "message_receipts",
-            "polls", "poll_votes", "stories", "chat_members", "chats",
+            "polls", "poll_votes", "stories", "story_albums",
+            "story_album_items", "chat_members", "chats",
             "chat_permission_exceptions",
             "profiles", "user_presence", "announcements",
             "feature_flags", "app_limits", "app_config",
@@ -436,6 +437,7 @@ public final class FlashRealtimeTransport {
         }
     }
 }
+
 
 
 

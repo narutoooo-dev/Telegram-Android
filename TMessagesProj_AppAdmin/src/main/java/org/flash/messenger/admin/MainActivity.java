@@ -1416,6 +1416,7 @@ public class MainActivity extends Activity {
         iconRow("مفاتيح الميزات والتوزيع", R.drawable.msg_settings, true, v -> showFlags());
         iconRow("الحذف التلقائي للرسائل", R.drawable.msg_settings, true, v -> showAutoDelete());
         iconRow("حدود التطبيق (عادي / بريميوم)", R.drawable.msg_premium_limits, true, v -> showLimits());
+        iconRow("ألبومات القصص المحفوظة", R.drawable.msg_archive, true, v -> showStoryAlbums());
         iconRow("إعدادات الأعمال والبريميوم", R.drawable.settings_business, true, v -> showBusiness());
         iconRow("الحد الأدنى للإصدار", R.drawable.msg_info, true, v -> showMinVersion());
         iconRow("المكالمات واللايف والتفريغ والترجمة", R.drawable.msg_calls, true, v -> showCallsAi());
@@ -4583,6 +4584,119 @@ public class MainActivity extends Activity {
                         : friendlyError(error)));
     }
 
+    // ---------- saved story albums: list / removal / privacy ----------
+    // On/off lives in the feature-flag picker (saved_story_albums)
+    // and the counts in app_limits (story_albums_count /
+    // story_album_stories_count); removal and privacy here are
+    // server-enforced and audited.
+    private String albumPrivacyAr(String privacy) {
+        switch (privacy == null ? "" : privacy) {
+            case "contacts": return "جهات الاتصال";
+            case "close_friends": return "الأصدقاء المقربون";
+            case "selected": return "مستخدمون محددون";
+            case "nobody": return "لا أحد (خاص)";
+            default: return "الجميع";
+        }
+    }
+
+    private void showStoryAlbums() {
+        screen("ألبومات القصص المحفوظة", true);
+        info("ألبومات القصص على الملفات الشخصية. الإيقاف من «مفاتيح الميزات والتوزيع» (ألبومات القصص المحفوظة)، والحدود من «حدود التطبيق» (story_albums_count وstory_album_stories_count). الإزالة هنا تخفي الألبوم عن صاحبه والزوار فورًا وتُسجَّل في سجل التدقيق، والقصص نفسها لا تُحذف.");
+        header("الألبومات");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        root.addView(box, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        shadow();
+        rpc("admin_story_albums", obj("p_limit", 200), (rows, error) -> ui(() -> {
+            box.removeAllViews();
+            if (rows == null || rows.length() == 0) {
+                TextInfoPrivacyCell empty = new TextInfoPrivacyCell(this);
+                empty.setText(error != null ? "تعذّر التحميل" : "لا توجد ألبومات بعد");
+                addTo(box, empty);
+                return;
+            }
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject a = rows.optJSONObject(i);
+                if (a == null) continue;
+                final JSONObject album = a;
+                String owner = album.optString("chat_title", "");
+                if (owner.isEmpty() || "null".equals(owner)) {
+                    owner = album.optString("owner_name", "");
+                    String username = album.optString("owner_username", "");
+                    if (!username.isEmpty() && !"null".equals(username)) {
+                        owner = owner + " (@" + username + ")";
+                    }
+                }
+                TextDetailSettingsCell cell = new TextDetailSettingsCell(this);
+                cell.setBackgroundColor(
+                        Theme.getColor(Theme.key_windowBackgroundWhite));
+                cell.setTextAndValue(
+                        album.optString("title", "ألبوم")
+                                + (album.optBoolean("is_removed", false)
+                                        ? " — مُزال" : ""),
+                        owner + " • " + album.optLong("story_count", 0)
+                                + " قصة • الخصوصية: "
+                                + albumPrivacyAr(album.optString("privacy", "")),
+                        i < rows.length() - 1);
+                cell.setOnClickListener(v -> showStoryAlbumDetail(album));
+                cell.setBackground(Theme.getSelectorDrawable(false));
+                addTo(box, cell);
+            }
+        }));
+    }
+
+    private void showStoryAlbumDetail(JSONObject album) {
+        screen(album.optString("title", "ألبوم"), true);
+        header("الألبوم");
+        detailRow("العنوان", album.optString("title", ""), true, null);
+        detailRow("القصص المرئية", String.valueOf(album.optLong("story_count", 0)), true, null);
+        detailRow("الخصوصية", albumPrivacyAr(album.optString("privacy", "")), true, null);
+        detailRow("الحالة", album.optBoolean("is_removed", false)
+                ? "مُزال من الإدارة" : "ظاهر حسب الخصوصية", false, null);
+        shadow();
+        header("إجراءات الإدارة");
+        String[] privacyKeys = {"everyone", "contacts", "close_friends", "nobody"};
+        for (String key : privacyKeys) {
+            if (key.equals(album.optString("privacy", ""))) continue;
+            row("تعيين الخصوصية: " + albumPrivacyAr(key), null, true, v ->
+                    confirmSummary("خصوصية الألبوم",
+                            new String[]{"الألبوم", "الخصوصية الجديدة"},
+                            new String[]{album.optString("title", ""),
+                                    albumPrivacyAr(key)},
+                            "حفظ الخصوصية", false, () ->
+                                    rpc("admin_story_album_privacy",
+                                            obj("p_album", album.optString("id"),
+                                                    "p_privacy", key),
+                                            (rows, error) -> ui(() -> {
+                                                toast(error == null
+                                                        ? "تم حفظ الخصوصية ووصلت لحظيًا"
+                                                        : friendlyError(error));
+                                                if (error == null) showStoryAlbums();
+                                            }))));
+        }
+        boolean removed = album.optBoolean("is_removed", false);
+        row(removed ? "استعادة الألبوم" : "إزالة الألبوم", null, false, v ->
+                confirmSummary(removed ? "استعادة الألبوم" : "إزالة الألبوم",
+                        new String[]{"الألبوم", "الإجراء"},
+                        new String[]{album.optString("title", ""),
+                                removed ? "يعود للظهور حسب خصوصيته"
+                                        : "يختفي عن صاحبه والزوار فورًا، والقصص تبقى"},
+                        removed ? "استعادة" : "إزالة", !removed, () ->
+                                rpc("admin_story_album_remove",
+                                        obj("p_album", album.optString("id"),
+                                                "p_removed", !removed,
+                                                "p_reason", "من تطبيق الإدارة"),
+                                        (rows, error) -> ui(() -> {
+                                            toast(error == null
+                                                    ? (removed ? "تمت الاستعادة"
+                                                            : "تمت الإزالة")
+                                                    : friendlyError(error));
+                                            if (error == null) showStoryAlbums();
+                                        }))));
+        shadow();
+    }
+
     private void showLimits() {
         screen("حدود التطبيق", true);
         header("الحدود — عادي / بريميوم");
@@ -6049,6 +6163,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 

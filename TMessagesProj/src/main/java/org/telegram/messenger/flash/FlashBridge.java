@@ -1991,7 +1991,9 @@ public final class FlashBridge {
                     pushUpdates(updates);
                 });
             } else if ("stories".equals(table) || "story_views".equals(table)
-                    || "story_reactions".equals(table)) {
+                    || "story_reactions".equals(table)
+                    || "story_albums".equals(table)
+                    || "story_album_items".equals(table)) {
                 FlashStories.realtime(table, event, record, oldRecord);
             } else if ("polls".equals(table) || "poll_votes".equals(table)) {
                 // Live results in the open chat: reload the poll
@@ -15482,6 +15484,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

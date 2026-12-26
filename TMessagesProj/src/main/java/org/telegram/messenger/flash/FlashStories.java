@@ -84,6 +84,26 @@ public final class FlashStories {
                 res.link = FlashBridge.profileLinkBase() + "s/"
                         + ((TL_stories.TL_stories_exportStoryLink) object).id;
                 FlashBridge.ok(cb, res);
+            } else if (object instanceof TL_stories.TL_getAlbums) {
+                getAlbums(((TL_stories.TL_getAlbums) object).peer, cb);
+            } else if (object instanceof TL_stories.TL_createAlbum) {
+                TL_stories.TL_createAlbum req =
+                        (TL_stories.TL_createAlbum) object;
+                createAlbum(req.peer, req.title, req.stories, cb);
+            } else if (object instanceof TL_stories.TL_updateAlbum) {
+                updateAlbum((TL_stories.TL_updateAlbum) object, cb);
+            } else if (object instanceof TL_stories.TL_deleteAlbum) {
+                TL_stories.TL_deleteAlbum req =
+                        (TL_stories.TL_deleteAlbum) object;
+                deleteAlbum(req.album_id, cb);
+            } else if (object instanceof TL_stories.TL_reorderAlbums) {
+                TL_stories.TL_reorderAlbums req =
+                        (TL_stories.TL_reorderAlbums) object;
+                reorderAlbums(req.peer, req.order, cb);
+            } else if (object instanceof TL_stories.TL_stories_getAlbumStories) {
+                TL_stories.TL_stories_getAlbumStories req =
+                        (TL_stories.TL_stories_getAlbumStories) object;
+                albumStories(req.album_id, req.offset, req.limit, cb);
             } else if (object instanceof TL_stories.TL_stories_getChatsToSend) {
                 // Chats I can post a story as (owner/admin): the original
                 // story-creation peer picker was always empty, so channel
@@ -737,6 +757,17 @@ public final class FlashStories {
                 }
             }
         }
+        JSONArray albumIds = row.optJSONArray("_album_ids");
+        if (albumIds != null && albumIds.length() > 0) {
+            item.albums = new ArrayList<>();
+            for (int i = 0; i < albumIds.length(); i++) {
+                int albumId = albumIds.optInt(i, 0);
+                if (albumId > 0 && !item.albums.contains(albumId)) {
+                    item.albums.add(albumId);
+                }
+            }
+            if (item.albums.isEmpty()) item.albums = null;
+        }
         item.views = viewsObject(row.optString("id"));
         String me = FlashBridge.client().getUserId();
         ArrayList<JSONObject> reactions = reactionCache().get(row.optString("id"));
@@ -757,6 +788,7 @@ public final class FlashStories {
         item.flags |= 8; // views
         if (!item.media_areas.isEmpty()) item.flags |= 1 << 14;
         if (item.sent_reaction != null) item.flags |= 1 << 15;
+        if (item.albums != null) item.flags |= 1 << 19;
         item.flags |= 1 << 18; // from_id
         return item;
     }
@@ -1110,7 +1142,8 @@ public final class FlashStories {
                             FlashBridge.err(cb, 500, "FLASH_ERROR");
                             return;
                         }
-                        deliverStory(story, peer, chatId, cb);
+                        addStoryToAlbums(story, req.albums,
+                                () -> deliverStory(story, peer, chatId, cb));
                     }
                     @Override public void onError(int code, String msg) {
                         FileLog.d("FlashStories insert failed code=" + code
@@ -1612,10 +1645,336 @@ public final class FlashStories {
         });
     }
 
+
+    // ---------- Saved story albums (original Profile > Posts) ----------
+    // Server: story_albums/story_album_items + RPCs enforcing the
+    // saved_story_albums flag, Admin limits, album privacy and each
+    // story's own privacy. Album title/cover reach a visitor only
+    // when at least one story in it is visible to them.
+
+    private static JSONObject rpcObject(JSONArray rows) {
+        if (rows == null || rows.length() == 0) return null;
+        JSONObject obj = rows.optJSONObject(0);
+        if (obj != null) return obj;
+        try {
+            return new JSONObject(rows.optString(0, ""));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static JSONArray uuidArray(ArrayList<Integer> ids) {
+        JSONArray result = new JSONArray();
+        if (ids != null) {
+            for (Integer id : ids) {
+                String uuid = id == null ? null : FlashBridge.uuidForInt(id);
+                if (uuid != null) result.put(uuid);
+            }
+        }
+        return result;
+    }
+
+    private static TL_stories.TL_storyAlbum toAlbum(JSONObject row) {
+        TL_stories.TL_storyAlbum album = new TL_stories.TL_storyAlbum();
+        album.album_id = (int) row.optLong("album_id", 0);
+        album.title = row.optString("title", "");
+        JSONObject cover = row.optJSONObject("cover_media");
+        if (cover != null) {
+            TLRPC.MessageMedia media = FlashFiles.messageMedia(cover,
+                    row.optString("cover_kind", "photo"));
+            if (media instanceof TLRPC.TL_messageMediaPhoto) {
+                album.icon_photo =
+                        ((TLRPC.TL_messageMediaPhoto) media).photo;
+            } else if (media instanceof TLRPC.TL_messageMediaDocument) {
+                album.icon_video =
+                        ((TLRPC.TL_messageMediaDocument) media).document;
+            }
+        }
+        return album;
+    }
+
+    private static String albumError(String msg) {
+        if (msg != null && msg.contains("album_limit_reached")) {
+            return "STORIES_ALBUMS_LIMIT";
+        }
+        if (msg != null && msg.contains("album_story_limit_reached")) {
+            return "STORIES_ALBUM_STORIES_LIMIT";
+        }
+        if (msg != null && msg.contains("feature_disabled")) {
+            return "FEATURE_DISABLED";
+        }
+        return "ALBUM_FORBIDDEN";
+    }
+
+    private static void getAlbums(TLRPC.InputPeer input,
+                                  RequestDelegate cb) {
+        peerIds(input, (authorId, chatId, peer) -> {
+            try {
+                JSONObject args = new JSONObject();
+                if (chatId != null) args.put("p_chat", chatId);
+                else args.put("p_owner", authorId);
+                FlashBridge.client().rpc("flash_story_albums_list", args,
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                TL_stories.TL_albums res =
+                                        new TL_stories.TL_albums();
+                                res.albums = new ArrayList<>();
+                                for (int i = 0; i < rows.length(); i++) {
+                                    JSONObject row = rows.optJSONObject(i);
+                                    if (row != null) {
+                                        res.albums.add(toAlbum(row));
+                                    }
+                                }
+                                FlashBridge.ok(cb, res);
+                            }
+                            @Override public void onError(int code, String msg) {
+                                // Albums are a profile decoration load:
+                                // an empty list, never an error banner.
+                                TL_stories.TL_albums res =
+                                        new TL_stories.TL_albums();
+                                res.albums = new ArrayList<>();
+                                FlashBridge.ok(cb, res);
+                            }
+                        });
+            } catch (Exception e) {
+                FlashBridge.errSilent(cb, "FLASH_ERROR");
+            }
+        });
+    }
+
+    private static void createAlbum(TLRPC.InputPeer input, String title,
+                                    ArrayList<Integer> stories,
+                                    RequestDelegate cb) {
+        peerIds(input, (authorId, chatId, peer) -> {
+            try {
+                JSONObject args = new JSONObject()
+                        .put("p_title", title == null ? "" : title)
+                        .put("p_story_ids", uuidArray(stories));
+                if (chatId != null) args.put("p_chat", chatId);
+                else args.put("p_owner", authorId);
+                FlashBridge.client().rpc("flash_story_album_create", args,
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                JSONObject row = rpcObject(rows);
+                                if (row == null) {
+                                    FlashBridge.err(cb, 403,
+                                            "ALBUM_FORBIDDEN");
+                                    return;
+                                }
+                                FlashBridge.ok(cb, toAlbum(row));
+                            }
+                            @Override public void onError(int code, String msg) {
+                                FlashBridge.err(cb, 403, albumError(msg));
+                            }
+                        });
+            } catch (Exception e) {
+                FlashBridge.err(cb, 500, "FLASH_ERROR");
+            }
+        });
+    }
+
+    private static void updateAlbum(TL_stories.TL_updateAlbum req,
+                                    RequestDelegate cb) {
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_album_id", req.album_id);
+            if (req.title != null) args.put("p_title", req.title);
+            if (req.add_stories != null) {
+                args.put("p_add", uuidArray(req.add_stories));
+            }
+            if (req.delete_stories != null) {
+                args.put("p_delete", uuidArray(req.delete_stories));
+            }
+            if (req.order != null) {
+                args.put("p_order", uuidArray(req.order));
+            }
+            FlashBridge.client().rpc("flash_story_album_update", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject row = rpcObject(rows);
+                            if (row == null) {
+                                FlashBridge.err(cb, 403, "ALBUM_FORBIDDEN");
+                                return;
+                            }
+                            FlashBridge.ok(cb, toAlbum(row));
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 403, albumError(msg));
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static void deleteAlbum(int albumId, RequestDelegate cb) {
+        try {
+            FlashBridge.client().rpc("flash_story_album_delete",
+                    new JSONObject().put("p_album_id", albumId),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 403, albumError(msg));
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static void reorderAlbums(TLRPC.InputPeer input,
+                                      ArrayList<Integer> order,
+                                      RequestDelegate cb) {
+        peerIds(input, (authorId, chatId, peer) -> {
+            try {
+                JSONArray ids = new JSONArray();
+                if (order != null) {
+                    for (Integer id : order) {
+                        if (id != null) ids.put(id.intValue());
+                    }
+                }
+                JSONObject args = new JSONObject().put("p_order", ids);
+                if (chatId != null) args.put("p_chat", chatId);
+                else args.put("p_owner", authorId);
+                FlashBridge.client().rpc("flash_story_albums_reorder", args,
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                            }
+                            @Override public void onError(int code, String msg) {
+                                FlashBridge.err(cb, 403, albumError(msg));
+                            }
+                        });
+            } catch (Exception e) {
+                FlashBridge.err(cb, 500, "FLASH_ERROR");
+            }
+        });
+    }
+
+    private static void albumStories(int albumId, int offset, int limit,
+                                     RequestDelegate cb) {
+        try {
+            FlashBridge.client().rpc("flash_story_album_stories",
+                    new JSONObject().put("p_album_id", albumId)
+                            .put("p_offset", Math.max(0, offset))
+                            .put("p_limit", limit <= 0 ? 100 : limit),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject result = rpcObject(rows);
+                            JSONArray stories = result == null ? null
+                                    : result.optJSONArray("stories");
+                            if (stories == null) stories = new JSONArray();
+                            final JSONArray page = stories;
+                            loadViewsAndReactions(page, () -> {
+                                TL_stories.TL_stories_stories res =
+                                        new TL_stories.TL_stories_stories();
+                                Set<String> authors = new HashSet<>();
+                                for (int i = 0; i < page.length(); i++) {
+                                    JSONObject row = page.optJSONObject(i);
+                                    if (row == null) continue;
+                                    try {
+                                        row.put("_album_ids",
+                                                new JSONArray()
+                                                        .put(albumId));
+                                    } catch (Exception ignored) {}
+                                    res.stories.add(toStory(row));
+                                    authors.add(row.optString("author_id"));
+                                }
+                                res.count = result == null
+                                        ? res.stories.size()
+                                        : (int) result.optLong("count",
+                                                res.stories.size());
+                                FlashBridge.loadProfiles(
+                                        new ArrayList<>(authors), users -> {
+                                            res.users.addAll(users);
+                                            FlashBridge.ok(cb, res);
+                                        });
+                            });
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.ok(cb,
+                                    new TL_stories.TL_stories_stories());
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.errSilent(cb, "FLASH_ERROR");
+        }
+    }
+
+    /** Story-creation album picker (original privacy sheet): the new
+     *  story joins the selected albums server-side before delivery,
+     *  so the profile tab shows it saved immediately. */
+    private static void addStoryToAlbums(JSONObject story,
+                                         ArrayList<Integer> albums,
+                                         Runnable done) {
+        if (albums == null || albums.isEmpty() || story == null) {
+            done.run();
+            return;
+        }
+        String storyId = story.optString("id", "");
+        JSONArray one = new JSONArray();
+        one.put(storyId);
+        java.util.concurrent.atomic.AtomicInteger pending =
+                new java.util.concurrent.atomic.AtomicInteger(albums.size());
+        Runnable join = () -> {
+            if (pending.decrementAndGet() == 0) done.run();
+        };
+        for (Integer albumId : albums) {
+            if (albumId == null) { join.run(); continue; }
+            try {
+                FlashBridge.client().rpc("flash_story_album_update",
+                        new JSONObject().put("p_album_id", albumId)
+                                .put("p_add", one),
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                join.run();
+                            }
+                            @Override public void onError(int code, String msg) {
+                                join.run();
+                            }
+                        });
+            } catch (Exception e) {
+                join.run();
+            }
+        }
+    }
+
     public static void realtime(String table, String event, JSONObject record,
                                 JSONObject oldRecord) {
         JSONObject row = record != null ? record : oldRecord;
         if (row == null) return;
+        if ("story_albums".equals(table)
+                || "story_album_items".equals(table)) {
+            // Album created/renamed/reordered/removed or a story
+            // added/removed on another device (or by Admin): reload
+            // the original profile collections so the Posts tabs
+            // repaint live. Items carry no owner; the album row
+            // event and the story pin update cover that repaint,
+            // and an open album list reloads on tab entry.
+            String ownerId = row.optString("owner_id", "");
+            String chatId = row.optString("chat_id", "");
+            long dialogId = 0;
+            if (!chatId.isEmpty() && !"null".equals(chatId)) {
+                dialogId = -FlashBridge.longId(chatId);
+            } else if (!ownerId.isEmpty() && !"null".equals(ownerId)) {
+                dialogId = FlashBridge.longId(ownerId);
+            }
+            if (dialogId != 0) {
+                final long target = dialogId;
+                org.telegram.messenger.AndroidUtilities.runOnUIThread(() -> {
+                    try {
+                        org.telegram.messenger.MessagesController
+                                .getInstance(FlashBridge.currentAccount())
+                                .getStoriesController()
+                                .getStoryAlbumsList(target)
+                                .invalidate(true);
+                    } catch (Throwable ignored) {}
+                });
+            }
+            return;
+        }
         if ("stories".equals(table)) {
             TLRPC.TL_updates updates = new TLRPC.TL_updates();
             TL_stories.TL_updateStory update = new TL_stories.TL_updateStory();
@@ -1659,6 +2018,7 @@ public final class FlashStories {
         }
     }
 }
+
 
 
 
