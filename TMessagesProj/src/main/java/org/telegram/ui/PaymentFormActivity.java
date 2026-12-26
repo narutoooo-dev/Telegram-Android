@@ -332,6 +332,16 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
                 && "vodafone_cash_manual".equals(paymentForm.native_provider);
     }
 
+    // Flash channel giveaway inside this original form: confirming
+    // escrows internal Stars on our server, no card is ever asked.
+    private boolean giveawaySubmitting;
+
+    private boolean isFlashStarsGiveaway() {
+        return paymentForm != null
+                && "flash_stars_giveaway".equals(
+                        paymentForm.native_provider);
+    }
+
     private void parseManualParams() {
         if (!isManualVodafone() || manualOrderId != null) return;
         try {
@@ -567,7 +577,7 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
         invoiceInput = premiumGiftCode;
         saveCardInfo = saveCard;
         this.allowUnregistered = allowUnregistered;
-        isWebView = !"stripe".equals(paymentForm.native_provider) && !"smartglocal".equals(paymentForm.native_provider) && !"vodafone_cash_manual".equals(paymentForm.native_provider);
+        isWebView = !"stripe".equals(paymentForm.native_provider) && !"smartglocal".equals(paymentForm.native_provider) && !"vodafone_cash_manual".equals(paymentForm.native_provider) && !"flash_stars_giveaway".equals(paymentForm.native_provider);
         botUser = getMessagesController().getUser(form.bot_id);
         if (botUser != null) {
             currentBotName = botUser.first_name;
@@ -2306,6 +2316,7 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
                 cardInfoVisibility = cardName != null && cardName.length() > 1 ? View.VISIBLE : View.GONE;
             }
             detailSettingsCell[0].setVisibility(isManualVodafone()
+                    || isFlashStarsGiveaway()
                     ? View.GONE : cardInfoVisibility);
             linearLayout2.addView(detailSettingsCell[0]);
             if (currentStep == STEP_CHECKOUT) {
@@ -2460,6 +2471,10 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
                 }
                 frameLayout.addView(bottomLayout, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, Gravity.BOTTOM));
                 bottomLayout.setOnClickListener(v -> {
+                    if (isFlashStarsGiveaway()) {
+                        submitFlashGiveaway();
+                        return;
+                    }
                     if (isManualVodafone()) {
                         submitManualPayment();
                         return;
@@ -2547,7 +2562,9 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
                 });
                 payTextView = new TextView(context);
                 ThemeBind.textColor(payTextView, Theme.key_contacts_inviteText, getResourceProvider());
-                payTextView.setText(isManualVodafone()
+                payTextView.setText(isFlashStarsGiveaway()
+                        ? "بدء السحب بالنجوم"
+                        : isManualVodafone()
                         ? "إرسال للمراجعة"
                         : LocaleController.formatString(R.string.PaymentCheckoutPay, totalPrice[0]));
                 payTextView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
@@ -3471,6 +3488,48 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
             paymentStatusSent = true;
             removeSelfFromStack();
         }
+    }
+
+    private void submitFlashGiveaway() {
+        if (giveawaySubmitting) return;
+        giveawaySubmitting = true;
+        if (progressViewButton != null) {
+            progressViewButton.setVisibility(View.VISIBLE);
+        }
+        org.telegram.messenger.flash.FlashEconomy.createGiveaway(
+                invoiceInput,
+                error -> AndroidUtilities.runOnUIThread(() -> {
+                    giveawaySubmitting = false;
+                    if (progressViewButton != null) {
+                        progressViewButton.setVisibility(View.INVISIBLE);
+                    }
+                    if (error == null) {
+                        org.telegram.ui.Components.BulletinFactory.of(this)
+                                .createSimpleBulletin(R.raw.info,
+                                        "بدأ السحب في القناة، وحُجزت النجوم مقدمًا.")
+                                .show();
+                        invoiceStatus = InvoiceStatus.PAID;
+                        if (paymentFormCallback != null) {
+                            paymentFormCallback.onInvoiceStatusChanged(
+                                    invoiceStatus);
+                        }
+                        finishFragment();
+                    } else {
+                        String text = "BALANCE_TOO_LOW".equals(error)
+                                ? "رصيد النجوم لا يكفي لحجز جوائز هذا السحب"
+                                : "GIVEAWAY_DISABLED".equals(error)
+                                ? "السحوبات موقوفة حاليًا"
+                                : "CHAT_ADMIN_REQUIRED".equals(error)
+                                ? "هذا الإجراء لمسؤولي القناة فقط"
+                                : "ECONOMY_FROZEN".equals(error)
+                                ? "النجوم مجمّدة حاليًا"
+                                : "USER_BANNED".equals(error)
+                                ? "هذا الحساب محظور"
+                                : "تعذّر بدء السحب. راجع عدد الفائزين ومدة الجائزة وتاريخ الانتهاء";
+                        org.telegram.ui.Components.BulletinFactory.of(this)
+                                .createErrorBulletin(text).show();
+                    }
+                }));
     }
 
     private void submitManualPayment() {
@@ -5111,3 +5170,4 @@ public class PaymentFormActivity extends BaseFragment implements NotificationCen
         keys.add(Theme.key_actionBarDefault);
     }
 }
+

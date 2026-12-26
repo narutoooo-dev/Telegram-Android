@@ -532,6 +532,17 @@ public class MainActivity extends Activity {
             {"delta must be non-zero", "أدخل مبلغ نجوم غير صفري."},
             {"bad_amount", "راجع المبلغ."},
             {"bad_config", "راجع قيم الإعداد."},
+            {"giveaways_disabled_for_channel", "سحوبات هذه القناة موقوفة من الإدارة."},
+            {"giveaways_disabled", "السحوبات موقوفة حاليًا من الإدارة."},
+            {"giveaway_not_found", "لم يُعثر على هذا السحب."},
+            {"giveaway_not_active", "هذا السحب ليس نشطًا الآن."},
+            {"giveaway_closed", "انتهى هذا السحب أو أُلغي."},
+            {"channel_admin_only", "هذا الإجراء لمسؤولي القناة فقط."},
+            {"channel_not_found", "لم يُعثر على هذه القناة."},
+            {"bad_winners_count", "راجع عدد الفائزين ضمن الحد المسموح."},
+            {"bad_end_time", "راجع تاريخ انتهاء السحب ضمن المدة المسموحة."},
+            {"bad_premium_plan", "مدة Premium هذه غير متاحة في خطط السيرفر."},
+            {"insufficient_stars", "رصيد النجوم لا يكفي لحجز الجوائز."},
             {"bad_plan", "راجع بيانات خطة الدفع."},
             {"empty_announcement", "اكتب عنوان الإعلان ونصه أولًا."},
             {"PGRST202", "هذه الميزة غير متاحة على السيرفر بعد. حدّث التطبيق أو راجع الإدارة."},
@@ -1450,6 +1461,7 @@ public class MainActivity extends Activity {
         iconRow("أسعار البريميوم وحزم النجوم", R.drawable.msg_premium_liststar, true, v -> showPricing());
         iconRow("مزادات اليوزرات", R.drawable.msg_link, true, v -> showAuctions());
         iconRow("السوق والعمولة", R.drawable.msg_gift_premium, true, v -> showMarketplace());
+        iconRow("سحوبات القنوات", R.drawable.msg_channel, true, v -> showGiveaways());
         iconRow("التجميد (حساب / مجموعة / قناة / مجتمع / بوت / اقتصاد)", R.drawable.msg_archive, true, v -> showFreezes());
         iconRow("سجل التدقيق", R.drawable.msg_archive, false, v -> showAudit());
         shadow();
@@ -5490,6 +5502,558 @@ public class MainActivity extends Activity {
                 }));
     }
 
+    // ---------- channel giveaways (Premium prizes, Stars escrow) ----------
+    // Owner controls global cap/enable; appointed admins can inspect
+    // participants/winners, stop a giveaway (full escrow refund) and
+    // switch one channel off. Revoking unredeemed prizes is owner-only
+    // on the server. Every write is confirmed here and audited there.
+    private String giveawayStatusLabel(String status) {
+        if ("active".equals(status)) return "نشط";
+        if ("drawing".equals(status)) return "جارٍ السحب";
+        if ("completed".equals(status)) return "مكتمل";
+        if ("cancelled".equals(status)) return "ملغى";
+        return status == null ? "" : status;
+    }
+
+    private String giveawayParticipantLabel(String status) {
+        if ("entered".equals(status)) return "مشارك";
+        if ("withdrawn".equals(status)) return "انسحب";
+        if ("won".equals(status)) return "فائز";
+        if ("lost".equals(status)) return "لم يفز";
+        if ("disqualified".equals(status)) return "مستبعد";
+        return status == null ? "" : status;
+    }
+
+    private String giveawayPrizeLabel(String status) {
+        if ("issued".equals(status)) return "صادرة";
+        if ("code_issued".equals(status)) return "صدر لها كود";
+        if ("redeemed".equals(status)) return "مستبدلة";
+        if ("expired".equals(status)) return "منتهية";
+        if ("revoked".equals(status)) return "ملغاة";
+        return status == null ? "" : status;
+    }
+
+    private String giveawayDate(String value) {
+        if (value == null || value.isEmpty() || "null".equals(value)) {
+            return "—";
+        }
+        return value.length() > 16
+                ? value.substring(0, 10) + " " + value.substring(11, 16)
+                : value;
+    }
+
+    private JSONObject giveawayObject(JSONArray rows) {
+        if (rows == null || rows.length() == 0) return null;
+        JSONObject first = rows.optJSONObject(0);
+        if (first == null) return null;
+        if (first.has("config") || first.has("id")
+                || first.has("giveaway_id")) {
+            return first;
+        }
+        java.util.Iterator<String> keys = first.keys();
+        while (keys.hasNext()) {
+            JSONObject inner = first.optJSONObject(keys.next());
+            if (inner != null) return inner;
+        }
+        return first;
+    }
+
+    private JSONArray giveawayArray(JSONArray rows) {
+        if (rows != null && rows.length() > 0
+                && rows.optJSONArray(0) != null) {
+            return rows.optJSONArray(0);
+        }
+        return rows;
+    }
+
+    private void showGiveaways() {
+        showGiveaways(null);
+    }
+
+    private void showGiveaways(String statusFilter) {
+        screen("سحوبات القنوات", true);
+        info("جوائز Premium فقط لقناة واحدة. يدفع مسؤول القناة النجوم مقدمًا وتُحجز على السيرفر، ثم يُسحب الفائزون عشوائيًا عند انتهاء المدة وفتح معلومات السحب. المشتركون يشاركون تلقائيًا، وإلغاء الاشتراك ينسحب به المشارك، والمحظور أو المجمّد مستبعد. لا جوائز نجوم ولا قنوات إضافية ولا دول ولا سحوبات مدفوعة مسبقًا في هذا الإصدار.");
+        header("الإحصائيات");
+        LinearLayout statsBox = new LinearLayout(this);
+        statsBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(statsBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        detailRowInto(statsBox, "الحالة", "…", false);
+        shadow();
+        header("الإعدادات (المالك فقط)");
+        final boolean[] enabled = {true};
+        final TextCheckCell toggle = new TextCheckCell(this);
+        toggle.setBackgroundColor(
+                Theme.getColor(Theme.key_windowBackgroundWhite));
+        toggle.setBackground(Theme.getSelectorDrawable(false));
+        toggle.setTextAndCheck("السحوبات مفعّلة", true, true);
+        toggle.setOnClickListener(v -> {
+            enabled[0] = !enabled[0];
+            toggle.setTextAndCheck(enabled[0]
+                    ? "السحوبات مفعّلة" : "السحوبات موقوفة",
+                    enabled[0], true);
+        });
+        root.addView(toggle, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        EditTextBoldCursor maxWinners = field(
+                "أقصى عدد فائزين في السحب", false);
+        maxWinners.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor maxDays = field(
+                "أقصى مدة قبل الانتهاء (أيام)", false);
+        maxDays.setInputType(InputType.TYPE_CLASS_NUMBER);
+        EditTextBoldCursor prizeExpiry = field(
+                "صلاحية جائزة الفائز (أيام)", false);
+        prizeExpiry.setInputType(InputType.TYPE_CLASS_NUMBER);
+        final JSONObject[] currentConfig = {new JSONObject()};
+        row("حفظ إعدادات السحوبات", null, false, v -> {
+            try {
+                long winners = Long.parseLong(
+                        maxWinners.getText().toString().trim());
+                long days = Long.parseLong(
+                        maxDays.getText().toString().trim());
+                long expiry = Long.parseLong(
+                        prizeExpiry.getText().toString().trim());
+                if (winners < 1 || winners > 1000
+                        || days < 1 || days > 365
+                        || expiry < 1 || expiry > 3650) {
+                    toast("راجع الحدود: الفائزون 1–1000، المدة 1–365 يومًا، الصلاحية 1–3650 يومًا");
+                    return;
+                }
+                JSONObject merged = new JSONObject(
+                        currentConfig[0].toString());
+                merged.put("giveaways_enabled", enabled[0]);
+                merged.put("giveaway_max_winners", winners);
+                merged.put("giveaway_max_days_ahead", days);
+                merged.put("giveaway_prize_expiry_days", expiry);
+                confirmSummary("حفظ إعدادات السحوبات",
+                        new String[]{"الحالة", "أقصى فائزين",
+                                "أقصى مدة", "صلاحية الجائزة"},
+                        new String[]{enabled[0] ? "مفعّلة" : "موقوفة",
+                                String.valueOf(winners),
+                                days + " يومًا", expiry + " يومًا"},
+                        "حفظ", !enabled[0], () -> rpc(
+                                "admin_set_extra_features_config",
+                                obj("p_config", merged),
+                                (rows, error) -> ui(() -> {
+                                    toast(error == null
+                                            ? "حُفظت إعدادات السحوبات"
+                                            : friendlyError(error));
+                                    if (error == null) {
+                                        showGiveaways(statusFilter);
+                                    }
+                                })));
+            } catch (Exception e) {
+                toast("راجع الأرقام");
+            }
+        });
+        shadow();
+        header("السحوبات");
+        row("الكل", statusFilter == null ? "الحالي" : null, true,
+                v -> showGiveaways(null));
+        row("نشطة", "active".equals(statusFilter) ? "الحالي" : null,
+                true, v -> showGiveaways("active"));
+        row("مكتملة", "completed".equals(statusFilter) ? "الحالي" : null,
+                true, v -> showGiveaways("completed"));
+        row("ملغاة", "cancelled".equals(statusFilter) ? "الحالي" : null,
+                true, v -> showGiveaways("cancelled"));
+        row("تدقيق السحوبات", null, false, v -> showGiveawayAudit());
+        shadow();
+        LinearLayout listBox = new LinearLayout(this);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(listBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        shadow();
+        rpc("admin_giveaway_stats", new JSONObject(),
+                (rows, error) -> ui(() -> {
+                    statsBox.removeAllViews();
+                    JSONObject st = giveawayObject(rows);
+                    if (st == null) {
+                        detailRowInto(statsBox, "الإحصائيات",
+                                error == null ? "غير متاحة الآن"
+                                        : friendlyError(error), false);
+                        return;
+                    }
+                    JSONObject cfg = st.optJSONObject("config");
+                    if (cfg != null) {
+                        currentConfig[0] = cfg;
+                        enabled[0] = cfg.optBoolean(
+                                "giveaways_enabled", false);
+                        toggle.setTextAndCheck(enabled[0]
+                                ? "السحوبات مفعّلة" : "السحوبات موقوفة",
+                                enabled[0], true);
+                        maxWinners.setText(String.valueOf(cfg.optLong(
+                                "giveaway_max_winners", 100)));
+                        maxDays.setText(String.valueOf(cfg.optLong(
+                                "giveaway_max_days_ahead", 30)));
+                        prizeExpiry.setText(String.valueOf(cfg.optLong(
+                                "giveaway_prize_expiry_days", 90)));
+                    }
+                    detailRowInto(statsBox, "نشطة / مكتملة / ملغاة",
+                            st.optLong("giveaways_active") + " / "
+                                    + st.optLong("giveaways_completed")
+                                    + " / "
+                                    + st.optLong("giveaways_cancelled"),
+                            true);
+                    detailRowInto(statsBox, "مشاركون حاليون",
+                            String.valueOf(st.optLong(
+                                    "participants_entered")), true);
+                    detailRowInto(statsBox, "جوائز صادرة / مستبدلة",
+                            st.optLong("prizes_issued") + " / "
+                                    + st.optLong("prizes_redeemed"),
+                            true);
+                    detailRowInto(statsBox, "نجوم محجوزة الآن",
+                            st.optLong("giveaway_escrow_held_stars")
+                                    + " نجمة", false);
+                }));
+        rpc("admin_giveaways_list",
+                obj("p_status", statusFilter == null
+                                ? JSONObject.NULL : statusFilter,
+                        "p_limit", 100),
+                (rows, error) -> ui(() -> {
+                    listBox.removeAllViews();
+                    JSONArray list = giveawayArray(rows);
+                    if (list == null || list.length() == 0) {
+                        TextInfoPrivacyCell empty =
+                                new TextInfoPrivacyCell(this);
+                        empty.setText(error != null
+                                ? "تعذّر تحميل السحوبات: "
+                                        + friendlyError(error)
+                                : "لا توجد سحوبات في هذا التصنيف");
+                        addTo(listBox, empty);
+                        return;
+                    }
+                    for (int i = 0; i < list.length(); i++) {
+                        JSONObject g = list.optJSONObject(i);
+                        if (g == null) continue;
+                        final JSONObject giveaway = g;
+                        String chat = g.optString("chat_title", "قناة");
+                        String username = g.optString("chat_username", "");
+                        if (!username.isEmpty()
+                                && !"null".equals(username)) {
+                            chat += " (@" + username + ")";
+                        }
+                        String title = chat + " — "
+                                + giveawayStatusLabel(
+                                        g.optString("status"));
+                        String value = g.optLong("winners_count")
+                                + " فائز × " + g.optLong("premium_days")
+                                + " يوم Premium • مشاركون "
+                                + g.optLong("participants_count")
+                                + "\nينتهي: "
+                                + giveawayDate(g.optString("ends_at"))
+                                + (g.optBoolean("channel_enabled", true)
+                                        ? "" : " • القناة موقوفة");
+                        TextDetailSettingsCell cell =
+                                new TextDetailSettingsCell(this);
+                        cell.setBackgroundColor(Theme.getColor(
+                                Theme.key_windowBackgroundWhite));
+                        cell.setTextAndValue(title, value,
+                                i < list.length() - 1);
+                        cell.setBackground(
+                                Theme.getSelectorDrawable(false));
+                        cell.setOnClickListener(v -> giveawayDetail(
+                                giveaway.optString("id")));
+                        addTo(listBox, cell);
+                    }
+                }));
+    }
+
+    private void showGiveawayAudit() {
+        listScreen("تدقيق السحوبات", "flash_economy_events",
+                "select=action,target_type,target_id,details,created_at"
+                        + "&action=like.giveaway%25"
+                        + "&order=created_at.desc&limit=100",
+                a -> a.optString("action") + " | "
+                        + giveawayDate(a.optString("created_at")),
+                a -> new AlertDialog.Builder(this)
+                        .setTitle(a.optString("action"))
+                        .setMessage(a.optString("target_type") + " • "
+                                + a.optString("target_id") + "\n"
+                                + a.optString("created_at") + "\n"
+                                + String.valueOf(
+                                        a.optJSONObject("details")))
+                        .setPositiveButton("حسنًا", null).show());
+    }
+
+    private void giveawayDetail(String giveawayId) {
+        screen("تفاصيل السحب", true);
+        header("السحب");
+        LinearLayout detailBox = new LinearLayout(this);
+        detailBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(detailBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        detailRowInto(detailBox, "الحالة", "جارٍ التحميل…", false);
+        shadow();
+        header("إجراءات");
+        LinearLayout actionsBox = new LinearLayout(this);
+        actionsBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(actionsBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        shadow();
+        header("المشاركون والفائزون");
+        LinearLayout participantsBox = new LinearLayout(this);
+        participantsBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(participantsBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        shadow();
+        header("الجوائز");
+        LinearLayout prizesBox = new LinearLayout(this);
+        prizesBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(prizesBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        shadow();
+        header("التدقيق");
+        LinearLayout eventsBox = new LinearLayout(this);
+        eventsBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(eventsBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        shadow();
+        rpc("admin_giveaway_detail", obj("p_giveaway", giveawayId),
+                (rows, error) -> ui(() -> {
+                    JSONObject g = giveawayObject(rows);
+                    detailBox.removeAllViews();
+                    actionsBox.removeAllViews();
+                    participantsBox.removeAllViews();
+                    prizesBox.removeAllViews();
+                    eventsBox.removeAllViews();
+                    if (g == null) {
+                        detailRowInto(detailBox, "التفاصيل",
+                                error == null ? "غير متاحة الآن"
+                                        : friendlyError(error), false);
+                        return;
+                    }
+                    String chat = g.optString("chat_title", "قناة");
+                    String chatUsername = g.optString(
+                            "chat_username", "");
+                    if (!chatUsername.isEmpty()
+                            && !"null".equals(chatUsername)) {
+                        chat += " (@" + chatUsername + ")";
+                    }
+                    String creator = g.optString("creator_username", "");
+                    detailRowInto(detailBox, "القناة", chat, true);
+                    detailRowInto(detailBox, "المنشئ",
+                            creator.isEmpty() || "null".equals(creator)
+                                    ? "—" : "@" + creator, true);
+                    detailRowInto(detailBox, "الحالة",
+                            giveawayStatusLabel(g.optString("status")),
+                            true);
+                    detailRowInto(detailBox, "الجائزة",
+                            g.optLong("winners_count") + " فائز × "
+                                    + g.optLong("premium_days")
+                                    + " يوم Premium", true);
+                    detailRowInto(detailBox, "المشتركون",
+                            g.optBoolean("only_new_subscribers")
+                                    ? "الجدد فقط" : "كل المشتركين",
+                            true);
+                    detailRowInto(detailBox, "إظهار الفائزين",
+                            g.optBoolean("winners_are_visible", true)
+                                    ? "ظاهرون" : "مخفيون", true);
+                    String prize = g.optString("prize_description", "");
+                    if (!prize.isEmpty() && !"null".equals(prize)) {
+                        detailRowInto(detailBox, "جائزة إضافية",
+                                prize, true);
+                    }
+                    detailRowInto(detailBox, "النجوم",
+                            "الإجمالي " + g.optLong("stars_total")
+                                    + " • المحجوز الآن "
+                                    + g.optLong("stars_escrowed"), true);
+                    detailRowInto(detailBox, "البداية / النهاية",
+                            giveawayDate(g.optString("created_at"))
+                                    + " ← "
+                                    + giveawayDate(
+                                            g.optString("ends_at")),
+                            true);
+                    if (!g.isNull("drawn_at")) {
+                        detailRowInto(detailBox, "وقت السحب",
+                                giveawayDate(g.optString("drawn_at"))
+                                        + " • فائزون مسحوبون "
+                                        + g.optLong("winners_drawn"),
+                                true);
+                    }
+                    String cancelReason = g.optString(
+                            "cancel_reason", "");
+                    if (!cancelReason.isEmpty()
+                            && !"null".equals(cancelReason)) {
+                        detailRowInto(detailBox, "سبب الإلغاء",
+                                cancelReason, true);
+                    }
+                    detailRowInto(detailBox, "سحوبات هذه القناة",
+                            g.optBoolean("channel_enabled", true)
+                                    ? "مفعّلة" : "موقوفة", false);
+
+                    LinearLayout saved = root;
+                    root = actionsBox;
+                    final EditTextBoldCursor[] reason =
+                            new EditTextBoldCursor[1];
+                    if ("active".equals(g.optString("status"))) {
+                        reason[0] = field("سبب الإيقاف (اختياري)",
+                                false);
+                        row("إيقاف السحب واسترداد الحجز كاملًا",
+                                null, true, v -> confirmSummary(
+                                        "إيقاف هذا السحب",
+                                        new String[]{"القناة", "الحجز",
+                                                "الأثر"},
+                                        new String[]{chat,
+                                                g.optLong("stars_escrowed")
+                                                        + " نجمة",
+                                                "يُلغى السحب وتعود النجوم المحجوزة إلى المنشئ ويُسجَّل في التدقيق"},
+                                        "إيقاف واسترداد", true,
+                                        () -> rpc("flash_giveaway_cancel",
+                                                obj("p_giveaway",
+                                                        giveawayId,
+                                                        "p_reason",
+                                                        reason[0] == null
+                                                                ? JSONObject.NULL
+                                                                : reason[0].getText()
+                                                                        .toString()
+                                                                        .trim()),
+                                                (r2, e2) -> ui(() -> {
+                                                    toast(e2 == null
+                                                            ? "أُوقف السحب واستُرد الحجز"
+                                                            : friendlyError(e2));
+                                                    if (e2 == null) {
+                                                        giveawayDetail(
+                                                                giveawayId);
+                                                    }
+                                                }))));
+                    }
+                    boolean channelEnabled = g.optBoolean(
+                            "channel_enabled", true);
+                    row(channelEnabled
+                                    ? "إيقاف سحوبات هذه القناة"
+                                    : "تفعيل سحوبات هذه القناة",
+                            null, true, v -> confirmSummary(
+                                    channelEnabled
+                                            ? "إيقاف سحوبات القناة"
+                                            : "تفعيل سحوبات القناة",
+                                    new String[]{"القناة", "الأثر"},
+                                    new String[]{chat, channelEnabled
+                                            ? "لن يستطيع مسؤولوها بدء سحب جديد حتى التفعيل"
+                                            : "يستطيع مسؤولوها بدء السحوبات من جديد"},
+                                    channelEnabled ? "إيقاف" : "تفعيل",
+                                    channelEnabled,
+                                    () -> rpc(
+                                            "admin_giveaway_set_channel_enabled",
+                                            obj("p_chat",
+                                                    g.optString("chat_id"),
+                                                    "p_enabled",
+                                                    !channelEnabled),
+                                            (r2, e2) -> ui(() -> {
+                                                toast(e2 == null
+                                                        ? "حُفظ إعداد القناة"
+                                                        : friendlyError(e2));
+                                                if (e2 == null) {
+                                                    giveawayDetail(
+                                                            giveawayId);
+                                                }
+                                            }))));
+                    if ("completed".equals(g.optString("status"))) {
+                        row("إلغاء الجوائز غير المستبدلة (المالك فقط)",
+                                null, false, v -> confirmSummary(
+                                        "إلغاء الجوائز غير المستبدلة",
+                                        new String[]{"القناة", "الأثر"},
+                                        new String[]{chat,
+                                                "تصبح الجوائز الصادرة غير قابلة للاستبدال ويُسجَّل في التدقيق"},
+                                        "إلغاء الجوائز", true,
+                                        () -> rpc(
+                                                "admin_giveaway_revoke_prizes",
+                                                obj("p_giveaway",
+                                                        giveawayId,
+                                                        "p_reason",
+                                                        "admin_revoke"),
+                                                (r2, e2) -> ui(() -> {
+                                                    toast(e2 == null
+                                                            ? "أُلغيت الجوائز غير المستبدلة"
+                                                            : friendlyError(e2));
+                                                    if (e2 == null) {
+                                                        giveawayDetail(
+                                                                giveawayId);
+                                                    }
+                                                }))));
+                    }
+                    root = saved;
+
+                    JSONArray participants = g.optJSONArray(
+                            "participants");
+                    if (participants == null
+                            || participants.length() == 0) {
+                        TextInfoPrivacyCell empty =
+                                new TextInfoPrivacyCell(this);
+                        empty.setText("لا يوجد مشاركون بعد");
+                        addTo(participantsBox, empty);
+                    } else {
+                        for (int i = 0; i < participants.length(); i++) {
+                            JSONObject p = participants.optJSONObject(i);
+                            if (p == null) continue;
+                            String username = p.optString("username", "");
+                            String name = p.optString("display_name", "");
+                            if (name.isEmpty() || "null".equals(name)) {
+                                name = username.isEmpty()
+                                        ? "مستخدم" : "@" + username;
+                            } else if (!username.isEmpty()
+                                    && !"null".equals(username)) {
+                                name += " (@" + username + ")";
+                            }
+                            detailRowInto(participantsBox, name,
+                                    giveawayParticipantLabel(
+                                            p.optString("status"))
+                                            + " • دخل "
+                                            + giveawayDate(p.optString(
+                                                    "entered_at")),
+                                    i < participants.length() - 1);
+                        }
+                    }
+                    JSONArray prizes = g.optJSONArray("prizes");
+                    if (prizes == null || prizes.length() == 0) {
+                        TextInfoPrivacyCell empty =
+                                new TextInfoPrivacyCell(this);
+                        empty.setText("لا توجد جوائز صادرة بعد");
+                        addTo(prizesBox, empty);
+                    } else {
+                        for (int i = 0; i < prizes.length(); i++) {
+                            JSONObject p = prizes.optJSONObject(i);
+                            if (p == null) continue;
+                            String winner = p.optString(
+                                    "winner_username", "");
+                            detailRowInto(prizesBox,
+                                    winner.isEmpty()
+                                            || "null".equals(winner)
+                                            ? "فائز" : "@" + winner,
+                                    p.optLong("premium_days")
+                                            + " يوم Premium • "
+                                            + giveawayPrizeLabel(
+                                                    p.optString("status"))
+                                            + "\nتنتهي: "
+                                            + giveawayDate(p.optString(
+                                                    "expires_at"))
+                                            + (p.isNull("redeemed_at") ? ""
+                                                    : " • استُبدلت: "
+                                                            + giveawayDate(
+                                                                    p.optString(
+                                                                            "redeemed_at"))),
+                                    i < prizes.length() - 1);
+                        }
+                    }
+                    JSONArray events = g.optJSONArray("events");
+                    if (events == null || events.length() == 0) {
+                        TextInfoPrivacyCell empty =
+                                new TextInfoPrivacyCell(this);
+                        empty.setText("لا توجد أحداث تدقيق بعد");
+                        addTo(eventsBox, empty);
+                    } else {
+                        for (int i = 0; i < events.length(); i++) {
+                            JSONObject e = events.optJSONObject(i);
+                            if (e == null) continue;
+                            detailRowInto(eventsBox,
+                                    e.optString("action"),
+                                    giveawayDate(e.optString(
+                                            "created_at")),
+                                    i < events.length() - 1);
+                        }
+                    }
+                }));
+    }
+
     private void showAudit() {
         listScreen("سجل التدقيق", "admin_audit_log",
                 "select=id,action,target_type,target_id,details,created_at&order=created_at.desc&limit=50",
@@ -6421,6 +6985,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 

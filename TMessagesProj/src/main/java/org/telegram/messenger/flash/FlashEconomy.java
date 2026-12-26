@@ -89,11 +89,30 @@ public final class FlashEconomy {
             return true;
         }
         if (request instanceof TL_stars.TL_payments_getStarsGiveawayOptions) {
-            // Giveaways are not sold on our server; honest empty list.
+            // Stars-prize giveaways are not sold on our server (v1 is
+            // Premium prizes only); honest empty list.
             org.telegram.tgnet.Vector<TL_stars.TL_starsGiveawayWinnersOption> empty =
                     new org.telegram.tgnet.Vector<>(
                             TL_stars.TL_starsGiveawayWinnersOption::TLdeserialize);
             FlashBridge.ok(cb, empty);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_payments_getGiveawayInfo) {
+            giveawayInfo((TLRPC.TL_payments_getGiveawayInfo) request, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_payments_checkGiftCode) {
+            checkGiftCode(((TLRPC.TL_payments_checkGiftCode) request).slug, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_payments_applyGiftCode) {
+            applyGiftCode(((TLRPC.TL_payments_applyGiftCode) request).slug, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_payments_launchPrepaidGiveaway) {
+            // Prepaid giveaways have no server model in v1: honest
+            // refusal, never a fake launch.
+            FlashBridge.err(cb, 400, "GIVEAWAY_PREPAID_UNAVAILABLE");
             return true;
         }
         if (request instanceof TLRPC.TL_payments_getPaymentForm) {
@@ -247,25 +266,7 @@ public final class FlashEconomy {
             return true;
         }
         if (request instanceof TLRPC.TL_payments_getPremiumGiftCodeOptions) {
-            paymentPlans("premium", (configured, provider, plans) -> {
-                org.telegram.tgnet.Vector<TLRPC.TL_premiumGiftOption> options =
-                        new org.telegram.tgnet.Vector<>(
-                                TLRPC.TL_premiumGiftOption::TLdeserialize);
-                if (configured) {
-                    for (int i = 0; i < plans.length(); i++) {
-                        JSONObject plan = plans.optJSONObject(i);
-                        if (plan == null) continue;
-                        TLRPC.TL_premiumGiftOption option =
-                                new TLRPC.TL_premiumGiftOption();
-                        option.months = Math.max(1, Math.round(
-                                plan.optInt("premium_days", 30) / 30f));
-                        option.currency = plan.optString("currency", "EGP");
-                        option.amount = plan.optLong("amount_minor", 0);
-                        options.objects.add(option);
-                    }
-                }
-                FlashBridge.ok(cb, options);
-            });
+            premiumGiftCodeOptions(cb);
             return true;
         }
         return false;
@@ -2560,6 +2561,21 @@ public final class FlashEconomy {
      */
     private static void paymentForm(TLRPC.TL_payments_getPaymentForm req,
                                     RequestDelegate cb) {
+        TLRPC.TL_inputStorePaymentPremiumGiveaway giveaway =
+                giveawayPurpose(req.invoice);
+        if (giveaway != null) {
+            giveawayPaymentForm(
+                    (TLRPC.TL_inputInvoicePremiumGiftCode) req.invoice,
+                    giveaway, cb);
+            return;
+        }
+        if (req.invoice instanceof TLRPC.TL_inputInvoiceStars
+                && ((TLRPC.TL_inputInvoiceStars) req.invoice).purpose
+                        instanceof TLRPC.TL_inputStorePaymentStarsGiveaway) {
+            // Stars-prize giveaways deferred (Premium only in v1).
+            FlashBridge.err(cb, 403, "PAYMENT_NOT_CONFIGURED");
+            return;
+        }
         if (req.invoice instanceof TLRPC.TL_inputInvoiceStarGift) {
             starGiftPaymentForm(
                     (TLRPC.TL_inputInvoiceStarGift) req.invoice, cb);
@@ -3408,5 +3424,495 @@ public final class FlashEconomy {
     static void realtimeCall(JSONObject record) {
         FlashCalls.realtimeCall(record);
     }
-}
 
+    // ---------- Channel Giveaways (original channel-tools screens) ----------
+    // Premium prizes only, single channel, prepaid from the channel
+    // admin's internal Stars balance. Stars prizes / additional
+    // channels / countries / prepaid giveaways are not faked: the
+    // original rows are hidden by app config and any such payload is
+    // refused honestly below.
+
+    private static String giveawayError(String msg) {
+        String m = msg == null ? "" : msg;
+        if (m.contains("insufficient_stars")) return "BALANCE_TOO_LOW";
+        if (m.contains("giveaways_disabled")) return "GIVEAWAY_DISABLED";
+        if (m.contains("channel_admin_only")) return "CHAT_ADMIN_REQUIRED";
+        if (m.contains("bad_winners_count") || m.contains("bad_end_time")
+                || m.contains("bad_premium_plan")
+                || m.contains("channel_not_found")) {
+            return "GIVEAWAY_BAD_PARAMS";
+        }
+        if (m.contains("account_banned")) return "USER_BANNED";
+        if (m.contains("economy_frozen") || m.contains("account_frozen")) {
+            return "ECONOMY_FROZEN";
+        }
+        if (m.contains("prize_expired")) return "GIFT_CODE_EXPIRED";
+        if (m.contains("prize_not_redeemable")
+                || m.contains("prize_not_found")) {
+            return "GIFT_CODE_INVALID";
+        }
+        if (m.contains("giveaway_closed") || m.contains("giveaway_not_active")
+                || m.contains("giveaway_not_due")) {
+            return "GIVEAWAY_CLOSED";
+        }
+        if (m.contains("giveaway_not_found")) return "GIVEAWAY_NOT_FOUND";
+        return "GIVEAWAY_FAILED";
+    }
+
+    /** Premium plan (days -> Stars) from server app_config. */
+    private interface PremiumPlansCallback {
+        void run(JSONArray plans, JSONObject extra);
+    }
+
+    private static void premiumPlans(PremiumPlansCallback callback) {
+        FlashBridge.client().select("app_config",
+                "select=key,value&key=in.(premium_plans,extra_features)",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONArray plans = new JSONArray();
+                        JSONObject extra = new JSONObject();
+                        for (int i = 0; i < rows.length(); i++) {
+                            JSONObject row = rows.optJSONObject(i);
+                            if (row == null) continue;
+                            if ("premium_plans".equals(row.optString("key"))) {
+                                JSONArray v = row.optJSONArray("value");
+                                if (v != null) plans = v;
+                            } else if ("extra_features".equals(
+                                    row.optString("key"))) {
+                                JSONObject v = row.optJSONObject("value");
+                                if (v != null) extra = v;
+                            }
+                        }
+                        callback.run(plans, extra);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        callback.run(new JSONArray(), new JSONObject());
+                    }
+                });
+    }
+
+    private static long premiumPlanStars(JSONArray plans, int days) {
+        for (int i = 0; i < plans.length(); i++) {
+            JSONObject plan = plans.optJSONObject(i);
+            if (plan != null && plan.optInt("days", 0) == days) {
+                return plan.optLong("stars", 0);
+            }
+        }
+        return 0;
+    }
+
+    private static int premiumDaysForMonths(JSONArray plans, int months) {
+        for (int i = 0; i < plans.length(); i++) {
+            JSONObject plan = plans.optJSONObject(i);
+            if (plan == null) continue;
+            int days = plan.optInt("days", 0);
+            if (days > 0 && Math.max(1, Math.round(days / 30f)) == months) {
+                return days;
+            }
+        }
+        return 0;
+    }
+
+    /** Original gift-code options, priced in internal Stars (XTR). */
+    private static void premiumGiftCodeOptions(RequestDelegate cb) {
+        premiumPlans((plans, extra) -> {
+            org.telegram.tgnet.Vector<TLRPC.TL_premiumGiftCodeOption> options =
+                    new org.telegram.tgnet.Vector<>(
+                            TLRPC.TL_premiumGiftCodeOption::TLdeserialize);
+            if (extra.optBoolean("giveaways_enabled", false)) {
+                int cap = extra.optInt("giveaway_max_winners", 100);
+                int[] users = {1, 3, 5, 7, 10, 25, 50, 100};
+                for (int count : users) {
+                    if (count > cap && count != 100) continue;
+                    for (int i = 0; i < plans.length(); i++) {
+                        JSONObject plan = plans.optJSONObject(i);
+                        if (plan == null) continue;
+                        int days = plan.optInt("days", 0);
+                        long stars = plan.optLong("stars", 0);
+                        if (days <= 0 || stars <= 0) continue;
+                        TLRPC.TL_premiumGiftCodeOption option =
+                                new TLRPC.TL_premiumGiftCodeOption();
+                        option.users = count;
+                        option.months = Math.max(1, Math.round(days / 30f));
+                        option.currency = "XTR";
+                        option.amount = stars * count;
+                        options.objects.add(option);
+                    }
+                }
+            }
+            FlashBridge.ok(cb, options);
+        });
+    }
+
+    private static TLRPC.TL_inputStorePaymentPremiumGiveaway giveawayPurpose(
+            TLRPC.InputInvoice invoice) {
+        if (invoice instanceof TLRPC.TL_inputInvoicePremiumGiftCode
+                && ((TLRPC.TL_inputInvoicePremiumGiftCode) invoice).purpose
+                        instanceof TLRPC.TL_inputStorePaymentPremiumGiveaway) {
+            return (TLRPC.TL_inputStorePaymentPremiumGiveaway)
+                    ((TLRPC.TL_inputInvoicePremiumGiftCode) invoice).purpose;
+        }
+        return null;
+    }
+
+    /**
+     * Original PaymentFormActivity confirmation for a giveaway: the
+     * form is priced in Stars from the server plan; confirming it
+     * (native_provider flash_stars_giveaway) calls createGiveaway.
+     */
+    private static void giveawayPaymentForm(
+            TLRPC.TL_inputInvoicePremiumGiftCode invoice,
+            TLRPC.TL_inputStorePaymentPremiumGiveaway purpose,
+            RequestDelegate cb) {
+        if ((purpose.additional_peers != null
+                    && !purpose.additional_peers.isEmpty())
+                || (purpose.countries_iso2 != null
+                    && !purpose.countries_iso2.isEmpty())) {
+            FlashBridge.err(cb, 400, "GIVEAWAY_BAD_PARAMS");
+            return;
+        }
+        int winners = invoice.option == null ? 0 : invoice.option.users;
+        int months = invoice.option == null ? 0 : invoice.option.months;
+        premiumPlans((plans, extra) -> {
+            if (!extra.optBoolean("giveaways_enabled", false)) {
+                FlashBridge.err(cb, 403, "GIVEAWAY_DISABLED");
+                return;
+            }
+            int days = premiumDaysForMonths(plans, months);
+            long perSlot = premiumPlanStars(plans, days);
+            if (winners < 1 || days <= 0 || perSlot <= 0) {
+                FlashBridge.err(cb, 400, "GIVEAWAY_BAD_PARAMS");
+                return;
+            }
+            TLRPC.TL_payments_paymentForm form =
+                    new TLRPC.TL_payments_paymentForm();
+            form.form_id = newFormId();
+            form.title = "سحب Premium في القناة";
+            form.description = "سيُحجز " + (perSlot * winners)
+                    + " نجمة من رصيدك الداخلي مقدمًا: " + winners
+                    + " فائز × " + months + " شهر Premium. "
+                    + "تُسترد الجوائز غير المستخدمة بعد السحب.";
+            form.native_provider = "flash_stars_giveaway";
+            form.invoice = new TLRPC.TL_invoice();
+            form.invoice.currency = "XTR";
+            TLRPC.TL_labeledPrice price = new TLRPC.TL_labeledPrice();
+            price.label = "Premium giveaway";
+            price.amount = perSlot * winners;
+            form.invoice.prices.add(price);
+            FlashBridge.ok(cb, form);
+        });
+    }
+
+    public interface GiveawayCreateCallback {
+        void run(String error);
+    }
+
+    /** Confirm step from the original payment form (Stars escrow). */
+    public static void createGiveaway(TLRPC.InputInvoice invoice,
+                                      GiveawayCreateCallback callback) {
+        TLRPC.TL_inputStorePaymentPremiumGiveaway purpose =
+                giveawayPurpose(invoice);
+        TLRPC.TL_inputInvoicePremiumGiftCode giftCode =
+                invoice instanceof TLRPC.TL_inputInvoicePremiumGiftCode
+                        ? (TLRPC.TL_inputInvoicePremiumGiftCode) invoice
+                        : null;
+        if (purpose == null || giftCode == null || giftCode.option == null) {
+            callback.run("GIVEAWAY_BAD_PARAMS");
+            return;
+        }
+        if ((purpose.additional_peers != null
+                    && !purpose.additional_peers.isEmpty())
+                || (purpose.countries_iso2 != null
+                    && !purpose.countries_iso2.isEmpty())) {
+            callback.run("GIVEAWAY_BAD_PARAMS");
+            return;
+        }
+        String chatUuid = purpose.boost_peer == null ? null
+                : FlashBridge.uuidForLong(
+                        purpose.boost_peer instanceof TLRPC.TL_inputPeerChannel
+                                ? ((TLRPC.TL_inputPeerChannel)
+                                        purpose.boost_peer).channel_id
+                                : purpose.boost_peer instanceof
+                                        TLRPC.TL_inputPeerChat
+                                        ? ((TLRPC.TL_inputPeerChat)
+                                                purpose.boost_peer).chat_id
+                                        : 0);
+        if (chatUuid == null) {
+            callback.run("PEER_ID_INVALID");
+            return;
+        }
+        premiumPlans((plans, extra) -> {
+            int days = premiumDaysForMonths(plans, giftCode.option.months);
+            if (days <= 0) {
+                callback.run("GIVEAWAY_BAD_PARAMS");
+                return;
+            }
+            try {
+                JSONObject args = new JSONObject()
+                        .put("p_chat", chatUuid)
+                        .put("p_winners", giftCode.option.users)
+                        .put("p_premium_days", days)
+                        .put("p_ends_at", java.time.Instant.ofEpochSecond(
+                                purpose.until_date).toString())
+                        .put("p_only_new_subscribers",
+                                purpose.only_new_subscribers)
+                        .put("p_idempotency_key",
+                                "giveaway:" + purpose.random_id)
+                        .put("p_winners_are_visible",
+                                purpose.winners_are_visible)
+                        .put("p_prize_description",
+                                purpose.prize_description == null
+                                        ? JSONObject.NULL
+                                        : purpose.prize_description);
+                FlashBridge.client().rpc("flash_giveaway_create", args,
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                FlashBridge.loadDialogs(null);
+                                callback.run(null);
+                            }
+                            @Override public void onError(int code, String msg) {
+                                callback.run(giveawayError(msg));
+                            }
+                        });
+            } catch (Exception e) {
+                callback.run("GIVEAWAY_FAILED");
+            }
+        });
+    }
+
+    private static JSONObject rpcObject(JSONArray rows) {
+        if (rows == null || rows.length() == 0) return null;
+        JSONObject first = rows.optJSONObject(0);
+        if (first == null) return null;
+        if (first.has("id") || first.has("status")
+                || first.has("giveaway_id") || first.has("prize_id")) {
+            return first;
+        }
+        java.util.Iterator<String> keys = first.keys();
+        while (keys.hasNext()) {
+            JSONObject inner = first.optJSONObject(keys.next());
+            if (inner != null) return inner;
+        }
+        return first;
+    }
+
+    private static void giveawayInfo(
+            TLRPC.TL_payments_getGiveawayInfo req, RequestDelegate cb) {
+        String chatUuid = req.peer == null ? null
+                : FlashBridge.uuidForLong(
+                        req.peer instanceof TLRPC.TL_inputPeerChannel
+                                ? ((TLRPC.TL_inputPeerChannel) req.peer).channel_id
+                                : req.peer instanceof TLRPC.TL_inputPeerChat
+                                        ? ((TLRPC.TL_inputPeerChat) req.peer).chat_id
+                                        : 0);
+        String messageUuid = FlashBridge.uuidForInt(req.msg_id);
+        if (chatUuid == null || messageUuid == null) {
+            FlashBridge.err(cb, 400, "GIVEAWAY_NOT_FOUND");
+            return;
+        }
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_chat", chatUuid)
+                    .put("p_message", messageUuid);
+            FlashBridge.client().rpc("flash_giveaway_info_for_message", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject info = rpcObject(rows);
+                            if (info == null) {
+                                FlashBridge.err(cb, 400, "GIVEAWAY_NOT_FOUND");
+                                return;
+                            }
+                            String status = info.optString("status", "");
+                            long endsAt = FlashBridge.epochSeconds(
+                                    info.optString("ends_at", null));
+                            boolean due = "active".equals(status)
+                                    && endsAt > 0
+                                    && endsAt <= System.currentTimeMillis() / 1000;
+                            if (due) {
+                                // Lazy draw, then re-read the results.
+                                drawThenInfo(info.optString("id"), args, cb);
+                            } else if ("active".equals(status)
+                                    && info.optBoolean("is_subscribed")
+                                    && info.isNull("my_status")) {
+                                enterThenInfo(info.optString("id"), args, cb);
+                            } else {
+                                FlashBridge.ok(cb, buildGiveawayInfo(info));
+                            }
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 400, giveawayError(msg));
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "GIVEAWAY_FAILED");
+        }
+    }
+
+    private static void drawThenInfo(String giveawayId, JSONObject args,
+                                     RequestDelegate cb) {
+        try {
+            FlashBridge.client().rpc("flash_giveaway_draw",
+                    new JSONObject().put("p_giveaway", giveawayId),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            FlashBridge.loadDialogs(null);
+                            reReadGiveawayInfo(args, cb);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            reReadGiveawayInfo(args, cb);
+                        }
+                    });
+        } catch (Exception e) {
+            reReadGiveawayInfo(args, cb);
+        }
+    }
+
+    private static void enterThenInfo(String giveawayId, JSONObject args,
+                                      RequestDelegate cb) {
+        try {
+            FlashBridge.client().rpc("flash_giveaway_enter",
+                    new JSONObject().put("p_giveaway", giveawayId),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            reReadGiveawayInfo(args, cb);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            reReadGiveawayInfo(args, cb);
+                        }
+                    });
+        } catch (Exception e) {
+            reReadGiveawayInfo(args, cb);
+        }
+    }
+
+    private static void reReadGiveawayInfo(JSONObject args,
+                                           RequestDelegate cb) {
+        FlashBridge.client().rpc("flash_giveaway_info_for_message", args,
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject info = rpcObject(rows);
+                        if (info == null) {
+                            FlashBridge.err(cb, 400, "GIVEAWAY_NOT_FOUND");
+                        } else {
+                            FlashBridge.ok(cb, buildGiveawayInfo(info));
+                        }
+                    }
+                    @Override public void onError(int code, String msg) {
+                        FlashBridge.err(cb, 400, giveawayError(msg));
+                    }
+                });
+    }
+
+    private static TLObject buildGiveawayInfo(JSONObject info) {
+        String status = info.optString("status", "");
+        int start = (int) FlashBridge.epochSeconds(
+                info.optString("created_at", null));
+        if ("active".equals(status)) {
+            TLRPC.TL_payments_giveawayInfo result =
+                    new TLRPC.TL_payments_giveawayInfo();
+            result.start_date = start;
+            String myStatus = info.isNull("my_status") ? null
+                    : info.optString("my_status", null);
+            result.participating = "entered".equals(myStatus);
+            if (!result.participating
+                    && info.optBoolean("only_new_subscribers")
+                    && info.optBoolean("is_subscribed")) {
+                long joined = FlashBridge.epochSeconds(
+                        info.optString("my_joined_channel_at", null));
+                if (joined > 0 && joined < start) {
+                    result.joined_too_early_date = (int) joined;
+                }
+            }
+            return result;
+        }
+        TLRPC.TL_payments_giveawayInfoResults result =
+                new TLRPC.TL_payments_giveawayInfoResults();
+        result.start_date = start;
+        long finish = FlashBridge.epochSeconds(
+                info.optString("drawn_at", null));
+        if (finish <= 0) {
+            finish = FlashBridge.epochSeconds(
+                    info.optString("ends_at", null));
+        }
+        result.finish_date = (int) finish;
+        result.winners_count = info.optInt("winners_drawn", 0);
+        result.activated_count = info.optInt("activated_count", 0);
+        result.refunded = info.optBoolean("refunded", false)
+                || "cancelled".equals(status);
+        JSONObject prize = info.optJSONObject("my_prize");
+        result.winner = prize != null;
+        if (prize != null) {
+            result.gift_code_slug = prize.optString("prize_id", null);
+        }
+        return result;
+    }
+
+    private static void checkGiftCode(String slug, RequestDelegate cb) {
+        if (slug == null || slug.isEmpty()) {
+            FlashBridge.err(cb, 400, "GIFT_CODE_INVALID");
+            return;
+        }
+        try {
+            FlashBridge.client().rpc("flash_giveaway_prize_by_slug",
+                    new JSONObject().put("p_prize", slug),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject prize = rpcObject(rows);
+                            if (prize == null
+                                    || !prize.optBoolean("mine")) {
+                                FlashBridge.err(cb, 400, "GIFT_CODE_INVALID");
+                                return;
+                            }
+                            TLRPC.TL_payments_checkedGiftCode result =
+                                    new TLRPC.TL_payments_checkedGiftCode();
+                            result.via_giveaway = true;
+                            result.days = prize.optInt("premium_days", 0);
+                            result.months = Math.max(1,
+                                    Math.round(result.days / 30f));
+                            result.date = (int) FlashBridge.epochSeconds(
+                                    prize.optString("issued_at", null));
+                            result.used_date = (int) FlashBridge.epochSeconds(
+                                    prize.optString("redeemed_at", null));
+                            FlashBridge.ok(cb, result);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 400, giveawayError(msg));
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 400, "GIFT_CODE_INVALID");
+        }
+    }
+
+    private static void applyGiftCode(String slug, RequestDelegate cb) {
+        if (slug == null || slug.isEmpty()) {
+            FlashBridge.err(cb, 400, "GIFT_CODE_INVALID");
+            return;
+        }
+        try {
+            FlashBridge.client().rpc("flash_giveaway_redeem_prize",
+                    new JSONObject().put("p_prize", slug),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject result = rpcObject(rows);
+                            if (result != null
+                                    && !result.optBoolean("ok", true)) {
+                                FlashBridge.err(cb, 400, "expired".equals(
+                                        result.optString("status"))
+                                        ? "GIFT_CODE_EXPIRED"
+                                        : "GIFT_CODE_INVALID");
+                                return;
+                            }
+                            FlashBridge.loadDialogs(null);
+                            FlashBridge.ok(cb, new TLRPC.TL_updates());
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 400, giveawayError(msg));
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 400, "GIFT_CODE_INVALID");
+        }
+    }
+
+}
