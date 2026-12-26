@@ -3753,7 +3753,7 @@ public final class FlashBridge {
                     // Original Welcome Message template send: store
                     // the template, do not post it to the channel.
                     welcomeSet(req.peer, req.message, cb);
-                    return;
+                    return true;
                 }
                 sendMessageFull(req.peer, req.message, req.reply_to, req.entities,
                         req.silent, req.schedule_date, req.random_id,
