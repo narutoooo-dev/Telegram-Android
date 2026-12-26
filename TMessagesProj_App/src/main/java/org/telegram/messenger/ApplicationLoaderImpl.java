@@ -20,6 +20,15 @@ public class ApplicationLoaderImpl extends ApplicationLoader {
     // original update sheet and drawer banner (upstream wires them
     // only in the standalone module) must exist here too; without
     // them a non-forced update never showed any sheet in Release.
+    // Flash X Release is distributed outside Google Play: it is a
+    // standalone build for update purposes. Without this,
+    // LaunchActivity.checkAppUpdate returned immediately and the
+    // Admin-published update never appeared in Release.
+    @Override
+    protected boolean isStandalone() {
+        return true;
+    }
+
     @Override
     public boolean showUpdateAppPopup(Context context,
                                       TLRPC.TL_help_appUpdate update,
