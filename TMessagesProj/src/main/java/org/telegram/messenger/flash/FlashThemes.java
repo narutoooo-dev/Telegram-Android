@@ -2227,7 +2227,39 @@ final class FlashThemes {
                                                 "document_id", 0)))
                                 .put("emoji_status_until",
                                         until > 0 ? until : JSONObject.NULL);
-                        writeRow(table, id, patch, done, cb);
+                        writeRow(table, id, patch, () -> {
+                            // Wear: the worn gift must float around
+                            // the profile photo (pinned first on the
+                            // server), not only set emoji status.
+                            if ("profiles".equals(table)) {
+                                String own = FlashBridge
+                                        .uuidForLong(collectibleId);
+                                if (own != null) {
+                                    try {
+                                        FlashBridge.client().rpc(
+                                                "flash_wear_gift",
+                                                new JSONObject().put(
+                                                        "p_ownership",
+                                                        own),
+                                                new FlashSupabaseClient
+                                                        .Callback<JSONArray>() {
+                                                    @Override public void
+                                                            onSuccess(
+                                                            JSONArray r) {
+                                                        FlashBridge
+                                                                .loadDialogs(
+                                                                        null);
+                                                    }
+                                                    @Override public void
+                                                            onError(int c,
+                                                                    String m) {
+                                                    }
+                                                });
+                                    } catch (Exception ignored) {}
+                                }
+                            }
+                            done.run();
+                        }, cb);
                     } catch (Exception e) {
                         done.run();
                     }
@@ -2249,6 +2281,22 @@ final class FlashThemes {
                     .put("emoji_status_until",
                             chosen != 0 && until > 0 ? until : JSONObject.NULL);
             writeRow(table, id, patch, () -> {
+                if (chosen == 0 && "profiles".equals(table)) {
+                    // Take Off: unpin the worn gift immediately.
+                    try {
+                        FlashBridge.client().rpc("flash_unwear_gift",
+                                new JSONObject(),
+                                new FlashSupabaseClient
+                                        .Callback<JSONArray>() {
+                                    @Override public void onSuccess(
+                                            JSONArray r) {
+                                        FlashBridge.loadDialogs(null);
+                                    }
+                                    @Override public void onError(
+                                            int c, String m) {}
+                                });
+                    } catch (Exception ignored) {}
+                }
                 if (chosen == 0 || !"profiles".equals(table)) {
                     done.run();
                     return;
