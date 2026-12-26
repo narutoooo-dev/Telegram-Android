@@ -117,6 +117,8 @@ public final class FlashAuth {
     }
 
     public void signOut() {
+        final String uid = client.getUserId();
+        final String access = client.getAccessToken();
         try { FlashPush.unregisterCurrent(); } catch (Exception ignored) {}
         // scope=local: end THIS app's session only. The default global
         // scope revoked every session of the account, including Flash
@@ -124,8 +126,12 @@ public final class FlashAuth {
         client.request("POST", FlashServerConfig.AUTH_URL + "/logout?scope=local",
                 new JSONObject(), true,
                 new FlashSupabaseClient.Callback<JSONObject>() {
-                    @Override public void onSuccess(JSONObject r) { client.clearSession(); }
-                    @Override public void onError(int c, String m) { client.clearSession(); }
+                    @Override public void onSuccess(JSONObject r) {
+                        client.clearSessionIfMatches(uid, access);
+                    }
+                    @Override public void onError(int c, String m) {
+                        client.clearSessionIfMatches(uid, access);
+                    }
                 });
     }
 }

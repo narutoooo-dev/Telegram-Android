@@ -39,8 +39,8 @@ final class FlashCommunities {
             ConcurrentHashMap.newKeySet();
     private static final Map<String, String> linkedByPeer =
             new ConcurrentHashMap<>();
-    private static volatile long lastRefreshAt;
-    private static volatile boolean refreshing;
+    private static final long[] lastRefreshAt = new long[4];
+    private static final boolean[] refreshing = new boolean[4];
 
     static boolean isCommunityId(String chatUuid) {
         return chatUuid != null && communityIds.contains(chatUuid);
@@ -867,15 +867,15 @@ final class FlashCommunities {
      */
     static void refresh(boolean force) {
         long now = System.currentTimeMillis();
-        if (!force && now - lastRefreshAt < 15000) return;
-        if (refreshing || !FlashBridge.client().isLoggedIn()) return;
-        refreshing = true;
-        lastRefreshAt = now;
+        if (!force && now - lastRefreshAt[FlashBridge.currentAccount()] < 15000) return;
+        if (refreshing[FlashBridge.currentAccount()] || !FlashBridge.client().isLoggedIn()) return;
+        refreshing[FlashBridge.currentAccount()] = true;
+        lastRefreshAt[FlashBridge.currentAccount()] = now;
         try {
             FlashBridge.client().rpc("community_state", new JSONObject(),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
-                            refreshing = false;
+                            refreshing[FlashBridge.currentAccount()] = false;
                             JSONObject json = rows.length() > 0
                                     ? rows.optJSONObject(0) : null;
                             if (json == null) return;
@@ -904,13 +904,13 @@ final class FlashCommunities {
                             }
                         }
                         @Override public void onError(int code, String msg) {
-                            refreshing = false;
+                            refreshing[FlashBridge.currentAccount()] = false;
                             // Pre-v45 server: communities simply do not
                             // exist yet; dialogs keep working.
                         }
                     });
         } catch (Exception e) {
-            refreshing = false;
+            refreshing[FlashBridge.currentAccount()] = false;
         }
     }
 

@@ -613,6 +613,10 @@ public final class FlashPush {
                 for (int a = 0; a < FlashSupabaseClient.MAX_ACCOUNTS; a++) {
                     FlashSupabaseClient client = FlashSupabaseClient.get(
                             ApplicationLoader.applicationContext, a);
+                    // Partial store read at cold start must not make
+                    // a signed-in account look absent (push dropped
+                    // or painted into the selected account).
+                    client.reloadStoredSessionIfNeeded();
                     if (recipientId.equals(client.getUserId())) return a;
                 }
                 return -1;

@@ -14383,6 +14383,14 @@ public class MessagesController extends BaseController implements NotificationCe
             }));
         } else {
             getConnectionsManager().cleanup(type == 2);
+            // Flash X: local logout / delete-from-device / session
+            // revoke ends THIS account's Flash session, socket and
+            // push row only; other accounts stay signed in and the
+            // server account is never deleted here.
+            try {
+                org.telegram.messenger.flash.FlashBridge
+                        .onLocalLogout(currentAccount);
+            } catch (Throwable ignored) {}
         }
         getUserConfig().clearConfig();
         FeedReports.loggedOut(currentAccount);

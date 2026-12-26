@@ -483,6 +483,18 @@ public final class FlashSupabaseClient {
         }
     }
 
+    /** Clear only if the stored session is still the one the
+     *  caller meant to end (logout race: a fresh login into the
+     *  same slot must never be wiped by the previous logout's
+     *  late callback). */
+    public synchronized void clearSessionIfMatches(String uid,
+                                                   String access) {
+        if (uid != null && uid.equals(userId)
+                && access != null && access.equals(accessToken)) {
+            clearSession();
+        }
+    }
+
     public synchronized void clearSession() {
         store.acquireProcessLock();
         try {

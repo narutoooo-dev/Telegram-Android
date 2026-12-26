@@ -535,11 +535,13 @@ public final class FlashEconomy {
         }
         synchronized (FlashEconomy.class) {
             if (starGiftsInFlight) {
-                starGiftsWaiters.add(new Object[]{clientHash, cb});
+                starGiftsWaiters.add(new Object[]{clientHash, cb,
+                        FlashBridge.currentAccount()});
                 return;
             }
             starGiftsInFlight = true;
-            starGiftsWaiters.add(new Object[]{clientHash, cb});
+            starGiftsWaiters.add(new Object[]{clientHash, cb,
+                    FlashBridge.currentAccount()});
         }
         final JSONArray[] rowsHolder = new JSONArray[1];
         final JSONArray[] lotsHolder = new JSONArray[1];
@@ -563,16 +565,23 @@ public final class FlashEconomy {
             for (Object[] waiter : waiters) {
                 int hash = (Integer) waiter[0];
                 RequestDelegate waiterCb = (RequestDelegate) waiter[1];
-                if (rowsHolder[0] == null) {
-                    TL_stars.TL_starGifts res = new TL_stars.TL_starGifts();
-                    res.hash = 1;
-                    FlashBridge.ok(waiterCb, res);
-                } else {
-                    buildStarGifts(rowsHolder[0],
-                            lotsHolder[0] == null
-                                    ? new JSONArray() : lotsHolder[0],
-                            hash, waiterCb);
-                }
+                int waiterAccount = waiter.length > 2
+                        ? (Integer) waiter[2]
+                        : FlashBridge.currentAccount();
+                // Deliver as the waiter's account, not the fetcher's.
+                FlashSupabaseClient.withAccount(waiterAccount, () -> {
+                    if (rowsHolder[0] == null) {
+                        TL_stars.TL_starGifts res =
+                                new TL_stars.TL_starGifts();
+                        res.hash = 1;
+                        FlashBridge.ok(waiterCb, res);
+                    } else {
+                        buildStarGifts(rowsHolder[0],
+                                lotsHolder[0] == null
+                                        ? new JSONArray() : lotsHolder[0],
+                                hash, waiterCb);
+                    }
+                });
             }
         };
         FlashBridge.client().select("gifts_catalog",
@@ -2769,7 +2778,9 @@ public final class FlashEconomy {
             submit.run();
             return;
         }
-        new Thread(() -> {
+        final int proofAccount = FlashBridge.currentAccount();
+        new Thread(() -> FlashSupabaseClient.withAccount(
+                proofAccount, () -> {
             try {
                 String mime = context.getContentResolver()
                         .getType(proofUri);
@@ -2799,7 +2810,7 @@ public final class FlashEconomy {
             } catch (Exception e) {
                 callback.onDone("proof_upload_failed");
             }
-        }).start();
+        })).start();
     }
 
     private static void submitManualProofRpc(String orderId, String txnId,
@@ -3239,10 +3250,19 @@ public final class FlashEconomy {
                                     && row.optBoolean("pending", false);
                             if ((results == null || results.length() == 0)
                                     && pending && attempt < 6) {
+                                final int inlineAccount =
+                                        FlashBridge.currentAccount();
                                 new android.os.Handler(
                                         android.os.Looper.getMainLooper())
-                                        .postDelayed(() -> pollInlineResults(
-                                                qid, attempt + 1, cb), 700);
+                                        .postDelayed(() ->
+                                                FlashSupabaseClient
+                                                        .withAccount(
+                                                                inlineAccount,
+                                                                () -> pollInlineResults(
+                                                                        qid,
+                                                                        attempt + 1,
+                                                                        cb)),
+                                                700);
                                 return;
                             }
                             TLRPC.TL_messages_botResults res =

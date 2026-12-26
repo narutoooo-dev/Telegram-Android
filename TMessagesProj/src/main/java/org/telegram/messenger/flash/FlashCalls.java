@@ -58,7 +58,7 @@ final class FlashCalls {
 
     private static final ConcurrentHashMap<String, State> BY_PEER =
             new ConcurrentHashMap<>();
-    private static volatile JSONObject cachedConfig;
+    private static final JSONObject[] cachedConfig = new JSONObject[4];
 
     // ---------- config / connections ----------
 
@@ -70,12 +70,14 @@ final class FlashCalls {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject cfg = rows.length() > 0
                                 ? rows.optJSONObject(0) : null;
-                        if (cfg != null) cachedConfig = cfg;
+                        if (cfg != null) cachedConfig[FlashBridge.currentAccount()] = cfg;
                         cb.onConfig(cfg != null ? cfg : defaultConfig());
                     }
                     @Override public void onError(int code, String msg) {
-                        cb.onConfig(cachedConfig != null
-                                ? cachedConfig : defaultConfig());
+                        JSONObject cached =
+                                cachedConfig[FlashBridge.currentAccount()];
+                        cb.onConfig(cached != null
+                                ? cached : defaultConfig());
                     }
                 });
     }
@@ -242,14 +244,14 @@ final class FlashCalls {
     }
 
     private static State stateFor(String peerUuid, long peerLong) {
-        State state = BY_PEER.get(peerUuid);
+        State state = BY_PEER.get(FlashBridge.currentAccount() + ":" + peerUuid);
         if (state == null) {
             state = new State();
             state.callId = UUID.randomUUID().toString();
             state.peerUuid = peerUuid;
             state.peerLong = peerLong;
             state.startedAtMs = System.currentTimeMillis();
-            BY_PEER.put(peerUuid, state);
+            BY_PEER.put(FlashBridge.currentAccount() + ":" + peerUuid, state);
         }
         return state;
     }
@@ -528,7 +530,7 @@ final class FlashCalls {
                     enqueuePush(state, "call_cancelled");
                 }
             } catch (Exception ignored) {}
-            BY_PEER.remove(toUser);
+            BY_PEER.remove(FlashBridge.currentAccount() + ":" + toUser);
         }
         TL_phone.TL_phone_phoneCall res = new TL_phone.TL_phone_phoneCall();
         TL_phone.TL_phoneCallDiscarded discarded =
@@ -579,8 +581,13 @@ final class FlashCalls {
         switch (kind) {
             case "request": {
                 // Busy: already in a call with someone else.
-                for (State other : BY_PEER.values()) {
-                    if (!other.peerUuid.equals(from) && other.accepted) {
+                for (java.util.Map.Entry<String, State> entry
+                        : BY_PEER.entrySet()) {
+                    State other = entry.getValue();
+                    if (entry.getKey().startsWith(
+                                    FlashBridge.currentAccount() + ":")
+                            && !other.peerUuid.equals(from)
+                            && other.accepted) {
                         try {
                             insertSignal(state, "busy",
                                     new JSONObject().put("reason", "busy"),
@@ -669,7 +676,7 @@ final class FlashCalls {
                         ? "busy" : payload.optString("reason", "hangup"));
                 discarded.duration = payload.optInt("duration", 0);
                 pushPhoneCall(discarded);
-                BY_PEER.remove(from);
+                BY_PEER.remove(FlashBridge.currentAccount() + ":" + from);
                 break;
             }
             default:

@@ -839,7 +839,9 @@ public final class FlashSecret {
             if (peerUser != null) dialogs.users.add(peerUser);
             MessagesStorage.getInstance(FlashBridge.currentAccount())
                     .putDialogs(dialogs, 0);
-            AndroidUtilities.runOnUIThread(() -> {
+            final int secretAccount = FlashBridge.currentAccount();
+            AndroidUtilities.runOnUIThread(() ->
+                    FlashSupabaseClient.withAccount(secretAccount, () -> {
                 try {
                     if (controller.dialogs_dict.get(dialogId) == null) {
                         controller.dialogs_dict.put(dialogId, dialog);
@@ -862,7 +864,7 @@ public final class FlashSecret {
                     }
                     FileLog.e(e);
                 }
-            });
+            }));
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);

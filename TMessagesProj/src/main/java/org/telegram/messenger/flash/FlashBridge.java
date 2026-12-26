@@ -212,7 +212,45 @@ public final class FlashBridge {
         }
         FlashSupabaseClient.withAccount(slot, () -> {
             FlashExtra.invalidateSettingsCache();
+            FlashExtra.clearAccountCaches(slot);
             FlashStories.clearCachedRows();
+            FlashChats.invalidateStickerCache();
+            FlashThemes.invalidateEmojiItemsCache();
+        });
+        beforeAfterEnabled[slot] = false;
+        beforeAfterFlagAt[slot] = 0;
+        pollingSessionId[slot] = "";
+        // Direct-chat pairs belonging to the departing account.
+        String uid = clientFor(slot).getUserId();
+        if (uid != null) {
+            directChatCache.keySet().removeIf(
+                    k -> k.startsWith(uid + ":"));
+        }
+    }
+
+    /** Local logout / delete-from-device for ONE slot (original
+     *  performLogout types 0/2: auth-key drop, session revoke, ToS
+     *  decline). Ends only this slot's Flash session, socket, push
+     *  row and identity caches; other accounts stay signed in and
+     *  the server account itself is never deleted here. Without
+     *  this the stored session resurrected the removed account on
+     *  the next cold start. */
+    public static void onLocalLogout(int account) {
+        int slot = FlashSupabaseClient.clampAccount(account);
+        FlashSupabaseClient.withAccount(slot, () -> {
+            try {
+                FlashRealtimeTransport.stop(slot);
+                try {
+                    FlashPush.clearAccountNotifications(slot);
+                } catch (Throwable ignored) {}
+                clearAccountState(slot);
+                new FlashAuth(client()).signOut();
+            } catch (Throwable e) {
+                if (e instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) e;
+                }
+                FileLog.e(e);
+            }
         });
     }
     // Freeze ban (v46): own freeze status from my_freeze_status(),
@@ -1054,13 +1092,13 @@ public final class FlashBridge {
                 // place, and no heal ever again (2026-12-21 crash
                 // loop). v2 re-runs once on those installs and only
                 // commits its flag after the deletes complete.
-                needLabels = !idMapBool("heal_labels_v2", false);
+                needLabels = !idMapBool("heal_labels_v2_" + currentAccount(), false);
             } else {
                 needLabels = false;
             }
             if (seqSeen && !seqHealChecked[currentAccount()]) {
                 seqHealChecked[currentAccount()] = true;
-                needSeq = !idMapBool("heal_seq_v2", false);
+                needSeq = !idMapBool("heal_seq_v2_" + currentAccount(), false);
             } else {
                 needSeq = false;
             }
@@ -1070,7 +1108,7 @@ public final class FlashBridge {
                 // move forward, so clear message/dialog cache once and
                 // let server rebuild with real recipient read marker.
                 // Flag commits only after deletes (crash-loop lesson).
-                needReceipts = !idMapBool("heal_receipts_order_v2", false);
+                needReceipts = !idMapBool("heal_receipts_order_v2_" + currentAccount(), false);
             } else {
                 needReceipts = false;
             }
@@ -1081,29 +1119,31 @@ public final class FlashBridge {
                 // flash, possible storage crash loop). Cap attempts:
                 // after 3 cold starts without completion, stop clearing
                 // and let the server dialogs resync overwrite rows.
-                int attempts = idMapInt("heal_attempts_v1", 0);
+                int attempts = idMapInt("heal_attempts_v1_" + currentAccount(), 0);
                 if (attempts >= 3) {
                     FileLog.e("healIdentityCache: giving up after "
                             + attempts + " attempts");
                     SharedPreferences.Editor editor = prefs.edit();
-                    editor.putBoolean("heal_labels_v2", true);
-                    editor.putBoolean("heal_seq_v2", true);
-                    editor.putBoolean("heal_receipts_order_v2", true);
-                    editor.remove("heal_attempts_v1");
+                    editor.putBoolean("heal_labels_v2_" + currentAccount(), true);
+                    editor.putBoolean("heal_seq_v2_" + currentAccount(), true);
+                    editor.putBoolean("heal_receipts_order_v2_" + currentAccount(), true);
+                    editor.remove("heal_attempts_v1_" + currentAccount());
                     editor.commit();
                     return;
                 }
-                prefs.edit().putInt("heal_attempts_v1", attempts + 1).commit();
+                prefs.edit().putInt("heal_attempts_v1_" + currentAccount(), attempts + 1).commit();
+                final int healAccount = currentAccount();
                 MessagesStorage.getInstance(
-                        UserConfig.clampAccount(currentAccount()))
-                        .flashResetMessageIdentityCache(() -> {
+                        UserConfig.clampAccount(healAccount))
+                        .flashResetMessageIdentityCache(() ->
+                                FlashSupabaseClient.withAccount(healAccount, () -> {
                             SharedPreferences.Editor editor = prefs.edit();
-                            if (needLabels) editor.putBoolean("heal_labels_v2", true);
-                            if (needSeq) editor.putBoolean("heal_seq_v2", true);
-                            if (needReceipts) editor.putBoolean("heal_receipts_order_v2", true);
-                            editor.remove("heal_attempts_v1");
+                            if (needLabels) editor.putBoolean("heal_labels_v2_" + currentAccount(), true);
+                            if (needSeq) editor.putBoolean("heal_seq_v2_" + currentAccount(), true);
+                            if (needReceipts) editor.putBoolean("heal_receipts_order_v2_" + currentAccount(), true);
+                            editor.remove("heal_attempts_v1_" + currentAccount());
                             editor.commit();
-                        });
+                        }));
             }
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
@@ -2239,7 +2279,7 @@ public final class FlashBridge {
                     || "feature_flags".equals(table)
                     || "app_limits".equals(table)) {
                 // Before/After scope flip applies realtime, no restart.
-                beforeAfterFlagAt = 0;
+                beforeAfterFlagAt[currentAccount()] = 0;
                 refreshBeforeAfterFlag();
                 // Admin rollout/config change: reload config + dialogs
                 // so gated surfaces move without an app restart.
@@ -2862,8 +2902,10 @@ public final class FlashBridge {
     // enabled; 100% + enabled = everyone in that variant.
     // Old messages always render (grouped photos fallback) even
     // when sending is off.
-    private static volatile boolean beforeAfterEnabled;
-    private static volatile long beforeAfterFlagAt;
+    // Rollout bucket is per user: one account's flag answer must
+    // never enable/disable the feature for another account.
+    private static final boolean[] beforeAfterEnabled = new boolean[4];
+    private static final long[] beforeAfterFlagAt = new long[4];
 
     static String variantFlagKey() {
         try {
@@ -2892,13 +2934,13 @@ public final class FlashBridge {
 
     public static boolean beforeAfterActive() {
         refreshBeforeAfterFlag();
-        return beforeAfterEnabled;
+        return beforeAfterEnabled[currentAccount()];
     }
 
     static void refreshBeforeAfterFlag() {
         long now = System.currentTimeMillis();
-        if (now - beforeAfterFlagAt < 30_000) return;
-        beforeAfterFlagAt = now;
+        if (now - beforeAfterFlagAt[currentAccount()] < 30_000) return;
+        beforeAfterFlagAt[currentAccount()] = now;
         try {
             client().select("feature_flags",
                     "key=eq." + variantFlagKey()
@@ -2908,14 +2950,14 @@ public final class FlashBridge {
                     JSONObject row = rows != null && rows.length() > 0
                             ? rows.optJSONObject(0) : null;
                     if (row == null) {
-                        beforeAfterEnabled = false;
+                        beforeAfterEnabled[currentAccount()] = false;
                         return;
                     }
                     int rollout = row.optInt("rollout_percent", 0);
                     String me = client().getUserId();
                     int bucket = me == null ? 0
                             : Math.abs(me.hashCode()) % 100;
-                    beforeAfterEnabled = row.optBoolean("is_enabled", false)
+                    beforeAfterEnabled[currentAccount()] = row.optBoolean("is_enabled", false)
                             && rollout > bucket;
                 }
                 @Override public void onError(int code, String msg) {
@@ -3116,18 +3158,32 @@ public final class FlashBridge {
      *  already has its own session. */
     private static void migrateLegacySessionIfNeeded() {
         try {
-            FlashSupabaseClient legacy = clientFor(0);
-            String uid = legacy.getUserId();
-            if (uid == null) return;
-            TLRPC.User slot0 = UserConfig.getInstance(0).getCurrentUser();
-            if (slot0 != null && slot0.id == longId(uid)) return;
-            for (int a = 1; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                TLRPC.User saved = UserConfig.getInstance(a)
+            // Any slot: a session whose uid matches ANOTHER slot's
+            // saved identity (and not its own) belongs to that slot.
+            // Move it home once; never overwrite a slot that already
+            // has its own session (moveSessionTo enforces that), and
+            // never merge chats/sessions between accounts. This is
+            // also how the account overwritten by the old
+            // single-session builds gets its identity back: its
+            // chats stay in its slot, the intruding session moves to
+            // the intruder's own slot, and the victim slot then
+            // verifies again into itself (original login screen).
+            for (int from = 0; from < UserConfig.MAX_ACCOUNT_COUNT; from++) {
+                FlashSupabaseClient client = clientFor(from);
+                String uid = client.getUserId();
+                if (uid == null) continue;
+                TLRPC.User own = UserConfig.getInstance(from)
                         .getCurrentUser();
-                if (saved != null && saved.id == longId(uid)) {
-                    legacy.moveSessionTo(
-                            ApplicationLoader.applicationContext, a);
-                    return;
+                if (own != null && own.id == longId(uid)) continue;
+                for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                    if (a == from) continue;
+                    TLRPC.User saved = UserConfig.getInstance(a)
+                            .getCurrentUser();
+                    if (saved != null && saved.id == longId(uid)) {
+                        client.moveSessionTo(
+                                ApplicationLoader.applicationContext, a);
+                        break;
+                    }
                 }
             }
         } catch (Throwable e) {
@@ -4130,6 +4186,28 @@ public final class FlashBridge {
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
                         JSONObject profile = rows.length() > 0 ? rows.optJSONObject(0) : null;
+                        // Same account already live in another slot:
+                        // original Telegram never holds one account
+                        // twice. Drop the just-saved duplicate
+                        // session in THIS slot only and say so on
+                        // the original code screen; the live slot
+                        // and every other account are untouched.
+                        String uidNow = client().getUserId();
+                        if (uidNow != null) {
+                            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                                if (a == currentAccount()) continue;
+                                FlashSupabaseClient other = clientFor(a);
+                                if (uidNow.equals(other.getUserId())
+                                        && (other.isLoggedIn()
+                                                || other.hasSessionTokens())) {
+                                    client().clearSession();
+                                    clearAccountState(currentAccount());
+                                    err(cb, 400,
+                                            "ACCOUNT_ALREADY_LOGGED_IN");
+                                    return;
+                                }
+                            }
+                        }
                         // Fresh login into THIS slot only: drop any
                         // previous identity caches for the slot and
                         // force its own bootstrap/dialogs sync. Other
@@ -12104,7 +12182,9 @@ public final class FlashBridge {
             }
             return;
         }
-        WEB_POOL.execute(() -> {
+        final int webAccount = currentAccount();
+        WEB_POOL.execute(() -> FlashSupabaseClient.withAccount(
+                webAccount, () -> {
             JSONObject webpage = null;
             try {
                 byte[] bytes = client().rawBytes("GET", finalUrl, null, null,
@@ -12143,7 +12223,7 @@ public final class FlashBridge {
                 webpage = null;
             }
             callback.onWebPage(webpage);
-        });
+        }));
     }
 
     private static String metaContent(String html, String key) {
@@ -12214,7 +12294,9 @@ public final class FlashBridge {
      *  mirrors its result shape (mediaJson) for media.after_photo. */
     public static void uploadBeforeAfterAfter(String localPath,
             String chatUuid, BeforeAfterCallback callback) {
-        new Thread(() -> {
+        final int uploadAccount = currentAccount();
+        new Thread(() -> FlashSupabaseClient.withAccount(
+                uploadAccount, () -> {
             try {
                 android.graphics.BitmapFactory.Options bounds =
                         new android.graphics.BitmapFactory.Options();
@@ -12260,7 +12342,7 @@ public final class FlashBridge {
                 FileLog.e(e);
                 callback.onAfter(null);
             }
-        }).start();
+        })).start();
     }
 
     static void uploadInputMedia(TLRPC.InputMedia input, String bucket, String prefix,
@@ -13565,13 +13647,13 @@ public final class FlashBridge {
             java.util.Collections.newSetFromMap(
                     new java.util.concurrent.ConcurrentHashMap<>());
 
-    private static void drainSendQueue(String chatUuid) {
+    private static void drainSendQueue(String queueKey) {
         Runnable next;
         synchronized (sendQueues) {
             java.util.ArrayDeque<Runnable> queue =
-                    sendQueues.get(chatUuid);
+                    sendQueues.get(queueKey);
             next = queue == null ? null : queue.poll();
-            if (next == null) sendActive.remove(chatUuid);
+            if (next == null) sendActive.remove(queueKey);
         }
         if (next != null) next.run();
     }
@@ -13587,12 +13669,20 @@ public final class FlashBridge {
                     effect, cb);
             return;
         }
-        Runnable task = () -> {
+        // Per account+chat: A and B in the same group each send as
+        // themselves. The queued task also re-binds its account when
+        // drained, because drain runs on the previous sender's
+        // callback thread (bound to that sender's account) -- an
+        // unbound queued send went out AS the other account.
+        final int sendAccount = currentAccount();
+        final String queueKey = sendAccount + ":" + chatUuid;
+        Runnable task = () -> FlashSupabaseClient.withAccount(
+                sendAccount, () -> {
             java.util.concurrent.atomic.AtomicBoolean released =
                     new java.util.concurrent.atomic.AtomicBoolean(false);
             Runnable release = () -> {
                 if (released.compareAndSet(false, true)) {
-                    drainSendQueue(chatUuid);
+                    drainSendQueue(queueKey);
                 }
             };
             FlashGuard.delayed("send-queue-watchdog-" + chatUuid,
@@ -13607,14 +13697,14 @@ public final class FlashBridge {
             sendToChatInner(chatUuid, peer, text, kind, media, replyTo,
                     entities, silent, scheduleDate, groupedId, randomId,
                     effect, wrapped);
-        };
+        });
         synchronized (sendQueues) {
-            if (sendActive.contains(chatUuid)) {
-                sendQueues.computeIfAbsent(chatUuid,
+            if (sendActive.contains(queueKey)) {
+                sendQueues.computeIfAbsent(queueKey,
                         k -> new java.util.ArrayDeque<>()).add(task);
                 return;
             }
-            sendActive.add(chatUuid);
+            sendActive.add(queueKey);
         }
         task.run();
     }
@@ -15346,7 +15436,7 @@ public final class FlashBridge {
     }
 
 
-    private static String pollingSessionId = "";
+    private static final String[] pollingSessionId = {"", "", "", ""};
 
     /** While the original Enter code screen is showing, poll our server;
      *  when @FlashMessengerVerifyBot verification lands, fill the code into
@@ -15354,10 +15444,11 @@ public final class FlashBridge {
      *  path) so it completes sign-in by itself. No invented screen. */
     private static void pollBotVerification(String sessionId, String code, int attempt) {
         if (attempt == 0) {
-            if (sessionId.equals(pollingSessionId)) return;
-            pollingSessionId = sessionId;
+            if (sessionId.equals(pollingSessionId[currentAccount()])) return;
+            pollingSessionId[currentAccount()] = sessionId;
         }
-        if (!sessionId.equals(pollingSessionId) || attempt > 150) return;
+        if (!sessionId.equals(pollingSessionId[currentAccount()])
+                || attempt > 150) return;
         try {
             client().rpcAnon("check_phone_verification",
                     new JSONObject().put("p_session", sessionId),
@@ -15366,7 +15457,7 @@ public final class FlashBridge {
                             JSONObject r = rows.length() > 0 ? rows.optJSONObject(0) : null;
                             String status = r == null ? "" : r.optString("status", "");
                             if ("verified".equals(status)) {
-                                pollingSessionId = "";
+                                pollingSessionId[currentAccount()] = "";
                                 FlashGuard.ui("bot-code-notification", () ->
                                         NotificationCenter.getGlobalInstance()
                                                 .postNotificationName(
@@ -15377,7 +15468,7 @@ public final class FlashBridge {
                                         () -> pollBotVerification(
                                                 sessionId, code, attempt + 1));
                             } else {
-                                pollingSessionId = "";
+                                pollingSessionId[currentAccount()] = "";
                             }
                         }
                         @Override public void onError(int code2, String msg) {

@@ -38,7 +38,9 @@ public final class FlashConnection {
     private static final long HTTP_FRESH_MS = 90_000;
     private static volatile long lastHttpReachedAt;
     private static volatile long lastTransportFailureAt;
-    private static volatile boolean realtimeOpen;
+    // One socket per account: B's socket closing must not mark A
+    // disconnected (and vice versa).
+    private static final boolean[] realtimeOpen = new boolean[4];
     private static volatile int publishedState = -1;
     private static volatile boolean timerStarted;
     private static volatile boolean networkCallbackRegistered;
@@ -57,14 +59,19 @@ public final class FlashConnection {
         publish();
     }
 
-    static void onRealtimeOpen() {
-        realtimeOpen = true;
+    static void onRealtimeOpen(int account) {
+        realtimeOpen[FlashSupabaseClient.clampAccount(account)] = true;
         publish();
     }
 
-    static void onRealtimeClosed() {
-        realtimeOpen = false;
+    static void onRealtimeClosed(int account) {
+        realtimeOpen[FlashSupabaseClient.clampAccount(account)] = false;
         publish();
+    }
+
+    private static boolean anyRealtimeOpen() {
+        for (boolean open : realtimeOpen) if (open) return true;
+        return false;
     }
 
     /** Re-evaluate (network may have changed); called on every TL request. */
@@ -89,7 +96,7 @@ public final class FlashConnection {
             // server-reachability evidence below instead of guessing.
         }
         long now = System.currentTimeMillis();
-        if (realtimeOpen) {
+        if (anyRealtimeOpen()) {
             return ConnectionsManager.ConnectionStateConnected;
         }
         if (lastHttpReachedAt > 0
@@ -143,7 +150,19 @@ public final class FlashConnection {
                         @Override public void onAvailable(Network network) {
                             publish();
                             try {
-                                FlashBridge.startupSync();
+                                // Every signed-in account resyncs,
+                                // not only the selected one.
+                                for (int a = 0;
+                                        a < UserConfig.MAX_ACCOUNT_COUNT;
+                                        a++) {
+                                    if (UserConfig.getInstance(a)
+                                            .isClientActivated()) {
+                                        final int slot = a;
+                                        FlashSupabaseClient.withAccount(
+                                                slot,
+                                                FlashBridge::startupSync);
+                                    }
+                                }
                             } catch (Throwable e) {
                                 if (e instanceof VirtualMachineError) {
                                     throw (VirtualMachineError) e;

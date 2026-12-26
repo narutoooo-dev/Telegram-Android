@@ -577,8 +577,25 @@ public final class FlashStories {
         });
     }
 
-    private static final Map<String, ArrayList<JSONObject>> viewCache = new HashMap<>();
-    private static final Map<String, ArrayList<JSONObject>> reactionCache = new HashMap<>();
+    // Per account slot: story viewers/reactions are viewer-scoped
+    // (who viewed MY story), so A and B loading stories at once
+    // must never clear or read each other's rows.
+    @SuppressWarnings("unchecked")
+    private static final Map<String, ArrayList<JSONObject>>[] viewCache =
+            new Map[]{new HashMap<>(), new HashMap<>(),
+                    new HashMap<>(), new HashMap<>()};
+    @SuppressWarnings("unchecked")
+    private static final Map<String, ArrayList<JSONObject>>[] reactionCache =
+            new Map[]{new HashMap<>(), new HashMap<>(),
+                    new HashMap<>(), new HashMap<>()};
+
+    private static Map<String, ArrayList<JSONObject>> viewCache() {
+        return viewCache[FlashBridge.currentAccount()];
+    }
+
+    private static Map<String, ArrayList<JSONObject>> reactionCache() {
+        return reactionCache[FlashBridge.currentAccount()];
+    }
 
     private static void loadViewsAndReactions(JSONArray rows, Runnable done) {
         ArrayList<String> ids = new ArrayList<>();
@@ -586,8 +603,8 @@ public final class FlashStories {
             JSONObject row = rows.optJSONObject(i);
             if (row != null) ids.add(row.optString("id"));
         }
-        viewCache.clear();
-        reactionCache.clear();
+        viewCache().clear();
+        reactionCache().clear();
         if (ids.isEmpty()) { done.run(); return; }
         String in = "story_id=in.(" + String.join(",", ids) + ")";
         // Views and reactions in parallel (was sequential).
@@ -599,10 +616,10 @@ public final class FlashStories {
         FlashBridge.client().select("story_views", in + "&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray views) {
-                        synchronized (viewCache) {
+                        synchronized (viewCache()) {
                             for (int i = 0; i < views.length(); i++) {
                                 JSONObject row = views.optJSONObject(i);
-                                if (row != null) viewCache
+                                if (row != null) viewCache()
                                         .computeIfAbsent(row.optString("story_id"),
                                                 k -> new ArrayList<>()).add(row);
                             }
@@ -616,10 +633,10 @@ public final class FlashStories {
         FlashBridge.client().select("story_reactions", in + "&select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray reactions) {
-                        synchronized (reactionCache) {
+                        synchronized (reactionCache()) {
                             for (int i = 0; i < reactions.length(); i++) {
                                 JSONObject row = reactions.optJSONObject(i);
-                                if (row != null) reactionCache
+                                if (row != null) reactionCache()
                                         .computeIfAbsent(row.optString("story_id"),
                                                 k -> new ArrayList<>()).add(row);
                             }
@@ -722,7 +739,7 @@ public final class FlashStories {
         }
         item.views = viewsObject(row.optString("id"));
         String me = FlashBridge.client().getUserId();
-        ArrayList<JSONObject> reactions = reactionCache.get(row.optString("id"));
+        ArrayList<JSONObject> reactions = reactionCache().get(row.optString("id"));
         if (reactions != null) {
             for (JSONObject reaction : reactions) {
                 if (me != null && me.equals(reaction.optString("user_id"))) {
@@ -756,7 +773,7 @@ public final class FlashStories {
 
     private static TL_stories.TL_storyViews viewsObject(String storyId) {
         TL_stories.TL_storyViews views = new TL_stories.TL_storyViews();
-        ArrayList<JSONObject> rows = viewCache.get(storyId);
+        ArrayList<JSONObject> rows = viewCache().get(storyId);
         if (rows != null) {
             views.views_count = rows.size();
             views.has_viewers = !rows.isEmpty();
@@ -765,7 +782,7 @@ public final class FlashStories {
                         FlashBridge.longId(rows.get(i).optString("viewer_id")));
             }
         }
-        ArrayList<JSONObject> reactions = reactionCache.get(storyId);
+        ArrayList<JSONObject> reactions = reactionCache().get(storyId);
         if (reactions != null) {
             views.reactions_count = reactions.size();
             Map<String, TLRPC.TL_reactionCount> byEmoji = new HashMap<>();
@@ -1008,8 +1025,8 @@ public final class FlashStories {
 
     private static void deliverStory(JSONObject story, TLRPC.Peer peer,
                                      String chatId, RequestDelegate cb) {
-        viewCache.clear();
-        reactionCache.clear();
+        viewCache().clear();
+        reactionCache().clear();
         TLRPC.TL_updates updates = new TLRPC.TL_updates();
         TL_stories.TL_updateStory update = new TL_stories.TL_updateStory();
         update.peer = peer;
@@ -1314,7 +1331,7 @@ public final class FlashStories {
                             Set<String> viewers = new HashSet<>();
                             for (String uuid : uuids) {
                                 res.views.add(viewsObject(uuid));
-                                ArrayList<JSONObject> viewRows = viewCache.get(uuid);
+                                ArrayList<JSONObject> viewRows = viewCache().get(uuid);
                                 if (viewRows != null) {
                                     for (JSONObject row : viewRows) {
                                         viewers.add(row.optString("viewer_id"));

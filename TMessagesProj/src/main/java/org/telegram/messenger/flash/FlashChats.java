@@ -7220,8 +7220,12 @@ final class FlashChats {
         synchronized (FlashChats.class) {
             if (stickerPacksInFlight) {
                 // Coalesce: the original loader fires this from
-                // several surfaces at once; one fetch answers all.
-                stickerWaiters.add((res, err) -> allStickers(emojiOnly, cb));
+                // several surfaces at once; one fetch answers all,
+                // each waiter delivered as its own account.
+                final int waiterAccount = FlashBridge.currentAccount();
+                stickerWaiters.add((res, err) ->
+                        FlashSupabaseClient.withAccount(waiterAccount,
+                                () -> allStickers(emojiOnly, cb)));
                 return;
             }
             stickerPacksInFlight = true;

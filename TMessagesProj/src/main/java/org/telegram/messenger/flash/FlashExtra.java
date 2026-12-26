@@ -3133,16 +3133,27 @@ final class FlashExtra {
             Object[]> newsCache =
             new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** Logout/delete-from-device: drop only this slot's news pages. */
+    static void clearAccountCaches(int account) {
+        String prefix = account + "|";
+        newsCache.keySet().removeIf(k -> k.startsWith(prefix));
+    }
+
     private static void newsFeed(String mode, String query, int limit,
                                  Integer before, String beforeId,
                                  boolean refresh, Boolean excludeArchive,
                                  JSONArray filterIds, int addOffset,
                                  NewsCallback callback, RequestDelegate cb) {
+        // Feed is viewer-scoped (subscriptions/hidden channels):
+        // the cache key carries account+uid so B never paints A's
+        // first page after a switch.
         final String newsKey = !refresh && addOffset == 0
                 && (query == null || query.isEmpty())
                 && (before == null || before <= 0)
                 && (beforeId == null || beforeId.isEmpty())
-                ? mode + "|" + limit + "|" + excludeArchive + "|"
+                ? FlashBridge.currentAccount() + "|"
+                        + FlashBridge.client().getUserId() + "|"
+                        + mode + "|" + limit + "|" + excludeArchive + "|"
                         + (filterIds == null ? "" : filterIds.toString())
                 : null;
         if (newsKey != null) {

@@ -2669,7 +2669,7 @@ final class FlashThemes {
     private static volatile JSONArray emojiItemsCache;
     private static volatile long emojiItemsCacheAt;
     private static boolean emojiItemsInFlight;
-    private static final java.util.List<ItemsCallback> emojiItemsWaiters =
+    private static final java.util.List<Object[]> emojiItemsWaiters =
             new java.util.ArrayList<>();
 
     static void invalidateEmojiItemsCache() {
@@ -2680,7 +2680,7 @@ final class FlashThemes {
     }
 
     private static void finishEmojiItems(JSONArray items, boolean error) {
-        java.util.List<ItemsCallback> waiters;
+        java.util.List<Object[]> waiters;
         synchronized (FlashThemes.class) {
             emojiItemsCache = items == null ? new JSONArray() : items;
             emojiItemsCacheAt = error
@@ -2690,9 +2690,12 @@ final class FlashThemes {
             waiters = new java.util.ArrayList<>(emojiItemsWaiters);
             emojiItemsWaiters.clear();
         }
-        for (ItemsCallback waiter : waiters) {
-            try { waiter.onItems(emojiItemsCache); }
-            catch (Throwable ignored) {}
+        for (Object[] waiter : waiters) {
+            try {
+                FlashSupabaseClient.withAccount((Integer) waiter[1],
+                        () -> ((ItemsCallback) waiter[0])
+                                .onItems(emojiItemsCache));
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -2705,11 +2708,13 @@ final class FlashThemes {
         }
         synchronized (FlashThemes.class) {
             if (emojiItemsInFlight) {
-                emojiItemsWaiters.add(callback);
+                emojiItemsWaiters.add(new Object[]{callback,
+                        FlashBridge.currentAccount()});
                 return;
             }
             emojiItemsInFlight = true;
-            emojiItemsWaiters.add(callback);
+            emojiItemsWaiters.add(new Object[]{callback,
+                    FlashBridge.currentAccount()});
         }
         FlashBridge.client().select("sticker_packs",
                 "kind=eq.custom_emoji&is_active=eq.true&select=id",

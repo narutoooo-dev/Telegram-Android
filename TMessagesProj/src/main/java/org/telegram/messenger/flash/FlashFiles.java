@@ -24,8 +24,22 @@ public final class FlashFiles {
     private static final ExecutorService POOL = Executors.newFixedThreadPool(8);
     private static final Map<String, java.util.List<RequestDelegate>>
             downloadWaiters = new ConcurrentHashMap<>();
-    private static final Map<Long, TreeMap<Integer, byte[]>> PARTS = new ConcurrentHashMap<>();
-    private static final Map<Long, Integer> TOTALS = new ConcurrentHashMap<>();
+    // Upload parts are per account+file: the same file_id in two
+    // accounts must never assemble into each other's upload.
+    private static final Map<String, TreeMap<Integer, byte[]>> PARTS = new ConcurrentHashMap<>();
+    private static final Map<String, Integer> TOTALS = new ConcurrentHashMap<>();
+
+    private static String partKey(long fileId) {
+        return FlashBridge.currentAccount() + ":" + fileId;
+    }
+
+    /** Pool work re-binds the account that asked for it: an upload /
+     *  download for a background account must use THAT account's
+     *  token and premium state, never the selected account's. */
+    private static void executeBound(Runnable task) {
+        final int account = FlashBridge.currentAccount();
+        POOL.execute(() -> FlashSupabaseClient.withAccount(account, task));
+    }
 
     private FlashFiles() {}
 
@@ -65,8 +79,8 @@ public final class FlashFiles {
             duplicate.position(0);
             duplicate.limit(buffer.limit());
             duplicate.get(bytes);
-            PARTS.computeIfAbsent(fileId, k -> new TreeMap<>()).put(part, bytes);
-            if (total > 0) TOTALS.put(fileId, total);
+            PARTS.computeIfAbsent(partKey(fileId), k -> new TreeMap<>()).put(part, bytes);
+            if (total > 0) TOTALS.put(partKey(fileId), total);
         } catch (Exception e) {
             FileLog.e(e);
         }
@@ -74,13 +88,13 @@ public final class FlashFiles {
 
     public static byte[] assemble(TLRPC.InputFile file) {
         if (file == null) return null;
-        TreeMap<Integer, byte[]> parts = PARTS.get(file.id);
+        TreeMap<Integer, byte[]> parts = PARTS.get(partKey(file.id));
         if (parts == null || parts.isEmpty()) return null;
         // Big-file uploads declare their part count; assembling a
         // partial set stored a truncated photo/video that then failed
         // to open everywhere. Fail the send instead (parts are kept,
         // so the original retry can complete the upload).
-        Integer total = TOTALS.get(file.id);
+        Integer total = TOTALS.get(partKey(file.id));
         if (total != null && total > 0 && parts.size() < total) return null;
         try {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -96,8 +110,8 @@ public final class FlashFiles {
 
     public static void forget(TLRPC.InputFile file) {
         if (file == null) return;
-        PARTS.remove(file.id);
-        TOTALS.remove(file.id);
+        PARTS.remove(partKey(file.id));
+        TOTALS.remove(partKey(file.id));
     }
 
     public static String extension(String name, String mime) {
@@ -160,7 +174,7 @@ public final class FlashFiles {
 
     public static void upload(String bucket, String path, byte[] bytes, String mime,
                               Runnable done, Runnable error) {
-        POOL.execute(() -> {
+        executeBound(() -> {
             try {
                 FlashBridge.client().rawBytes("POST",
                         FlashServerConfig.STORAGE_URL + "/object/" + bucket + "/" + path,
@@ -176,7 +190,7 @@ public final class FlashFiles {
     /** Best-effort storage delete (own-folder objects only, per RLS). */
     public static void delete(String bucket, String path) {
         if (path == null || path.isEmpty()) return;
-        POOL.execute(() -> {
+        executeBound(() -> {
             try {
                 FlashBridge.client().rawBytes("DELETE",
                         FlashServerConfig.STORAGE_URL + "/object/" + bucket
@@ -774,7 +788,7 @@ public final class FlashFiles {
         if ("flashassets".equals(bucket)) {
             // Artwork bundled in the APK (seeded crafted gifts): serve
             // the asset bytes through the same original download path.
-            POOL.execute(() -> {
+            executeBound(() -> {
                 try (java.io.InputStream in =
                         org.telegram.messenger.ApplicationLoader
                                 .applicationContext.getAssets().open(path)) {
@@ -840,7 +854,7 @@ public final class FlashFiles {
                 SMALL_PUBLIC_INFLIGHT.put(cacheKey, waiters);
             }
         }
-        POOL.execute(() -> {
+        executeBound(() -> {
             try {
                 long end = offset + Math.max(1, limit) - 1;
                 boolean external = "external".equals(bucket);
@@ -862,7 +876,9 @@ public final class FlashFiles {
                     long mid = offset + limit / 2;
                     final byte[][] halves = new byte[2][];
                     final Exception[] failure = new Exception[1];
-                    Thread second = new Thread(() -> {
+                    final int dlAccount = FlashBridge.currentAccount();
+                    Thread second = new Thread(() ->
+                            FlashSupabaseClient.withAccount(dlAccount, () -> {
                         try {
                             halves[1] = FlashBridge.client().rawBytes(
                                     "GET", url, null, null,
@@ -871,7 +887,7 @@ public final class FlashFiles {
                         } catch (Exception e) {
                             failure[0] = e;
                         }
-                    }, "flash-premium-download");
+                    }), "flash-premium-download");
                     second.start();
                     halves[0] = FlashBridge.client().rawBytes(
                             "GET", url, null, null, !publicBucket,

@@ -129,7 +129,7 @@ public final class FlashRealtimeTransport {
             if (instance.socket != null) instance.socket.disconnect();
         } catch (Exception ignored) {}
         instance.scheduler.shutdownNow();
-        FlashConnection.onRealtimeClosed();
+        FlashConnection.onRealtimeClosed(slot);
     }
 
     public static void joinChat(String chatId) {
@@ -201,7 +201,7 @@ public final class FlashRealtimeTransport {
                         // WebSocket thread: an uncaught throw here kills
                         // the process right after reopen/reconnect.
                         try {
-                            FlashConnection.onRealtimeOpen();
+                            FlashConnection.onRealtimeOpen(client.account);
                             backoffSeconds = 1;
                             sendJoinInbox();
                             for (String chatId : joinedChats) sendJoinChat(chatId);
@@ -226,7 +226,7 @@ public final class FlashRealtimeTransport {
                             WebSocketFrame clientCloseFrame, boolean closedByServer) {
                         ackedChats.clear();
                         joinRefChat.clear();
-                        FlashConnection.onRealtimeClosed();
+                        FlashConnection.onRealtimeClosed(client.account);
                         scheduleReconnect();
                     }
 
@@ -239,7 +239,7 @@ public final class FlashRealtimeTransport {
                 ws.connect();
             } catch (Exception e) {
                 FileLog.e(e);
-                FlashConnection.onRealtimeClosed();
+                FlashConnection.onRealtimeClosed(client.account);
                 scheduleReconnect();
             } finally {
                 connecting = false;
@@ -312,7 +312,7 @@ public final class FlashRealtimeTransport {
      *  for the session with the socket still "open". */
     private void reconnectAfterChannelError(String what) {
         FileLog.e("FlashRealtime channel error: " + what);
-        FlashConnection.onRealtimeClosed();
+        FlashConnection.onRealtimeClosed(client.account);
         try {
             WebSocket ws = socket;
             if (ws != null) ws.disconnect();
