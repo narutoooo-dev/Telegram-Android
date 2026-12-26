@@ -138,9 +138,88 @@ public final class FlashConnection {
                         <= lastHttpReachedAt[slot]) {
             return ConnectionsManager.ConnectionStateConnected;
         }
-        // Internet present (validated or still validating) but no
-        // fresh server evidence for THIS account yet: Connecting.
+        // Android-validated internet is itself truthful evidence for
+        // an on-demand HTTP backend: there is no persistent MTProto
+        // socket to wait for, so demanding fresh HTTP/Realtime
+        // evidence flipped the header to a false "Connecting…"
+        // after 90 s idle (or right after opening the app / coming
+        // back from background) even with perfect internet
+        // (2026-12-26). Only a transport failure in the last 20 s
+        // that is newer than the last success reads Connecting, and
+        // the timer probe below re-checks the server meanwhile.
+        boolean recentFailure = lastTransportFailureAt[slot] > 0
+                && now - lastTransportFailureAt[slot] <= 20_000
+                && lastTransportFailureAt[slot] > lastHttpReachedAt[slot];
+        if (networkValidated && !recentFailure) {
+            return ConnectionsManager.ConnectionStateConnected;
+        }
+        if (networkHasInternet) {
+            maybeProbe();
+        }
         return ConnectionsManager.ConnectionStateConnecting;
+    }
+
+    private static volatile long lastProbeAt;
+    private static volatile boolean probeInFlight;
+
+    /**
+     * Lightweight server reachability probe while the header would
+     * read Connecting on a present network (validating, or a recent
+     * transport failure): one tiny auth-health request, throttled,
+     * whose result is truthful evidence for every signed-in account
+     * instead of waiting for the next user action or the 15 s timer.
+     */
+    private static void maybeProbe() {
+        long now = System.currentTimeMillis();
+        synchronized (FlashConnection.class) {
+            if (probeInFlight || now - lastProbeAt < 8_000) return;
+            probeInFlight = true;
+            lastProbeAt = now;
+        }
+        new Thread(() -> {
+            boolean reached = false;
+            try {
+                java.net.HttpURLConnection conn =
+                        (java.net.HttpURLConnection) new java.net.URL(
+                                FlashServerConfig.AUTH_URL + "/health")
+                                .openConnection();
+                conn.setConnectTimeout(3000);
+                conn.setReadTimeout(3000);
+                conn.setRequestProperty("apikey",
+                        FlashServerConfig.SUPABASE_PUBLISHABLE_KEY);
+                int code = conn.getResponseCode();
+                reached = code > 0 && code < 502;
+                conn.disconnect();
+            } catch (Throwable ignored) {
+            }
+            synchronized (FlashConnection.class) {
+                probeInFlight = false;
+            }
+            try {
+                for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                    if (!UserConfig.getInstance(a).isClientActivated()) {
+                        continue;
+                    }
+                    if (reached) {
+                        lastHttpReachedAt[a] = System.currentTimeMillis();
+                    } else {
+                        lastTransportFailureAt[a] =
+                                System.currentTimeMillis();
+                    }
+                }
+            } catch (Throwable ignored) {}
+            publish();
+        }, "flash-connection-probe").start();
+    }
+
+    /** Logout/account removal: this slot's evidence must not paint
+     *  the next account signed into the same slot. */
+    public static void clearAccount(int account) {
+        int slot = FlashSupabaseClient.clampAccount(account);
+        lastHttpReachedAt[slot] = 0;
+        lastTransportFailureAt[slot] = 0;
+        realtimeOpen[slot] = false;
+        publishedState[slot] = -1;
     }
 
     private static void publish() {
@@ -251,7 +330,7 @@ public final class FlashConnection {
         handler.postDelayed(new Runnable() {
             @Override public void run() {
                 publish();
-                handler.postDelayed(this, 15_000);
+                handler.postDelayed(this, 5_000);
             }
         }, 15_000);
     }

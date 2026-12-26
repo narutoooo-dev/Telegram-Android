@@ -120,18 +120,22 @@ public final class FlashAuth {
         final String uid = client.getUserId();
         final String access = client.getAccessToken();
         try { FlashPush.unregisterCurrent(); } catch (Exception ignored) {}
+        // Explicit logout removes the account from THIS device at
+        // once, synchronously and regardless of network: the stored
+        // session is cleared before anything else, so no cold-start
+        // restore, TL-request restore or profile tab can resurrect
+        // it. Only this slot is cleared; other accounts and the
+        // server account itself are untouched.
+        client.clearSessionIfMatches(uid, access);
+        if (uid != null && uid.equals(client.getUserId())) {
+            client.clearSession();
+        }
         // scope=local: end THIS app's session only. The default global
         // scope revoked every session of the account, including Flash
         // Admin's, so logging out here forced a fresh Admin login too.
-        client.request("POST", FlashServerConfig.AUTH_URL + "/logout?scope=local",
-                new JSONObject(), true,
-                new FlashSupabaseClient.Callback<JSONObject>() {
-                    @Override public void onSuccess(JSONObject r) {
-                        client.clearSessionIfMatches(uid, access);
-                    }
-                    @Override public void onError(int c, String m) {
-                        client.clearSessionIfMatches(uid, access);
-                    }
-                });
+        // Revoked with the captured token, after the local clear.
+        client.requestWithToken("POST",
+                FlashServerConfig.AUTH_URL + "/logout?scope=local",
+                new JSONObject(), access);
     }
 }

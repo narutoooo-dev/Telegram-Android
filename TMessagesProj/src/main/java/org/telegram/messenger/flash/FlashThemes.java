@@ -1956,6 +1956,15 @@ final class FlashThemes {
     // representation is a refusal, never a fake success.
     private static void writeRow(String table, String id, JSONObject patch,
                                  Runnable done, RequestDelegate cb) {
+        // Clearing profile color/icon sends an updateColor with no
+        // flags: the patch is empty and the server rightly refuses
+        // '{}' (CHAT_ID_INVALID), which writeRow used to relabel as a
+        // fake CHAT_ADMIN_REQUIRED for the channel owner. An empty
+        // patch is a no-op success, never a permission error.
+        if (patch == null || patch.length() == 0) {
+            done.run();
+            return;
+        }
         try {
             if ("chats".equals(table)) {
                 FlashBridge.client().rpc("flash_chat_settings",
@@ -1971,8 +1980,22 @@ final class FlashThemes {
                                 }
                             }
                             @Override public void onError(int code, String msg) {
-                                FlashBridge.err(cb, 403,
-                                        "CHAT_ADMIN_REQUIRED");
+                                // Only a real server refusal is a
+                                // permission error; network/timeout
+                                // failures must not accuse the owner
+                                // of lacking admin rights.
+                                if (msg != null && msg.contains(
+                                        "CHAT_ADMIN_REQUIRED")) {
+                                    FlashBridge.err(cb, 403,
+                                            "CHAT_ADMIN_REQUIRED");
+                                } else if (msg != null && msg.contains(
+                                        "CHAT_ID_INVALID")) {
+                                    FlashBridge.err(cb, 400,
+                                            "PEER_ID_INVALID");
+                                } else {
+                                    FlashBridge.err(cb, 500,
+                                            "FLASH_ERROR");
+                                }
                             }
                         });
                 return;
@@ -2033,11 +2056,19 @@ final class FlashThemes {
         }
         try {
             JSONObject patch = new JSONObject();
-            if (hasColor) {
-                patch.put(forProfile ? "profile_color_index" : "color_index",
-                        colorIndex < 0 ? JSONObject.NULL : colorIndex);
-            }
+            // Absent flag = clear that field (original appearance
+            // screen clearing profile color/icon), not "leave as is":
+            // leaving it made clear silently keep the old color.
+            patch.put(forProfile ? "profile_color_index" : "color_index",
+                    hasColor && colorIndex >= 0 ? colorIndex
+                            : JSONObject.NULL);
             JSONObject withBackground = new JSONObject(patch.toString());
+            if (!hasBackground) {
+                withBackground.put(forProfile
+                                ? "profile_background_emoji_id"
+                                : "background_emoji_id",
+                        JSONObject.NULL);
+            }
             if (hasBackground) {
                 withBackground.put(forProfile
                                 ? "profile_background_emoji_id"

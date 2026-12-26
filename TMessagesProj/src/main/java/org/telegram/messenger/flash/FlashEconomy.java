@@ -8,7 +8,9 @@ import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_feed;
+import org.telegram.tgnet.tl.TL_stats;
 import org.telegram.tgnet.tl.TL_payments;
 import org.telegram.tgnet.tl.TL_phone;
 import org.telegram.tgnet.tl.TL_stars;
@@ -31,6 +33,29 @@ public final class FlashEconomy {
         // (v23: fixed call_signals columns/kinds, TURN/SFU config, quotas).
         if (FlashAi.handle(request, cb)) return true;
         if (FlashCalls.handle(request, cb)) return true;
+        if (request instanceof TLRPC.TL_payments_getStarsRevenueStats) {
+            earningsStatus((TLRPC.TL_payments_getStarsRevenueStats) request, cb);
+            return true;
+        }
+        if (request instanceof TLRPC.TL_payments_withdrawStarsRevenueToWallet) {
+            earningsWithdraw(cb);
+            return true;
+        }
+        if (request instanceof TL_account.getTmpPassword) {
+            // Internal earnings withdraw is authorised by the live
+            // server session itself; there is no separate 2FA
+            // password on this server, so the original password
+            // screen must not dead-end the Withdraw button
+            // (2026-12-26: tap did nothing). Issue the temporary
+            // token the original flow expects; the withdraw RPC
+            // re-checks the session and balance atomically.
+            TL_account.tmpPassword res = new TL_account.tmpPassword();
+            res.tmp_password = new byte[16];
+            new java.security.SecureRandom().nextBytes(res.tmp_password);
+            res.valid_until = (int) (System.currentTimeMillis() / 1000) + 300;
+            FlashBridge.ok(cb, res);
+            return true;
+        }
         if (request instanceof TL_stars.TL_payments_getStarsStatus) {
             starsStatus(cb);
             return true;
@@ -273,6 +298,148 @@ public final class FlashEconomy {
     }
 
     // ---------- Stars / gifts ----------
+
+    // ---------- Gram Earnings (internal, original screens) ----------
+    // Earnings are the server Stars balance shown on the original
+    // Gram Earnings screen; Withdraw moves the available part into
+    // the internal GRAM wallet atomically on the server
+    // (gram_earnings_withdraw: ledger both sides, idempotent, fee/
+    // minimum/rate from Admin wallet config). No TON, no external
+    // withdrawal is faked. Previously these TL requests were
+    // unhandled (silent 406), so the balance showed but Withdraw
+    // did nothing at all.
+    private static TL_stars.StarsAmount tonAmount(long nano) {
+        TL_stars.TL_starsTonAmount a = new TL_stars.TL_starsTonAmount();
+        a.amount = nano;
+        return a;
+    }
+
+    private static void earningsStatus(
+            TLRPC.TL_payments_getStarsRevenueStats req,
+            RequestDelegate cb) {
+        try {
+            FlashBridge.client().rpc("gram_earnings_status",
+                    new JSONObject(),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            JSONObject o = rows != null && rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            if (o == null && rows != null
+                                    && rows.length() > 0) {
+                                try {
+                                    o = new JSONObject(rows.optString(0));
+                                } catch (Exception ignored) {}
+                            }
+                            TLRPC.TL_payments_starsRevenueStats res =
+                                    new TLRPC.TL_payments_starsRevenueStats();
+                            res.revenue_graph =
+                                    new TL_stats.TL_statsGraphError();
+                            TLRPC.TL_starsRevenueStatus st =
+                                    new TLRPC.TL_starsRevenueStatus();
+                            long available = o == null ? 0
+                                    : o.optLong("available_nano", 0);
+                            long current = o == null ? 0
+                                    : o.optLong("current_nano", available);
+                            long overall = o == null ? 0
+                                    : o.optLong("overall_nano", current);
+                            if (req.ton) {
+                                st.available_balance = tonAmount(available);
+                                st.current_balance = tonAmount(current);
+                                st.overall_revenue = tonAmount(overall);
+                            } else {
+                                long rate = o == null ? 1_000_000_000L
+                                        : Math.max(1, o.optLong(
+                                                "nano_per_star",
+                                                1_000_000_000L));
+                                st.available_balance =
+                                        TL_stars.StarsAmount.ofStars(
+                                                available / rate);
+                                st.current_balance =
+                                        TL_stars.StarsAmount.ofStars(
+                                                current / rate);
+                                st.overall_revenue =
+                                        TL_stars.StarsAmount.ofStars(
+                                                overall / rate);
+                            }
+                            st.withdrawal_enabled = o != null
+                                    && o.optBoolean("withdrawal_enabled",
+                                            true);
+                            res.status = st;
+                            res.usd_rate = 0;
+                            FlashBridge.ok(cb, res);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 500,
+                                    "EARNINGS_STATUS_FAILED");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "EARNINGS_STATUS_FAILED");
+        }
+    }
+
+    private static String earningsIdempotencyKey;
+
+    private static void earningsWithdraw(RequestDelegate cb) {
+        final int slot = FlashBridge.currentAccount();
+        synchronized (FlashEconomy.class) {
+            if (earningsIdempotencyKey == null) {
+                earningsIdempotencyKey = "earnings-" + slot + "-"
+                        + java.util.UUID.randomUUID();
+            }
+        }
+        final String key = earningsIdempotencyKey;
+        try {
+            JSONObject args = new JSONObject()
+                    .put("p_idempotency", key);
+            FlashBridge.client().rpc("gram_earnings_withdraw", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            synchronized (FlashEconomy.class) {
+                                if (key.equals(earningsIdempotencyKey)) {
+                                    earningsIdempotencyKey = null;
+                                }
+                            }
+                            JSONObject o = rows != null && rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            if (o != null && o.has("wallet_balance")) {
+                                FlashWallet.noteBalance(slot,
+                                        o.optLong("wallet_balance", 0));
+                            }
+                            FlashWallet.refresh(slot, null);
+                            FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
+                        }
+                        @Override public void onError(int code, String msg) {
+                            String m = msg == null ? "" : msg;
+                            if (code > 0) {
+                                synchronized (FlashEconomy.class) {
+                                    if (key.equals(
+                                            earningsIdempotencyKey)) {
+                                        earningsIdempotencyKey = null;
+                                    }
+                                }
+                            }
+                            if (m.contains("earnings_too_small")
+                                    || m.contains("nothing_to_withdraw")) {
+                                FlashBridge.err(cb, 400,
+                                        "AVAILABLE_BALANCE_TOO_SMALL");
+                            } else if (m.contains("wallet_frozen")) {
+                                FlashBridge.err(cb, 403,
+                                        "WALLET_UNAVAILABLE");
+                            } else if (m.contains(
+                                    "withdrawal_disabled")) {
+                                FlashBridge.err(cb, 403,
+                                        "FEATURE_DISABLED");
+                            } else {
+                                FlashBridge.err(cb, 500,
+                                        "EARNINGS_WITHDRAW_FAILED");
+                            }
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "EARNINGS_WITHDRAW_FAILED");
+        }
+    }
 
     private static void starsStatus(RequestDelegate cb) {
         // Balance + history from flash_stars_history: when the user

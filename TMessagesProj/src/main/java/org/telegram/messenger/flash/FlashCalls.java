@@ -563,9 +563,45 @@ final class FlashCalls {
 
     // ---------- realtime inbound (call_signals rows) ----------
 
+    // Dedup + staleness: realtime reconnect/catch-up replayed old
+    // call signals and the joining/ringing sound started by itself
+    // on app open, repeatedly. A real invitation is fresh and each
+    // signal is acted on once.
+    private static final java.util.Set<String> SEEN_SIGNALS =
+            java.util.Collections.synchronizedSet(
+                    new java.util.LinkedHashSet<>());
+
+    static void clearAccount(int account) {
+        String prefix = account + ":";
+        BY_PEER.keySet().removeIf(k -> k.startsWith(prefix));
+    }
+
     static void realtimeCall(JSONObject record) {
         if (record == null) return;
         String kind = record.optString("kind", "");
+        String signalId = record.optString("id", "");
+        if (!signalId.isEmpty()) {
+            synchronized (SEEN_SIGNALS) {
+                if (!SEEN_SIGNALS.add(signalId)) return;
+                if (SEEN_SIGNALS.size() > 512) {
+                    java.util.Iterator<String> it =
+                            SEEN_SIGNALS.iterator();
+                    while (SEEN_SIGNALS.size() > 256 && it.hasNext()) {
+                        it.next();
+                        it.remove();
+                    }
+                }
+            }
+        }
+        if ("request".equals(kind) || "ringing".equals(kind)
+                || "accept".equals(kind) || "confirm".equals(kind)) {
+            long created = FlashBridge.epochSeconds(
+                    record.optString("created_at", null));
+            if (created > 0 && System.currentTimeMillis() / 1000
+                    - created > 90) {
+                return;
+            }
+        }
         String from = record.optString("from_user_id", null);
         if (from == null || from.equals(FlashBridge.client().getUserId())) return;
         JSONObject payload = record.optJSONObject("payload");

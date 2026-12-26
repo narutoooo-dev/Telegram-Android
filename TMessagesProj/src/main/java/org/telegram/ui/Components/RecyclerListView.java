@@ -2722,14 +2722,61 @@ public class RecyclerListView extends RecyclerView implements IBlur3Capture {
     }
 
     private void drawSelector(Canvas canvas) {
-        if (sectionsItemDecoration != null) {
+        if (sectionsItemDecoration != null || bitmapSectionsItemDecoration != null) {
             canvas.save();
-            clipChild(canvas, selectorView);
+            clipSelectorToSection(canvas, selectorView);
             selectorDrawable.draw(canvas);
             canvas.restore();
         } else {
+            // Even without sections the press ripple stays inside
+            // the pressed element's own bounds.
+            canvas.save();
+            canvas.clipRect(selectorRect);
             selectorDrawable.draw(canvas);
+            canvas.restore();
         }
+    }
+
+    /**
+     * The press/long-press ripple is contained by the section card
+     * exactly as drawn: side padding inset plus the card's rounded
+     * corners for first/last rows. clipChild() alone skipped
+     * middle rows entirely, so a long press on a profile row (phone
+     * number, username, ...) painted the ripple across the full
+     * list width, outside the card design (2026-12-26). Content is
+     * not clipped or resized; only the selector is contained.
+     */
+    private void clipSelectorToSection(Canvas canvas, View child) {
+        if (child == null || !isVisualSectionItem(child)) {
+            canvas.clipRect(selectorRect);
+            return;
+        }
+        boolean prev, next;
+        int position = getChildAdapterPosition(child);
+        if (position == RecyclerView.NO_POSITION) {
+            prev = next = false;
+        } else {
+            prev = isSectionNeighbour(findViewByPosition(position - 1), true);
+            next = isSectionNeighbour(findViewByPosition(position + 1), false);
+        }
+        float left = Math.max(selectorRect.left, sectionPadding);
+        float right = Math.min(selectorRect.right, getWidth() - sectionPadding);
+        if (right <= left) {
+            left = selectorRect.left;
+            right = selectorRect.right;
+        }
+        AndroidUtilities.rectTmp.set(left, selectorRect.top, right, selectorRect.bottom);
+        clipPath.rewind();
+        if (!prev && !next) {
+            clipPath.addRoundRect(AndroidUtilities.rectTmp, sectionRadius, sectionRadius, Path.Direction.CW);
+        } else if (!prev) {
+            clipPath.addRoundRect(AndroidUtilities.rectTmp, sectionRadiusTop, Path.Direction.CW);
+        } else if (!next) {
+            clipPath.addRoundRect(AndroidUtilities.rectTmp, sectionRadiusBottom, Path.Direction.CW);
+        } else {
+            clipPath.addRect(AndroidUtilities.rectTmp, Path.Direction.CW);
+        }
+        canvas.clipPath(clipPath);
     }
 
     private boolean ignoreClipChild;

@@ -705,6 +705,33 @@ public final class FlashSupabaseClient {
         }
     }
 
+    /**
+     * Fire-and-forget request carrying an explicitly captured access
+     * token. Used by explicit logout: the local session is cleared
+     * synchronously first (the account must disappear from the
+     * device at once, online or not), then the server session is
+     * revoked with the captured token. Previously the local clear
+     * waited for this request's callback, so with broken/slow
+     * network the stored session survived, restoreSessionOnColdStart
+     * resurrected the account, and the user found the logged-out
+     * account still present (2026-12-26).
+     */
+    public void requestWithToken(String method, String url, JSONObject body,
+                                 String token) {
+        if (token == null) return;
+        pool.execute(() -> {
+            try {
+                rawRequest(method, url,
+                        body == null ? null
+                                : body.toString().getBytes(StandardCharsets.UTF_8),
+                        "application/json", true, token);
+            } catch (Exception ignored) {
+                // Local session is already gone; a failed revoke only
+                // leaves the server session to expire on its own.
+            }
+        });
+    }
+
     /** Same as request() but the response is a JSON array (PostgREST lists). */
     public void requestArray(String method, String url, JSONObject body,
                              Callback<JSONArray> callback) {
@@ -978,6 +1005,11 @@ public final class FlashSupabaseClient {
     /** Blocking raw request; call only off the UI thread. Returns body text. */
     String rawRequest(String method, String url, byte[] body, String contentType,
                       boolean auth) throws Exception {
+        return rawRequest(method, url, body, contentType, auth, null);
+    }
+
+    String rawRequest(String method, String url, byte[] body, String contentType,
+                      boolean auth, String explicitToken) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setRequestMethod(method);
         // Fail fast enough that a dead route surfaces as Connecting
@@ -995,7 +1027,8 @@ public final class FlashSupabaseClient {
             conn.setRequestProperty("apikey",
                     FlashServerConfig.SUPABASE_PUBLISHABLE_KEY);
             conn.setRequestProperty("Authorization", "Bearer "
-                    + (auth && accessToken != null ? accessToken
+                    + (explicitToken != null ? explicitToken
+                       : auth && accessToken != null ? accessToken
                        : FlashServerConfig.SUPABASE_PUBLISHABLE_KEY));
         }
         if (body != null) {
@@ -1494,10 +1527,15 @@ public final class FlashSupabaseClient {
         // the original "sending" state and completes by itself
         // instead of turning red after ~4 s. Server dedup on
         // p_client_msg_id makes every retry safe.
+        boolean walletRead = "wallet_me".equals(fn)
+                || "wallet_history".equals(fn) || "wallet_peer".equals(fn)
+                || "gram_earnings_status".equals(fn);
         long deadlineMs = "send_message".equals(fn) ? 75_000
                 : "wallet_transfer".equals(fn) ? 45_000
+                : walletRead ? 12_000
                 : idempotent || retryableRead ? 45_000 : 30_000;
         int attempts = "wallet_transfer".equals(fn) ? 4
+                : walletRead ? 2
                 : idempotent ? 7 : retryableRead ? 4 : 0;
         FileLog.d("FlashSupabaseClient rpc start " + fn
                 + " account=" + account + " attempts=" + attempts);

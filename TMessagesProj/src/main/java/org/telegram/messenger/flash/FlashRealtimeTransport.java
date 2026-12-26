@@ -49,7 +49,7 @@ public final class FlashRealtimeTransport {
             "chat_folders", "blocks", "contacts", "pinned_messages",
             "user_settings", "forum_topics",
             "message_deletions", "freezes", "premium_usernames",
-            "saved_music",
+            "saved_music", "chat_boosts", "wallet_accounts",
             // Secret chats (v56): RLS limits rows to the two
             // participants; delivery is ordered qts sync, realtime
             // is only the trigger (+ typing/read events).

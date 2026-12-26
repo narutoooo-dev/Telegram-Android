@@ -14369,6 +14369,17 @@ public class MessagesController extends BaseController implements NotificationCe
             MediaController.getInstance().cleanupForAccount(currentAccount);
         } catch (Throwable ignored) {}
         if (type == 1) {
+            // Explicit logout from the original Settings/Logout
+            // screens: end THIS slot's Flash session synchronously
+            // (stored session, socket, push row, caches) before the
+            // async TL_auth_logOut round trip. This branch never
+            // called onLocalLogout, so the stored session survived
+            // and the account reappeared after "logging out"
+            // (2026-12-26), with an empty-data profile that crashed.
+            try {
+                org.telegram.messenger.flash.FlashBridge
+                        .onLocalLogout(currentAccount);
+            } catch (Throwable ignored) {}
             GramWalletStorage.wipeForUser(ApplicationLoader.applicationContext, currentAccount, getUserConfig().getClientUserId());
             unregistedPush();
             TLRPC.TL_auth_logOut req = new TLRPC.TL_auth_logOut();

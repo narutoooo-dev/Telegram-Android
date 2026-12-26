@@ -1644,9 +1644,18 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
         globalGradientView.setIsSingleCell(true);
 
         TLRPC.User user = parent.getMessagesController().getUser(did);
-        sharedMediaPreloader = preloader;
+        // A profile/chat opened without a preloader (peer missing
+        // from the active account cache after logout/account switch,
+        // main-tab profile, sheet/preview paths) must still open:
+        // build the preloader from the parent fragment instead of
+        // crashing on preloader.getLastMediaCount().
+        sharedMediaPreloader = preloader != null ? preloader
+                : new SharedMediaPreloader(parent);
         this.delegate = delegate;
-        int[] mediaCount = preloader.getLastMediaCount();
+        int[] mediaCount = sharedMediaPreloader.getLastMediaCount();
+        if (mediaCount == null || mediaCount.length < 9) {
+            mediaCount = new int[]{-1, -1, -1, -1, -1, -1, -1, -1, -1};
+        }
         topicId = sharedMediaPreloader.topicId;
         hasMedia = new int[]{mediaCount[0], mediaCount[1], mediaCount[2], mediaCount[3], mediaCount[4], mediaCount[5], topicId == 0 ? commonGroupsCount : 0, mediaCount[7], mediaCount[8]};
         final TLRPC.ProfileTab main_tab;

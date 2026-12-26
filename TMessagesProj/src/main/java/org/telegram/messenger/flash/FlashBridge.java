@@ -245,6 +245,9 @@ public final class FlashBridge {
                     FlashPush.clearAccountNotifications(slot);
                 } catch (Throwable ignored) {}
                 clearAccountState(slot);
+                FlashWallet.clearAccount(slot);
+                FlashConnection.clearAccount(slot);
+                FlashCalls.clearAccount(slot);
                 new FlashAuth(client()).signOut();
             } catch (Throwable e) {
                 if (e instanceof VirtualMachineError) {
@@ -2425,6 +2428,16 @@ public final class FlashBridge {
                     }
                 }
                 loadDialogs(null);
+            } else if ("chat_boosts".equals(table)) {
+                // Boost granted/removed/expired: dialogs carry the
+                // level badge, profile/appearance refetch status.
+                loadDialogs(null);
+            } else if ("wallet_accounts".equals(table)) {
+                // Admin grant/deduct lands realtime on the wallet
+                // card instead of waiting for a manual reopen.
+                FlashWallet.refresh(currentAccount(), () ->
+                        org.telegram.ui.Wallet.GramWallet
+                                .refreshIfExists(currentAccount()));
             } else if ("freezes".equals(table)) {
                 // Admin freeze/unfreeze (v50 publication): refresh own
                 // restriction status + dialogs live instead of waiting
@@ -3558,7 +3571,7 @@ public final class FlashBridge {
                 dialogsLoadInFlight[currentAccount()] = true;
             }
         }
-        FlashGuard.delayed("bootstrap-watchdog", 15_000, () -> {
+        FlashGuard.delayed("bootstrap-watchdog", 8_000, () -> {
             if (bootstrapInFlight[currentAccount()]) {
                 bootstrapInFlight[currentAccount()] = false;
                 finishDialogsLoad();
@@ -4017,6 +4030,10 @@ public final class FlashBridge {
             } else if (object instanceof TLRPC.TL_channels_readMessageContents) {
                 readMessageContents(
                         ((TLRPC.TL_channels_readMessageContents) object).id, cb);
+            } else if (object instanceof TLRPC.TL_messages_getMessagesViews) {
+                TLRPC.TL_messages_getMessagesViews req =
+                        (TLRPC.TL_messages_getMessagesViews) object;
+                messagesViews(req, cb);
             } else if (object instanceof TLRPC.TL_messages_getOnlines) {
                 chatOnlines(((TLRPC.TL_messages_getOnlines) object).peer, cb);
             } else if (object instanceof TLRPC.TL_messages_getPollResults) {
@@ -5877,6 +5894,17 @@ public final class FlashBridge {
                 ? chat.optInt("_participants_count", participants)
                 : participants;
         result.verified = chat.optBoolean("is_verified", false);
+        // Boost level badge (original Chat.level): server sends
+        // _boost_level/_boosts with dialogs/full; never setting it
+        // hid the boost sign everywhere despite real boosts.
+        if (chat.has("_boost_level") || chat.has("boost_level")) {
+            result.level = chat.optInt("_boost_level",
+                    chat.optInt("boost_level", 0));
+        } else {
+            TLRPC.Chat cachedLevel = cachedChat(result.id);
+            result.level = cachedLevel == null ? 0 : cachedLevel.level;
+        }
+        if (result.level > 0) result.flags |= 1024;
         if (chat.optBoolean("is_official", false)) {
             result.bot_verification_icon = officialIconId();
         }
@@ -7964,7 +7992,7 @@ public final class FlashBridge {
             }
             // Watchdog: a callback that never lands must not block
             // every future resync for the life of the process.
-            FlashGuard.delayed("dialogs-load-watchdog", 20_000, () -> {
+            FlashGuard.delayed("dialogs-load-watchdog", 8_000, () -> {
                 if (dialogsLoadInFlight[currentAccount()]) finishDialogsLoad();
             });
         }
@@ -8369,7 +8397,7 @@ public final class FlashBridge {
                                         Integer prevTop =
                                                 topSeqByChat[currentAccount()].put(chatUuid,
                                                         top.id);
-                                        if (syncTopChats.size() < 40) {
+                                        if (syncTopChats.size() < 12) {
                                             syncTopChats.add(chatUuid);
                                         }
                                         // Top moved past what realtime
@@ -9215,7 +9243,7 @@ public final class FlashBridge {
                         // Watchdog: a hung prefetch must not hang the
                         // open chat; fetch fresh after 12 s.
                         FlashGuard.delayed(
-                                "history-waiter-" + chatUuid, 12_000,
+                                "history-waiter-" + chatUuid, 3_000,
                                 () -> waiter.accept(null));
                         return;
                     }
@@ -9475,17 +9503,17 @@ public final class FlashBridge {
      *  The most recent chats still warm first. */
     private static void prefetchSyncCaches(ArrayList<String> topChats) {
         if (topChats != null) {
-            for (int i = 0; i < topChats.size(); i += 4) {
+            for (int i = 0; i < topChats.size(); i += 2) {
                 ArrayList<String> batch = new ArrayList<>(
                         topChats.subList(i,
-                                Math.min(i + 4, topChats.size())));
+                                Math.min(i + 2, topChats.size())));
                 if (i == 0) {
                     for (String chatUuid : batch) {
                         prefetchHistory(chatUuid);
                     }
                 } else {
                     FlashGuard.delayed("history-prefetch-" + i,
-                            (i / 4) * 800L, () -> {
+                            (i / 2) * 500L, () -> {
                                 for (String chatUuid : batch) {
                                     prefetchHistory(chatUuid);
                                 }
@@ -10182,6 +10210,98 @@ public final class FlashBridge {
     }
 
     // ---------- read receipts / views truth ----------
+
+    /** Original channel views request: the server counts each
+     *  account once per message (message_views unique row), so
+     *  reopening/scrolling/multi-account can never inflate it.
+     *  Previously unhandled: views never incremented at all. */
+    private static void messagesViews(
+            TLRPC.TL_messages_getMessagesViews req, RequestDelegate cb) {
+        try {
+            JSONArray ids = new JSONArray();
+            java.util.ArrayList<Integer> localIds =
+                    new java.util.ArrayList<>();
+            if (req.id != null) {
+                for (Integer id : req.id) {
+                    if (id == null) continue;
+                    String uuid = uuidForInt(id);
+                    if (uuid != null) {
+                        ids.put(uuid);
+                        localIds.add(id);
+                    }
+                }
+            }
+            TLRPC.TL_messages_messageViews res =
+                    new TLRPC.TL_messages_messageViews();
+            if (ids.length() == 0) {
+                if (req.id != null) {
+                    for (int i = 0; i < req.id.size(); i++) {
+                        res.views.add(new TLRPC.TL_messageViews());
+                    }
+                }
+                ok(cb, res);
+                return;
+            }
+            JSONObject args = new JSONObject()
+                    .put("p_ids", ids)
+                    .put("p_increment", req.increment);
+            client().rpc("flash_mark_views", args,
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            java.util.HashMap<String, JSONObject> byId =
+                                    new java.util.HashMap<>();
+                            JSONArray list = rows;
+                            if (rows != null && rows.length() == 1
+                                    && rows.optJSONArray(0) != null) {
+                                list = rows.optJSONArray(0);
+                            }
+                            if (list != null) {
+                                for (int i = 0; i < list.length(); i++) {
+                                    JSONObject row =
+                                            list.optJSONObject(i);
+                                    if (row != null) {
+                                        byId.put(row.optString(
+                                                "message_id", ""), row);
+                                    }
+                                }
+                            }
+                            if (req.id != null) {
+                                for (Integer id : req.id) {
+                                    TLRPC.TL_messageViews view =
+                                            new TLRPC.TL_messageViews();
+                                    String uuid = id == null ? null
+                                            : uuidForInt(id);
+                                    JSONObject row = uuid == null ? null
+                                            : byId.get(uuid);
+                                    if (row != null) {
+                                        view.flags |= 1 | 2;
+                                        view.views = (int) row.optLong(
+                                                "views_count", 0);
+                                        view.forwards = (int) row.optLong(
+                                                "forwards_count", 0);
+                                    }
+                                    res.views.add(view);
+                                }
+                            }
+                            ok(cb, res);
+                        }
+                        @Override public void onError(int code,
+                                                      String msg) {
+                            // Keep last shown counts: empty views
+                            // entries leave the UI untouched.
+                            if (req.id != null) {
+                                for (int i = 0; i < req.id.size(); i++) {
+                                    res.views.add(
+                                            new TLRPC.TL_messageViews());
+                                }
+                            }
+                            ok(cb, res);
+                        }
+                    });
+        } catch (Exception e) {
+            err(cb, 500, "FLASH_ERROR");
+        }
+    }
 
     /** Overwrite the original monotonic read-marker maps with the server
      *  dialog values (heals false two-tick state from older builds). */

@@ -1,7 +1,12 @@
 package org.telegram.messenger.flash;
 
+import android.content.Context;
+import android.content.SharedPreferences;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
@@ -45,6 +50,78 @@ public final class FlashWallet {
     // until a success clears it.
     private static final String[] pendingSignature = new String[4];
     private static final String[] pendingKey = new String[4];
+    // Cached-first wallet: last server balance/address/transactions
+    // per slot+uid, persisted across process death. The original
+    // Wallet screen paints this instantly instead of a false 0 GRAM
+    // and a hanging skeleton while wallet_me/wallet_history are in
+    // flight (2026-12-26); the fresh answer then replaces it.
+    private static final JSONObject[] freshState = new JSONObject[4];
+    private static final String[] freshTxJson = new String[4];
+    // Reentrancy guards: cached paint -> background refresh ->
+    // refreshIfExists -> invalidateState -> getState/history again.
+    // Without change detection that cycle repeats forever (request
+    // storm / stack growth on synchronous callbacks).
+    private static final boolean[] stateRefreshing = new boolean[4];
+    private static final boolean[] historyFetching = new boolean[4];
+
+    private static SharedPreferences cachePrefs() {
+        Context ctx = ApplicationLoader.applicationContext;
+        return ctx == null ? null : ctx.getSharedPreferences(
+                "flash_wallet_cache", Context.MODE_PRIVATE);
+    }
+
+    private static String cacheUid(int s) {
+        SharedPreferences prefs = cachePrefs();
+        return prefs == null ? null : prefs.getString(s + "_uid", null);
+    }
+
+    private static boolean cacheMatches(int s) {
+        String uid = FlashBridge.clientFor(s).getUserId();
+        return uid != null && uid.equals(cacheUid(s));
+    }
+
+    private static void persistCache(int s, String address, String txJson) {
+        try {
+            SharedPreferences prefs = cachePrefs();
+            String uid = FlashBridge.clientFor(s).getUserId();
+            if (prefs == null || uid == null) return;
+            SharedPreferences.Editor e = prefs.edit()
+                    .putString(s + "_uid", uid)
+                    .putLong(s + "_balance", balances[s])
+                    .putLong(s + "_at", System.currentTimeMillis());
+            if (address != null && !address.isEmpty()) {
+                e.putString(s + "_address", address);
+            }
+            if (txJson != null) e.putString(s + "_tx", txJson);
+            e.apply();
+        } catch (Throwable ignored) {}
+    }
+
+    /** Logout/delete-from-device for ONE slot: wallet cache and
+     *  in-memory state of the departing account never paint into
+     *  the next account signed into the same slot. */
+    public static void clearAccount(int account) {
+        int s = slot(account);
+        balanceKnown[s] = false;
+        balances[s] = 0;
+        frozen[s] = false;
+        configKnown[s] = false;
+        lastRefreshAt[s] = 0;
+        pendingSignature[s] = null;
+        pendingKey[s] = null;
+        freshState[s] = null;
+        freshTxJson[s] = null;
+        stateRefreshing[s] = false;
+        historyFetching[s] = false;
+        try {
+            SharedPreferences prefs = cachePrefs();
+            if (prefs != null) {
+                prefs.edit().remove(s + "_uid").remove(s + "_balance")
+                        .remove(s + "_address").remove(s + "_tx")
+                        .remove(s + "_at").apply();
+            }
+        } catch (Throwable ignored) {}
+    }
 
     private static int slot(int account) {
         return FlashSupabaseClient.clampAccount(account);
@@ -65,6 +142,15 @@ public final class FlashWallet {
 
     public static boolean isBalanceKnown(int account) {
         return balanceKnown[slot(account)];
+    }
+
+    /** Server-confirmed balance (earnings withdraw / transfer). */
+    public static void noteBalance(int account, long balance) {
+        int s = slot(account);
+        balances[s] = balance;
+        balanceKnown[s] = true;
+        lastRefreshAt[s] = System.currentTimeMillis();
+        persistCache(s, null, null);
     }
 
     public static boolean isFrozen(int account) {
@@ -101,6 +187,7 @@ public final class FlashWallet {
             configKnown[s] = true;
         }
         lastRefreshAt[s] = System.currentTimeMillis();
+        persistCache(s, me.optString("address", null), null);
     }
 
     public interface FeeCallback {
@@ -209,6 +296,50 @@ public final class FlashWallet {
         final int s = slot(account);
         if (object instanceof TL_wallet.getState
                 || object instanceof TL_wallet.replaceWallet) {
+            if (freshState[s] != null) {
+                JSONObject fresh = freshState[s];
+                freshState[s] = null;
+                FlashBridge.ok(cb, stateOf(s, fresh));
+                return true;
+            }
+            if (cacheMatches(s)) {
+                SharedPreferences prefs = cachePrefs();
+                String address = prefs == null ? null
+                        : prefs.getString(s + "_address", null);
+                if (address != null && !address.isEmpty()) {
+                    balances[s] = prefs.getLong(s + "_balance", 0);
+                    balanceKnown[s] = true;
+                    TL_wallet.TL_walletState cached =
+                            new TL_wallet.TL_walletState();
+                    cached.address = address;
+                    cached.public_key = publicKeyFor(address);
+                    cached.balance = balances[s];
+                    cached.backup_enabled = true;
+                    cached.can_export_phrase = false;
+                    cached.can_enable_backup = false;
+                    FlashBridge.ok(cb, cached);
+                    // Refresh behind the cached paint; only a changed
+                    // balance repaints (no skeleton, no false zero,
+                    // and no refresh->invalidate->refresh cycle).
+                    if (!stateRefreshing[s]) {
+                        stateRefreshing[s] = true;
+                        final long shownBalance = balances[s];
+                        refresh(s, () -> {
+                            stateRefreshing[s] = false;
+                            if (balances[s] == shownBalance) return;
+                            try {
+                                JSONObject me = new JSONObject()
+                                        .put("balance", balances[s])
+                                        .put("address", address);
+                                freshState[s] = me;
+                                org.telegram.ui.Wallet.GramWallet
+                                        .refreshIfExists(s);
+                            } catch (Exception ignored) {}
+                        });
+                    }
+                    return true;
+                }
+            }
             FlashBridge.clientFor(s).rpc("wallet_me", new JSONObject(),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
@@ -269,74 +400,159 @@ public final class FlashWallet {
         return false;
     }
 
+    private static TL_wallet.walletTransactions buildTransactions(
+            int s, JSONArray list, long balance) {
+        TL_wallet.walletTransactions res =
+                new TL_wallet.walletTransactions();
+        res.balance = balance;
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject row = list.optJSONObject(i);
+            if (row == null) continue;
+            TL_wallet.walletTransaction t =
+                    new TL_wallet.walletTransaction();
+            long delta = row.optLong("delta", 0);
+            t.incoming = delta > 0;
+            t.id = row.optString("id", "");
+            t.amount = Math.abs(delta);
+            t.fee = row.optLong("fee", 0);
+            t.comment = row.isNull("comment")
+                    ? null : row.optString("comment");
+            try {
+                t.date = (int) Instant.parse(
+                        row.optString("created_at"))
+                        .getEpochSecond();
+            } catch (Exception ignored) {}
+            String peerUuid = row.isNull("counterparty_id")
+                    ? null : row.optString("counterparty_id");
+            TL_wallet.walletTransactionPeerUser peer =
+                    new TL_wallet.walletTransactionPeerUser();
+            peer.user_id = peerUuid == null ? 0
+                    : FlashBridge.longId(peerUuid);
+            peer.address = peerUuid == null ? ""
+                    : "flash:" + peerUuid;
+            t.peer = peer;
+            res.transactions.add(t);
+        }
+        return res;
+    }
+
+    private static JSONArray txListOf(JSONArray rows) {
+        if (rows == null) return new JSONArray();
+        if (rows.length() == 1 && rows.optJSONArray(0) != null) {
+            return rows.optJSONArray(0);
+        }
+        return rows;
+    }
+
     private static void history(int account, RequestDelegate cb) {
         final int s = slot(account);
+        // Cached-first: last server page paints instantly (or the
+        // honest empty state), fresh page replaces it behind.
+        if (freshTxJson[s] != null) {
+            String json = freshTxJson[s];
+            freshTxJson[s] = null;
+            try {
+                FlashBridge.ok(cb, buildTransactions(s,
+                        new JSONArray(json), balances[s]));
+                return;
+            } catch (Exception ignored) {}
+        }
+        if (cacheMatches(s)) {
+            SharedPreferences prefs = cachePrefs();
+            String json = prefs == null ? null
+                    : prefs.getString(s + "_tx", null);
+            if (json != null) {
+                try {
+                    balances[s] = prefs.getLong(s + "_balance", 0);
+                    balanceKnown[s] = true;
+                    FlashBridge.ok(cb, buildTransactions(s,
+                            new JSONArray(json), balances[s]));
+                    fetchHistoryFresh(s, null);
+                    return;
+                } catch (Exception ignored) {}
+            }
+        }
+        fetchHistoryFresh(s, cb);
+    }
+
+    private static void fetchHistoryFresh(int s, RequestDelegate cb) {
+        if (cb == null) {
+            if (historyFetching[s]) return;
+            historyFetching[s] = true;
+        }
         try {
             JSONObject args = new JSONObject().put("p_limit", 100);
+            // wallet_history and wallet_me in parallel: the old
+            // nested chain doubled the skeleton time.
+            final JSONArray[] histRows = new JSONArray[1];
+            final JSONObject[] meBox = new JSONObject[1];
+            final boolean[] histFailed = new boolean[1];
+            final java.util.concurrent.atomic.AtomicInteger left =
+                    new java.util.concurrent.atomic.AtomicInteger(2);
+            Runnable join = () -> {
+                if (left.decrementAndGet() != 0) return;
+                historyFetching[s] = false;
+                if (histFailed[0]) {
+                    if (cb != null) {
+                        FlashBridge.errSilent(cb,
+                                "WALLET_HISTORY_FAILED");
+                    }
+                    return;
+                }
+                JSONArray list = txListOf(histRows[0]);
+                long balanceBefore = balances[s];
+                if (meBox[0] != null) rememberMe(s, meBox[0]);
+                SharedPreferences prefs = cachePrefs();
+                String cachedTx = prefs == null ? null
+                        : prefs.getString(s + "_tx", null);
+                boolean txChanged = !list.toString().equals(cachedTx);
+                persistCache(s, null, list.toString());
+                if (cb != null) {
+                    FlashBridge.ok(cb, buildTransactions(s, list,
+                            balances[s]));
+                } else if (txChanged || balances[s] != balanceBefore) {
+                    // Repaint only on real change; invalidating on
+                    // every identical page re-entered history() and
+                    // fetched again endlessly.
+                    freshTxJson[s] = list.toString();
+                    AndroidUtilities.runOnUIThread(() -> {
+                        try {
+                            org.telegram.ui.Wallet.GramWallet
+                                    .getInstance(s).getTransactions()
+                                    .invalidate();
+                            org.telegram.ui.Wallet.GramWallet
+                                    .refreshIfExists(s);
+                        } catch (Throwable ignored) {}
+                    });
+                }
+            };
+            FlashBridge.clientFor(s).rpc("wallet_me", new JSONObject(),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            meBox[0] = rows != null && rows.length() > 0
+                                    ? rows.optJSONObject(0) : null;
+                            join.run();
+                        }
+                        @Override public void onError(int c, String m) {
+                            join.run();
+                        }
+                    });
             FlashBridge.clientFor(s).rpc("wallet_history", args,
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
-                            TL_wallet.walletTransactions res =
-                                    new TL_wallet.walletTransactions();
-                            JSONArray list = rows;
-                            if (rows.length() == 1
-                                    && rows.optJSONArray(0) != null) {
-                                list = rows.optJSONArray(0);
-                            }
-                            for (int i = 0; i < list.length(); i++) {
-                                JSONObject row = list.optJSONObject(i);
-                                if (row == null) continue;
-                                TL_wallet.walletTransaction t =
-                                        new TL_wallet.walletTransaction();
-                                long delta = row.optLong("delta", 0);
-                                t.incoming = delta > 0;
-                                t.id = row.optString("id", "");
-                                t.amount = Math.abs(delta);
-                                t.fee = row.optLong("fee", 0);
-                                t.comment = row.isNull("comment")
-                                        ? null : row.optString("comment");
-                                try {
-                                    t.date = (int) Instant.parse(
-                                            row.optString("created_at"))
-                                            .getEpochSecond();
-                                } catch (Exception ignored) {}
-                                String peerUuid = row.isNull("counterparty_id")
-                                        ? null
-                                        : row.optString("counterparty_id");
-                                TL_wallet.walletTransactionPeerUser peer =
-                                        new TL_wallet.walletTransactionPeerUser();
-                                peer.user_id = peerUuid == null ? 0
-                                        : FlashBridge.longId(peerUuid);
-                                peer.address = peerUuid == null ? ""
-                                        : "flash:" + peerUuid;
-                                t.peer = peer;
-                                res.transactions.add(t);
-                            }
-                            FlashBridge.clientFor(s).rpc("wallet_me",
-                                    new JSONObject(),
-                                    new FlashSupabaseClient.Callback<JSONArray>() {
-                                        @Override public void onSuccess(JSONArray r2) {
-                                            JSONObject me = r2.length() > 0
-                                                    ? r2.optJSONObject(0) : null;
-                                            rememberMe(s, me);
-                                            res.balance = me == null
-                                                    ? balances[s]
-                                                    : me.optLong("balance", 0);
-                                            FlashBridge.ok(cb, res);
-                                        }
-                                        @Override public void onError(int c, String m) {
-                                            res.balance = balances[s];
-                                            FlashBridge.ok(cb, res);
-                                        }
-                                    });
+                            histRows[0] = rows;
+                            join.run();
                         }
                         @Override public void onError(int code, String msg) {
-                            FlashBridge.errSilent(cb, "WALLET_HISTORY_FAILED");
+                            histFailed[0] = true;
+                            join.run();
                         }
                     });
         } catch (Exception e) {
             FileLog.e(e);
-            FlashBridge.errSilent(cb, "WALLET_HISTORY_FAILED");
+            if (cb != null) {
+                FlashBridge.errSilent(cb, "WALLET_HISTORY_FAILED");
+            }
         }
     }
 

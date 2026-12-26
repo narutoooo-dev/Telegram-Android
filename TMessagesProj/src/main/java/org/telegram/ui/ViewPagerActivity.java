@@ -92,8 +92,14 @@ public abstract class ViewPagerActivity extends BaseFragment {
                 }
 
                 if (!state.onCreateCalled) {
-                    fragment.onFragmentCreate();
-                    state.onCreateCalled = true;
+                    // A tab whose data is not ready yet (profile tab
+                    // right after logout / account switch: the peer
+                    // is not in the active account cache) returns
+                    // false here. The view is still built below, so
+                    // it must be crash-safe, and onFragmentCreate is
+                    // retried on the next bind instead of being
+                    // marked done with half-initialised state.
+                    state.onCreateCalled = fragment.onFragmentCreate();
                 }
 
                 fragment.setParentLayout(getParentLayout());

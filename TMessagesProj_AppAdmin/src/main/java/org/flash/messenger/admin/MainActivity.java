@@ -912,6 +912,15 @@ public class MainActivity extends Activity {
                 .setCustomView(scroll).show();
     }
 
+    private JSONObject firstRow(JSONArray rows) {
+        if (rows == null || rows.length() == 0) return null;
+        JSONObject row = rows.optJSONObject(0);
+        if (row != null) return row;
+        JSONArray inner = rows.optJSONArray(0);
+        return inner != null && inner.length() > 0
+                ? inner.optJSONObject(0) : null;
+    }
+
     /** Summary preview sheet for form/config actions (original detail cells). */
     private void confirmSummary(String title, String[] labels, String[] values,
                                 String actionLabel, boolean danger, Runnable action) {
@@ -2385,10 +2394,25 @@ public class MainActivity extends Activity {
         info("رصيد داخلي على سيرفرنا فقط، ليس TON ولا بلوكتشين. المنح والخصم والتجميد تُسجَّل في التدقيق.");
         row("منح رصيد محفظة (وحدات كاملة)", null, true, v -> customAmount(
                 "وحدات المحفظة", amount -> {
-                    if (amount == 0) { toast("أدخل مبلغًا غير صفري"); return; }
-                    rpcDone("admin_wallet_adjust", obj("p_user", u.optString("id"),
-                            "p_amount", amount * 1000000000L, "p_note", "admin",
-                            "p_idempotency_key", "admin-wallet-" + java.util.UUID.randomUUID()));
+                    if (amount <= 0) { toast("أدخل مبلغًا موجبًا للمنح"); return; }
+                    confirmSummary("منح رصيد محفظة",
+                        new String[]{"المستخدم", "المبلغ"},
+                        new String[]{u.optString("display_name", ""), "+" + amount + " GRAM"},
+                        "تنفيذ", false,
+                        () -> rpcDone("admin_wallet_adjust", obj("p_user", u.optString("id"),
+                                "p_amount", amount * 1000000000L, "p_note", "admin grant",
+                                "p_idempotency_key", "admin-wallet-" + java.util.UUID.randomUUID())));
+                }));
+        row("خصم رصيد محفظة (وحدات كاملة)", null, true, v -> customAmount(
+                "وحدات المحفظة", amount -> {
+                    if (amount <= 0) { toast("أدخل مبلغًا موجبًا للخصم"); return; }
+                    confirmSummary("خصم رصيد محفظة",
+                        new String[]{"المستخدم", "المبلغ"},
+                        new String[]{u.optString("display_name", ""), "-" + amount + " GRAM"},
+                        "تنفيذ", true,
+                        () -> rpcDone("admin_wallet_adjust", obj("p_user", u.optString("id"),
+                                "p_amount", -amount * 1000000000L, "p_note", "admin deduct",
+                                "p_idempotency_key", "admin-wallet-" + java.util.UUID.randomUUID())));
                 }));
         row("تجميد المحفظة", null, true, v -> rpcDone("admin_wallet_freeze",
                 obj("p_user", u.optString("id"), "p_frozen", true, "p_reason", "admin")));
@@ -2950,6 +2974,46 @@ public class MainActivity extends Activity {
                         "توثيق رسمي من ممثلي التطبيق", false,
                         () -> flag("admin_set_chat_flag", c.optString("id"),
                                 "is_official", !c.optBoolean("is_official"))));
+        shadow();
+        header("Boost والمستوى");
+        final LinearLayout boostBox = new LinearLayout(this);
+        boostBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(boostBox, LayoutHelper.createLinear(
+                LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        rpc("flash_boost_status", obj("p_chat", c.optString("id")),
+                (rows, error) -> ui(() -> {
+                    JSONObject st = firstRow(rows);
+                    if (st == null) {
+                        detailRowInto(boostBox, "Boost", "تعذّر التحميل", false);
+                        return;
+                    }
+                    detailRowInto(boostBox, "عدد Boosts",
+                            String.valueOf(st.optLong("boosts")), true);
+                    detailRowInto(boostBox, "المستوى",
+                            String.valueOf(st.optLong("level")), true);
+                    detailRowInto(boostBox, "للمستوى التالي",
+                            String.valueOf(st.optLong("next_level_boosts")), false);
+                }));
+        row("منح Boost واحد", null, true, v -> confirmSummary("منح Boost",
+                new String[]{"القناة/المجموعة", "المقدار"},
+                new String[]{c.optString("title", ""), "+1 Boost"},
+                "تنفيذ", false,
+                () -> rpcDone("admin_boost_grant", obj(
+                        "p_chat", c.optString("id"),
+                        "p_multiplier", 1, "p_source", "admin"))));
+        row("إزالة أحدث Boost إداري", null, false, v -> select("chat_boosts",
+                "select=id,created_at&chat_id=eq." + c.optString("id")
+                        + "&source=eq.admin&order=created_at.desc&limit=1",
+                (rows, error) -> ui(() -> {
+                    JSONObject b = firstRow(rows);
+                    if (b == null) { toast("لا يوجد Boost إداري لإزالته"); return; }
+                    confirmSummary("إزالة Boost",
+                        new String[]{"القناة/المجموعة"},
+                        new String[]{c.optString("title", "")},
+                        "تنفيذ", true,
+                        () -> rpcDone("admin_boost_remove",
+                                obj("p_boost", b.optString("id"))));
+                })));
         shadow();
         header("التجميد");
         row("channel".equals(c.optString("type"))

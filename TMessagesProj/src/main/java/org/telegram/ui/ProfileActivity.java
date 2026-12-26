@@ -2542,6 +2542,15 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                 needSendMessage = true;
             }
         }
+        // The shared-media preloader must exist even when this profile
+        // cannot be resolved yet (peer missing from the active
+        // account cache, e.g. right after an explicit logout or an
+        // account switch): the early returns below used to skip its
+        // creation, then createView built SharedMediaLayout with a
+        // null preloader and crashed the whole app (2026-12-26).
+        if (sharedMediaPreloader == null) {
+            sharedMediaPreloader = new SharedMediaLayout.SharedMediaPreloader(this);
+        }
         if (userId != 0) {
             dialogId = arguments.getLong("dialog_id", 0);
             if (dialogId != 0) {
@@ -4134,6 +4143,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             initialTab = SharedMediaLayout.TAB_GROUPUSERS;
         }
         createHeaderBar(context);
+        if (sharedMediaPreloader == null) {
+            sharedMediaPreloader = new SharedMediaLayout.SharedMediaPreloader(this);
+            sharedMediaPreloader.addDelegate(this);
+        }
         sharedMediaLayout = new SharedMediaLayout(context, did, sharedMediaPreloader, userInfo != null ? userInfo.common_chats_count : 0, sortedUsers, chatInfo, userInfo, initialTab, initialStoryAlbum, this, this, SharedMediaLayout.VIEW_TYPE_PROFILE_ACTIVITY, contentResourcesProvider, getBaseSimpleGlass().factory) {
             @Override
             protected int processColor(int color) {
@@ -8970,7 +8983,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             return;
         }
         int id = sharedMediaLayout.getClosestTab();
-        int[] mediaCount = sharedMediaPreloader.getLastMediaCount();
+        int[] mediaCount = sharedMediaPreloader != null ? sharedMediaPreloader.getLastMediaCount() : new int[]{-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
         if (id == SharedMediaLayout.TAB_PHOTOVIDEO) {
             if (mediaCount[MediaDataController.MEDIA_VIDEOS_ONLY] <= 0 && mediaCount[MediaDataController.MEDIA_PHOTOS_ONLY] <= 0) {
                 if (mediaCount[MediaDataController.MEDIA_PHOTOVIDEO] <= 0) {
