@@ -5829,6 +5829,7 @@ public class MainActivity extends Activity {
                             && !"null".equals(chatUsername)) {
                         chat += " (@" + chatUsername + ")";
                     }
+                    final String chatLabel = chat;
                     String creator = g.optString("creator_username", "");
                     detailRowInto(detailBox, "القناة", chat, true);
                     detailRowInto(detailBox, "المنشئ",
@@ -5893,7 +5894,7 @@ public class MainActivity extends Activity {
                                         "إيقاف هذا السحب",
                                         new String[]{"القناة", "الحجز",
                                                 "الأثر"},
-                                        new String[]{chat,
+                                        new String[]{chatLabel,
                                                 g.optLong("stars_escrowed")
                                                         + " نجمة",
                                                 "يُلغى السحب وتعود النجوم المحجوزة إلى المنشئ ويُسجَّل في التدقيق"},
@@ -5927,7 +5928,7 @@ public class MainActivity extends Activity {
                                             ? "إيقاف سحوبات القناة"
                                             : "تفعيل سحوبات القناة",
                                     new String[]{"القناة", "الأثر"},
-                                    new String[]{chat, channelEnabled
+                                    new String[]{chatLabel, channelEnabled
                                             ? "لن يستطيع مسؤولوها بدء سحب جديد حتى التفعيل"
                                             : "يستطيع مسؤولوها بدء السحوبات من جديد"},
                                     channelEnabled ? "إيقاف" : "تفعيل",
@@ -5952,7 +5953,7 @@ public class MainActivity extends Activity {
                                 null, false, v -> confirmSummary(
                                         "إلغاء الجوائز غير المستبدلة",
                                         new String[]{"القناة", "الأثر"},
-                                        new String[]{chat,
+                                        new String[]{chatLabel,
                                                 "تصبح الجوائز الصادرة غير قابلة للاستبدال ويُسجَّل في التدقيق"},
                                         "إلغاء الجوائز", true,
                                         () -> rpc(
@@ -6985,6 +6986,7 @@ public class MainActivity extends Activity {
         });
     }
 }
+
 
 
 
