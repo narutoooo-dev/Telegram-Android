@@ -242,6 +242,10 @@ public final class BulletinFactory {
                     ar = "وصلت إلى حد الهدايا المثبتة.";
                     en = "You've reached the pinned gifts limit.";
                     break;
+                case "STORY_EDITING_DISABLED":
+                    ar = "تعديل القصص متوقف حاليًا من الإدارة.";
+                    en = "Story editing is currently disabled by the administration.";
+                    break;
                 case "INSUFFICIENT_BALANCE":
                     ar = "الرصيد غير كافٍ لإتمام التحويل مع الرسوم.";
                     en = "Insufficient balance for this transfer including the fee.";

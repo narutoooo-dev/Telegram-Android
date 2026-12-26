@@ -2143,7 +2143,9 @@ public final class FlashBridge {
                     updates.updates.add(update);
                     pushUpdates(updates);
                 });
-            } else if ("stories".equals(table) || "story_views".equals(table)
+            } else if ("stories".equals(table)
+                    || "story_audience_events".equals(table)
+                    || "story_views".equals(table)
                     || "story_reactions".equals(table)
                     || "story_albums".equals(table)
                     || "story_album_items".equals(table)) {

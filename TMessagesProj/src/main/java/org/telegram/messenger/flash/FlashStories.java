@@ -1203,45 +1203,82 @@ public final class FlashStories {
     private static void edit(TL_stories.TL_stories_editStory req, RequestDelegate cb) {
         String storyId = FlashBridge.uuidForInt(req.id);
         if (storyId == null) { FlashBridge.err(cb, 400, "STORY_ID_INVALID"); return; }
+        // TL flags: 1 media, 2 caption+entities, 4 privacy rules,
+        // 8 media_areas, 16 music. Only flagged fields are sent;
+        // the atomic RPC changes exactly those and never expires_at,
+        // so caption-only cannot widen a restricted audience and
+        // audience-only cannot erase caption/links/stickers.
+        final int flags = req.flags;
         peerIds(req.peer, (authorId, chatId, peer) -> {
-            Runnable save = () -> {
+            java.util.function.BiConsumer<JSONObject, String> save = (media, kind) -> {
                 try {
-                    Privacy privacy = parsePrivacy(req.privacy_rules);
-                    JSONObject row = new JSONObject()
-                            .put("caption", req.caption == null ? "" : req.caption)
-                            .put("caption_entities",
-                                    FlashBridge.entitiesJson(req.entities))
-                            .put("media_areas", mediaAreasJson(req.media_areas))
-                            .put("privacy", privacy.value)
-                            .put("privacy_allow_users", privacy.allow)
-                            .put("privacy_disallow_users", privacy.disallow)
-                            .put("edited_at", Instant.now().toString());
-                    updateStoryRow(storyId, row, peer, cb, true);
+                    JSONObject args = new JSONObject()
+                            .put("p_story", storyId)
+                            .put("p_flags", flags);
+                    if ((flags & 2) != 0) {
+                        args.put("p_caption", req.caption == null ? "" : req.caption)
+                                .put("p_caption_entities",
+                                        FlashBridge.entitiesJson(req.entities));
+                    }
+                    if ((flags & 8) != 0) {
+                        args.put("p_media_areas", mediaAreasJson(req.media_areas));
+                    }
+                    if ((flags & 4) != 0) {
+                        Privacy privacy = parsePrivacy(req.privacy_rules);
+                        args.put("p_privacy", privacy.value)
+                                .put("p_allow", privacy.allow)
+                                .put("p_disallow", privacy.disallow);
+                    }
+                    if ((flags & 1) != 0 && media != null) {
+                        args.put("p_media", media)
+                                .put("p_kind", storyKind(kind, media));
+                    }
+                    FileLog.d("FlashStories edit flags=" + flags);
+                    FlashBridge.client().rpc("flash_edit_story", args,
+                            new FlashSupabaseClient.Callback<JSONArray>() {
+                                @Override public void onSuccess(JSONArray rows) {
+                                    JSONObject story = rpcObject(rows);
+                                    if (story == null) {
+                                        FlashBridge.err(cb, 403, "STORY_EDIT_FORBIDDEN");
+                                        return;
+                                    }
+                                    TLRPC.TL_updates updates = new TLRPC.TL_updates();
+                                    TL_stories.TL_updateStory update =
+                                            new TL_stories.TL_updateStory();
+                                    update.peer = peer;
+                                    update.story = toStory(story);
+                                    updates.updates.add(update);
+                                    updates.date = (int) (System.currentTimeMillis() / 1000);
+                                    FlashBridge.ok(cb, updates);
+                                }
+                                @Override public void onError(int code, String msg) {
+                                    String m = msg == null ? "" : msg;
+                                    if (m.contains("story_editing_disabled")) {
+                                        FlashBridge.err(cb, 403, "STORY_EDITING_DISABLED");
+                                    } else if (m.contains("story_not_found")) {
+                                        FlashBridge.err(cb, 404, "STORY_NOT_FOUND");
+                                    } else {
+                                        FlashBridge.err(cb, 403, "STORY_EDIT_FORBIDDEN");
+                                    }
+                                }
+                            });
                 } catch (Exception e) {
                     FlashBridge.err(cb, 500, "FLASH_ERROR");
                 }
             };
-            if (req.media == null) {
-                save.run();
-            } else {
+            if ((flags & 1) != 0 && req.media != null) {
                 FlashBridge.uploadInputMedia(req.media, "stories",
                         FlashBridge.client().getUserId(), (media, kind) -> {
-                            if (media == null) { save.run(); return; }
-                            try {
-                                FlashBridge.client().update("stories",
-                                        "id=eq." + storyId,
-                                        new JSONObject().put("media", media)
-                                                .put("kind", storyKind(kind, media)),
-                                        new FlashSupabaseClient.Callback<JSONArray>() {
-                                            @Override public void onSuccess(JSONArray rows) {
-                                                save.run();
-                                            }
-                                            @Override public void onError(int code, String msg) {
-                                                save.run();
-                                            }
-                                        });
-                            } catch (Exception e) { save.run(); }
+                            if (media == null) {
+                                // Never save the rest silently when the
+                                // requested media replacement failed.
+                                FlashBridge.err(cb, 500, "STORY_MEDIA_UPLOAD_FAILED");
+                                return;
+                            }
+                            save.accept(media, kind);
                         });
+            } else {
+                save.accept(null, null);
             }
         });
     }
@@ -1975,6 +2012,40 @@ public final class FlashStories {
             }
             return;
         }
+        if ("story_audience_events".equals(table)) {
+            // Audience narrowed/widened: a removed viewer receives no
+            // stories UPDATE through RLS realtime, so this per-viewer
+            // event is the removal signal. Added: fetch + push story.
+            String storyId = row.optString("story_id", "");
+            String authorId = row.optString("author_id", "");
+            if (storyId.isEmpty() || authorId.isEmpty()) return;
+            TLRPC.TL_updates updates = new TLRPC.TL_updates();
+            TL_stories.TL_updateStory update = new TL_stories.TL_updateStory();
+            TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
+            peer.user_id = FlashBridge.longId(authorId);
+            update.peer = peer;
+            if ("removed".equals(row.optString("change"))) {
+                TL_stories.TL_storyItemDeleted deleted =
+                        new TL_stories.TL_storyItemDeleted();
+                deleted.id = FlashBridge.intId(storyId);
+                update.story = deleted;
+                updates.updates.add(update);
+                FlashBridge.pushUpdates(updates);
+            } else {
+                FlashBridge.client().select("stories",
+                        "id=eq." + storyId + "&select=*",
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                            @Override public void onSuccess(JSONArray rows) {
+                                if (rows.length() > 0 && rows.optJSONObject(0) != null) {
+                                    realtime("stories", "UPDATE",
+                                            rows.optJSONObject(0), null);
+                                }
+                            }
+                            @Override public void onError(int code, String msg) {}
+                        });
+            }
+            return;
+        }
         if ("stories".equals(table)) {
             TLRPC.TL_updates updates = new TLRPC.TL_updates();
             TL_stories.TL_updateStory update = new TL_stories.TL_updateStory();
@@ -2018,6 +2089,7 @@ public final class FlashStories {
         }
     }
 }
+
 
 
 
