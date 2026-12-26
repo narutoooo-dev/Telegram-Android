@@ -81,7 +81,8 @@ public final class FlashSessions {
             if (!client.isLoggedIn() || client.getUserId() == null) return;
             SharedPreferences p = prefs();
             long now = System.currentTimeMillis();
-            String throttleKey = "last_register_at_" + client.getUserId();
+            final String boundUid = client.getUserId();
+            String throttleKey = "last_register_at_" + boundUid;
             if (!force
                     && now - p.getLong(throttleKey, 0) < 6 * 3600_000L) {
                 return;
@@ -114,7 +115,8 @@ public final class FlashSessions {
                                                     + client.getUserId(),
                                             System.currentTimeMillis())
                                     .apply();
-                            if (row.optBoolean("revoked", false)) {
+                            if (row.optBoolean("revoked", false)
+                                    && boundUid.equals(client.getUserId())) {
                                 // Owner terminated this device from
                                 // Settings > Devices on another device.
                                 FileLog.d("FlashSessions: session revoked"
@@ -139,3 +141,4 @@ public final class FlashSessions {
         }
     }
 }
+

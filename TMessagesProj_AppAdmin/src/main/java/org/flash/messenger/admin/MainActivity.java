@@ -197,7 +197,12 @@ public class MainActivity extends Activity {
         // Synchronous commit: rotation revokes the old refresh token
         // server-side, so the new pair must reach disk before use or
         // process death strands the app with a dead refresh token.
-        store.putAll(session);
+        store.acquireProcessLock();
+        try {
+            store.putAll(session);
+        } finally {
+            store.releaseProcessLock();
+        }
     }
 
     /** Last server-verified admin profile, display cache only. */
@@ -232,7 +237,13 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {}
         token = null;
         refreshToken = null;
-        store.clear("token", "refresh");
+        adminAccountId = null;
+        store.acquireProcessLock();
+        try {
+            store.clear("token", "refresh");
+        } finally {
+            store.releaseProcessLock();
+        }
     }
 
     /** The ONLY path back to login besides explicit logout: the server
@@ -1173,7 +1184,34 @@ public class MainActivity extends Activity {
     private int refreshSession(String staleAccessToken) {
         synchronized (refreshLock) {
             retriedRefresh = false;
-            return refreshSessionLocked(staleAccessToken);
+            boolean lockHeld = store == null
+                    || store.acquireProcessLock();
+            try {
+                if (store != null) {
+                    String storedRefresh = store.getFresh("refresh");
+                    if (storedRefresh != null
+                            && !storedRefresh.equals(refreshToken)) {
+                        // Another Admin process rotated: adopt its
+                        // pair instead of presenting the old token.
+                        token = store.getFresh("token");
+                        refreshToken = storedRefresh;
+                        String subject = FlashSessionStore
+                                .jwtSubject(token);
+                        if (subject != null) adminAccountId = subject;
+                        if (token != null && FlashSessionStore
+                                .jwtSecondsLeft(token) > 60) {
+                            return REFRESH_OK;
+                        }
+                    } else if (!lockHeld) {
+                        // Rotation in flight elsewhere: transient,
+                        // session kept, never present superseded.
+                        return REFRESH_TRANSIENT;
+                    }
+                }
+                return refreshSessionLocked(staleAccessToken);
+            } finally {
+                if (store != null) store.releaseProcessLock();
+            }
         }
     }
 
@@ -1449,12 +1487,16 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if (outcome == REFRESH_TRANSIENT && token == null) {
-                    ui(this::showRestoreRetry);
+                    ui(() -> {
+                        if (!homeShownFromCache) showRestoreRetry();
+                    });
                     return;
                 }
             }
-            requestInternal("POST", BASE + "/rest/v1/rpc/admin_me",
-                    new JSONObject(), true, false, (rows, error, code) -> ui(() -> {
+            // request() = 30 s total deadline + exactly-once, so a
+            // lost admin_me answer can never hang restore forever.
+            request("POST", BASE + "/rest/v1/rpc/admin_me",
+                    new JSONObject(), true, (rows, error) -> ui(() -> {
                 JSONObject me = rows != null && rows.length() > 0
                         ? rows.optJSONObject(0) : null;
                 String role = me == null ? "" : me.optString("role", "");
@@ -1477,6 +1519,14 @@ public class MainActivity extends Activity {
                 } else if (token == null && refreshToken == null) {
                     // Refresh was definitively rejected and endSession
                     // already routed to login.
+                } else if (homeShownFromCache) {
+                    // Transient failure with a cached home on screen:
+                    // keep it (session saved), re-verify shortly.
+                    homeShownFromCache = false;
+                    toast("تعذّر الاتصال الآن. جلستك محفوظة.");
+                    deadlineScheduler.schedule(this::verifyAdmin,
+                            30_000,
+                            java.util.concurrent.TimeUnit.MILLISECONDS);
                 } else {
                     showRestoreRetry();
                 }
@@ -7040,6 +7090,8 @@ public class MainActivity extends Activity {
         HttpURLConnection conn = (HttpURLConnection) new URL(
                 BASE + "/storage/v1/object/content/" + path).openConnection();
         conn.setRequestMethod("POST");
+        conn.setConnectTimeout(6000);
+        conn.setReadTimeout(60000);
         conn.setDoOutput(true);
         conn.setRequestProperty("apikey", KEY);
         conn.setRequestProperty("Authorization", "Bearer " + token);

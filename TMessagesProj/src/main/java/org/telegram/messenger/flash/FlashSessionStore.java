@@ -108,13 +108,26 @@ public final class FlashSessionStore {
     private java.io.RandomAccessFile lockFile;
     private java.nio.channels.FileLock fileLock;
 
-    public void acquireProcessLock() {
+    private boolean processLockHeld;
+    private boolean sameJvmOverlap;
+
+    /**
+     * Returns true when rotation may safely present the refresh
+     * token: OS file lock held, or same-JVM overlap (per-store JVM
+     * lock already serialises this process). False means another
+     * process held the lock for the whole wait: presenting a
+     * possibly-superseded token then could kill the session family,
+     * so refresh must adopt/retry instead.
+     */
+    public boolean acquireProcessLock() {
         int depth = lockDepth();
         if (depth > 0) {
             setLockDepth(depth + 1);
-            return;
+            return processLockHeld;
         }
         jvmLock().lock();
+        processLockHeld = true;
+        sameJvmOverlap = false;
         try {
             java.io.File dir = appContext.getFilesDir();
             if (dir != null) {
@@ -125,13 +138,18 @@ public final class FlashSessionStore {
                             "rw");
                 }
                 long deadline = System.currentTimeMillis() + 10_000;
-                while (fileLock == null
+                while (fileLock == null && processLockHeld
                         && System.currentTimeMillis() < deadline) {
                     try {
                         fileLock = lockFile.getChannel().tryLock();
+                    } catch (java.nio.channels.OverlappingFileLockException e) {
+                        // Same JVM, another store instance: the
+                        // per-store JVM lock above is the guard.
+                        sameJvmOverlap = true;
+                        fileLock = null;
+                        break;
                     } catch (Throwable ignored) {
-                        // OverlappingFileLockException etc.: fall
-                        // through to the timed wait / JVM lock only.
+                        processLockHeld = false;
                         break;
                     }
                     if (fileLock == null) {
@@ -151,7 +169,14 @@ public final class FlashSessionStore {
             // Lock unavailable: JVM lock + server reuse window still
             // protect the session; never block login/refresh on it.
         }
+        if (fileLock == null && !sameJvmOverlap
+                && appContext.getFilesDir() != null) {
+            // Another process held it for the full wait (or the lock
+            // file failed): caller must not present the token.
+            processLockHeld = false;
+        }
         setLockDepth(1);
+        return processLockHeld;
     }
 
     public void releaseProcessLock() {
@@ -161,6 +186,8 @@ public final class FlashSessionStore {
             return;
         }
         setLockDepth(0);
+        processLockHeld = false;
+        sameJvmOverlap = false;
         try {
             if (fileLock != null) {
                 try { fileLock.release(); } catch (Throwable ignored) {}

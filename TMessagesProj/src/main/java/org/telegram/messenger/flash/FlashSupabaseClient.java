@@ -554,6 +554,19 @@ public final class FlashSupabaseClient {
         }
         refreshRetryAttempt = 0;
         scheduleProactiveRefresh();
+        if (refresh != null && !refresh.equals(store.get("refresh_token"))) {
+            // Commit/encrypt failed: in-memory session is live but a
+            // kill now would strand the superseded pair. Retry the
+            // synchronous save shortly while tokens still match.
+            try {
+                refreshScheduler.schedule(() -> {
+                    if (refresh.equals(refreshToken)
+                            && uid != null && uid.equals(userId)) {
+                        saveSession(access, refresh, uid);
+                    }
+                }, 5_000, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private synchronized void saveSessionLocked(String access, String refresh,
@@ -1024,8 +1037,25 @@ public final class FlashSupabaseClient {
         // Cross-process single-flight: only one process rotates the
         // refresh token at a time; the others adopt the committed
         // pair from disk instead of presenting a superseded token.
-        store.acquireProcessLock();
+        boolean lockHeld = store.acquireProcessLock();
         try {
+            if (!lockHeld) {
+                // Another process is rotating right now. Adopt its
+                // committed pair if it landed; otherwise retry
+                // shortly. NEVER present our possibly-superseded
+                // token without the lock (reuse can revoke the
+                // whole session family = forced login).
+                String storedRefresh = store.getFresh("refresh_token");
+                if (storedRefresh != null
+                        && !storedRefresh.equals(refreshToken)) {
+                    return refreshOnceLocked(staleAccessToken, force);
+                }
+                FileLog.e("FlashSupabaseClient refresh deferred:"
+                        + " process lock busy account=" + account);
+                scheduleRefreshRetry(5_000);
+                return accessToken != null
+                        && FlashSessionStore.jwtSecondsLeft(accessToken) > 0;
+            }
             return refreshOnceLocked(staleAccessToken, force);
         } finally {
             store.releaseProcessLock();
@@ -1161,10 +1191,26 @@ public final class FlashSupabaseClient {
                 // probes of this token; a fresh login (phone screen,
                 // same account slot, no data loss) or a newer stored
                 // pair replaces it. Never Welcome for this alone.
+                boolean confirmedDead = usedRefreshToken.equals(
+                        rejectedRefreshToken)
+                        && System.currentTimeMillis() - rejectedRefreshAtMs
+                        >= 55_000;
                 rejectedRefreshToken = usedRefreshToken;
                 rejectedRefreshAtMs = System.currentTimeMillis();
                 refreshBackoffUntilMs =
                         System.currentTimeMillis() + 300_000;
+                if (!confirmedDead) {
+                    // First definitive-looking rejection can be a
+                    // rotation race / lost response: keep the
+                    // signed-in shell, probe again after the reuse
+                    // spacing, and only route to login if the same
+                    // token is rejected again. No login bounce on
+                    // one race.
+                    scheduleRefreshRetry(65_000);
+                    FileLog.e("FlashSupabaseClient refresh rejected;"
+                            + " session kept, re-probe scheduled");
+                    return false;
+                }
                 if (accessToken == null
                         || FlashSessionStore.jwtSecondsLeft(accessToken) <= 0) {
                     // No usable access token and the refresh token is
