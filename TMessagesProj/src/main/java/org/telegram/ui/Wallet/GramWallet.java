@@ -266,6 +266,20 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
         return state.balance;
     }
 
+    /** Balance state actually arrived (unknown balance is not 0). */
+    public boolean hasBalanceState() {
+        return state instanceof TL_wallet.TL_walletState;
+    }
+
+    /** Refresh an existing instance only (network return); never
+     *  creates a wallet for an account that never opened one. */
+    public static void refreshIfExists(int account) {
+        GramWallet instance = Instance[account];
+        if (instance != null) {
+            AndroidUtilities.runOnUIThread(instance::invalidateState);
+        }
+    }
+
     public boolean isBackupEnabled() {
         if (!(state instanceof TL_wallet.TL_walletState)) return false;
         final TL_wallet.TL_walletState state = (TL_wallet.TL_walletState) this.state;
@@ -538,15 +552,28 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
     }
 
     private int requestingStateId = -1;
+    private int stateRequestAttempts;
 
     private void requestState() {
         log("requesting state");
         requestingStateId = getConnectionsManager().sendRequestTyped(new TL_wallet.getState(), AndroidUtilities::runOnUIThread, (state, err) -> {
             requestingStateId = -1;
             if (state == null) {
-                err("requesting gasless info: " + (err != null ? err.text : "NULL_ERROR"));
+                err("requesting state: " + (err != null ? err.text : "NULL_ERROR"));
+                // wallet_me had no retry/watchdog: one lost answer
+                // left balance at a fake 0 / insufficient forever.
+                // Retry with capped backoff; the client deadline
+                // guarantees this callback always lands.
+                int attempt = ++stateRequestAttempts;
+                long delay = attempt <= 1 ? 2_000
+                        : attempt == 2 ? 5_000
+                        : attempt == 3 ? 10_000 : 30_000;
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (requestingStateId < 0) requestState();
+                }, delay);
                 return;
             }
+            stateRequestAttempts = 0;
             final long now = System.currentTimeMillis();
             if (state instanceof TL_wallet.TL_walletState && this.state instanceof TL_wallet.TL_walletState && balanceFromStreaming) {
                 final TL_wallet.TL_walletState oldState = (TL_wallet.TL_walletState) this.state;
@@ -2058,10 +2085,17 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
                 ? sendMessages.createSendingGramTransfer(user, address, amount, comment, false, false, random_id)
                 : null;
         transaction.localMessageId = localMessage == null ? 0 : localMessage.getId();
+        long internalFee = org.telegram.messenger.flash.FlashWallet
+                .feeForAmount(currentAccount, amount);
+        if (internalFee >= 0) transaction.fee = internalFee;
         if (whenQueued != null) whenQueued.run(transaction);
-        if (whenSent != null) whenSent.run(null);
+        // whenSent is NOT optimistic anymore: the original button
+        // stays loading until the server result (or the client
+        // deadline) lands, so insufficient/frozen/timeout are shown
+        // on this screen instead of a false success navigation.
         final long recipientId = user != null ? user.id : 0;
-        org.telegram.messenger.flash.FlashWallet.transfer(recipientId, amount, comment, random_id, error -> {
+        org.telegram.messenger.flash.FlashWallet.transfer(currentAccount,
+                recipientId, address, amount, comment, random_id, error -> {
             AndroidUtilities.runOnUIThread(() -> {
                 transaction.pending = false;
                 transaction.failed = error != null;
@@ -2069,10 +2103,16 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
                     transaction.id = "flash:" + random_id;
                 }
                 sendMessages.completeSendingGramTransfer(localMessage, null, error == null);
-                if (error != null) BulletinFactory.showError(error);
+                if (error != null && whenSent == null) {
+                    BulletinFactory.showError(error);
+                }
                 getTransactions().invalidate();
                 invalidateState();
+                // Short safe balance poll after transfer/grant: no
+                // realtime publication for wallet_accounts exists.
+                AndroidUtilities.runOnUIThread(this::invalidateState, 3_000);
                 onWalletPageUpdate();
+                if (whenSent != null) whenSent.run(error);
             });
         });
     }
@@ -2081,7 +2121,8 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
                       TL_wallet.nftItem collectible, String domain, Utilities.Callback<String> whenSent,
                       Utilities.Callback<TL_wallet.walletTransaction> whenQueued, GramWalletTonConnect.Transaction raw,
                       GramWalletTonConnect.Transaction rawGasless, PreparedMessage prepared) {
-        if (org.telegram.messenger.flash.FlashWallet.isInternalAddress(getAddress())
+        if ((org.telegram.messenger.flash.FlashWallet.isInternalAddress(getAddress())
+                || org.telegram.messenger.flash.FlashWallet.isInternalAddress(address))
                 && collectible == null && raw == null && prepared == null) {
             sendInternal(user, address, amount, comment, whenSent, whenQueued);
             return;
@@ -2757,7 +2798,20 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
 
     private final HashMap<Long, TL_wallet.walletUserAddress> cachedWalletResolvesByUser = new HashMap<>();
     private final HashMap<String, TL_wallet.walletUserAddress> cachedWalletResolvesByAddress = new HashMap<>();
-    public void resolveWallet(TLRPC.User user, boolean force, Utilities.Callback2<TL_wallet.walletUserAddress, String /* error */> whenDone) {
+    public void resolveWallet(TLRPC.User user, boolean force,
+            Utilities.Callback2<TL_wallet.walletUserAddress, String> rawWhenDone) {
+        // Exactly once + watchdog: a lost wallet_peer answer used to
+        // leave loadingRecipient (and the send button) spinning.
+        final java.util.concurrent.atomic.AtomicBoolean answered =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Utilities.Callback2<TL_wallet.walletUserAddress, String> whenDone =
+                (w, e) -> {
+                    if (answered.compareAndSet(false, true)) {
+                        rawWhenDone.run(w, e);
+                    }
+                };
+        AndroidUtilities.runOnUIThread(
+                () -> whenDone.run(null, "WALLET_RESOLVE_TIMEOUT"), 30_000);
         if (user == null) {
             whenDone.run(null, null);
             return;
@@ -2785,9 +2839,33 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
             whenDone.run(resolved, null);
         });
     }
-    public void resolveWallet(String address, Utilities.Callback2<TL_wallet.walletUserAddress, String /* error */> whenDone) {
+    public void resolveWallet(String address,
+            Utilities.Callback2<TL_wallet.walletUserAddress, String> rawWhenDone) {
+        final java.util.concurrent.atomic.AtomicBoolean answered =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Utilities.Callback2<TL_wallet.walletUserAddress, String> whenDone =
+                (w, e) -> {
+                    if (answered.compareAndSet(false, true)) {
+                        rawWhenDone.run(w, e);
+                    }
+                };
+        AndroidUtilities.runOnUIThread(
+                () -> whenDone.run(null, "WALLET_RESOLVE_TIMEOUT"), 30_000);
         if (address == null) {
             whenDone.run(null, null);
+            return;
+        }
+        if (org.telegram.messenger.flash.FlashWallet
+                .isInternalAddress(address)) {
+            TL_wallet.walletUserAddress resolved =
+                    new TL_wallet.walletUserAddress();
+            resolved.address = address;
+            String uuid = org.telegram.messenger.flash.FlashWallet
+                    .uuidOfAddress(address);
+            resolved.user_id = uuid == null ? 0
+                    : org.telegram.messenger.flash.FlashBridge.longId(uuid);
+            cachedWalletResolvesByAddress.put(address, resolved);
+            whenDone.run(resolved, null);
             return;
         }
         if (cachedWalletResolvesByAddress.containsKey(address)) {
@@ -4275,4 +4353,5 @@ public class GramWallet implements GramWalletStreaming.IGramWalletStreamingSubsc
     }
 
 }
+
 

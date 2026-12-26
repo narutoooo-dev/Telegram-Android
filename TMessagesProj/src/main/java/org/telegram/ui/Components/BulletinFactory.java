@@ -242,6 +242,49 @@ public final class BulletinFactory {
                     ar = "وصلت إلى حد الهدايا المثبتة.";
                     en = "You've reached the pinned gifts limit.";
                     break;
+                case "INSUFFICIENT_BALANCE":
+                    ar = "الرصيد غير كافٍ لإتمام التحويل مع الرسوم.";
+                    en = "Insufficient balance for this transfer including the fee.";
+                    break;
+                case "WALLET_FROZEN":
+                    ar = "المحفظة مجمّدة حاليًا، ولا يمكن إتمام التحويل.";
+                    en = "Your wallet is currently frozen.";
+                    break;
+                case "RECIPIENT_WALLET_FROZEN":
+                    ar = "محفظة المستلم مجمّدة حاليًا.";
+                    en = "The recipient's wallet is currently frozen.";
+                    break;
+                case "DAILY_LIMIT_EXCEEDED":
+                    ar = "تم بلوغ الحد اليومي للتحويلات.";
+                    en = "The daily transfer limit has been reached.";
+                    break;
+                case "AMOUNT_TOO_SMALL":
+                    ar = "المبلغ أصغر من الحد الأدنى للتحويل.";
+                    en = "The amount is below the minimum transfer amount.";
+                    break;
+                case "WALLET_DISABLED":
+                    ar = "المحفظة غير مفعّلة حاليًا.";
+                    en = "The wallet is currently disabled.";
+                    break;
+                case "PREMIUM_ONLY":
+                    ar = "هذه الميزة متاحة للمشتركين المميزين فقط.";
+                    en = "This feature is available to Premium subscribers only.";
+                    break;
+                case "ACCOUNT_RESTRICTED":
+                    ar = "الحساب مقيّد حاليًا، ولا يمكن إتمام التحويل.";
+                    en = "Your account is currently restricted.";
+                    break;
+                case "WALLET_TRANSFER_TIMEOUT":
+                case "FLASH_SEND_TIMEOUT":
+                    ar = "انتهت مهلة الإرسال. تحقق من الاتصال وحاول مرة أخرى.";
+                    en = "Sending timed out. Check your connection and try again.";
+                    break;
+                case "WALLET_RECIPIENT_UNKNOWN":
+                case "BAD_RECIPIENT":
+                case "RECIPIENT_NOT_FOUND":
+                    ar = "تعذر العثور على المستلم.";
+                    en = "The recipient could not be found.";
+                    break;
                 case "BALANCE_TOO_LOW":
                     ar = "رصيد النجوم غير كافٍ.";
                     en = "Not enough Stars balance.";
@@ -1865,6 +1908,7 @@ public final class BulletinFactory {
         public Runnable onAction;
     }
 }
+
 
 
 

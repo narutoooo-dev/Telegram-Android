@@ -2854,7 +2854,7 @@ public final class FlashBridge {
     }
 
     /** Deterministic positive 53-bit id for a Supabase UUID; mapping persisted. */
-    static long longId(String uuid) {
+    public static long longId(String uuid) {
         if (uuid == null) return 0;
         Long cached = longIdCache.get(uuid);
         if (cached != null) return cached;
@@ -3396,6 +3396,73 @@ public final class FlashBridge {
     }
 
     /**
+     * Flush the original unsent queue NOW (network return / startup /
+     * dialogs landed). No 60 s throttle: that throttle, plus the
+     * 15 s startupSync branch skipping this entirely, left a reply
+     * sitting for an hour after connectivity returned. Server dedup
+     * on p_client_msg_id makes a re-flush safe; only same-500ms
+     * bursts coalesce.
+     */
+    static void flushUnsentMessages() {
+        int account = currentAccount();
+        long nowMs = System.currentTimeMillis();
+        synchronized (FlashBridge.class) {
+            if (nowMs - lastUnsentCheckAt[account] < 500) return;
+            lastUnsentCheckAt[account] = nowMs;
+        }
+        try {
+            FileLog.d("FlashBridge flushUnsentMessages account=" + account);
+            SendMessagesHelper.getInstance(account).checkUnsentMessages();
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) {
+                throw (VirtualMachineError) e;
+            }
+            FileLog.e(e);
+        }
+    }
+
+    private static final long[] lastNetworkRestoreAt = new long[4];
+
+    /**
+     * Android says internet is back (available and/or validated):
+     * realtime reconnect, session renewal, unsent flush immediately,
+     * then dialogs + wallet refresh. Coalesced to one burst per 2 s
+     * per account (onAvailable + validated transition both fire).
+     */
+    public static void onNetworkRestored() {
+        try {
+            if (!hasSession()) return;
+            int account = currentAccount();
+            long nowMs = System.currentTimeMillis();
+            synchronized (FlashBridge.class) {
+                if (nowMs - lastNetworkRestoreAt[account] < 2_000) return;
+                lastNetworkRestoreAt[account] = nowMs;
+            }
+            FileLog.d("FlashBridge onNetworkRestored account=" + account);
+            FlashConnection.refresh();
+            client().ensureFreshSession();
+            try { startRealtime(); } catch (Throwable e) {
+                if (e instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) e;
+                }
+                FileLog.e(e);
+            }
+            flushUnsentMessages();
+            dialogsDebounceUntil[account] = 0;
+            loadDialogs(null);
+            FlashWallet.refresh(account, null);
+            try {
+                org.telegram.ui.Wallet.GramWallet.refreshIfExists(account);
+            } catch (Throwable ignored) {}
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) {
+                throw (VirtualMachineError) e;
+            }
+            FileLog.e(e);
+        }
+    }
+
+    /**
      * Foreground/cold-start resync (throttled): token refresh, Realtime
      * (previously only started after a fresh login, so a reopened app
      * had no socket and sat on a false/stuck "Connecting"), profile
@@ -3421,6 +3488,12 @@ public final class FlashBridge {
             // and keep cached dialogs/photos on screen untouched.
             if (now - lastStartupSyncAt[currentAccount()] < 15_000) {
                 FlashConnection.refresh();
+                client().ensureFreshSession();
+                // Never skip the unsent flush in this branch: a
+                // foreground return inside 15 s is exactly when the
+                // user expects the stuck reply to go out.
+                flushUnsentMessages();
+                FlashWallet.refresh(currentAccount(), null);
                 try { startRealtime(); } catch (Throwable e) {
                     if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
                     FileLog.e(e);
@@ -3456,6 +3529,8 @@ public final class FlashBridge {
             // this only replaces them when the answer lands. On any
             // bootstrap failure, fall back to the old chain once.
             bootstrapSync();
+            flushUnsentMessages();
+            FlashWallet.refresh(currentAccount(), null);
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             FileLog.e(e);
@@ -3610,7 +3685,7 @@ public final class FlashBridge {
             FileLog.e(e);
         }
         try {
-            if (FlashWallet.handle(object, cb)) {
+            if (FlashWallet.handle(object, cb, currentAccount())) {
                 // internal wallet on our server, original Wallet screens
             } else if (object instanceof TLRPC.TL_auth_sendCode) {
                 pendingPhone[currentAccount()] = ((TLRPC.TL_auth_sendCode) object).phone_number;
@@ -7959,20 +8034,7 @@ public final class FlashBridge {
                             // leaving clock/red messages stranded.
                             // Server dedups on p_client_msg_id, so
                             // a message that did land never doubles.
-                            long nowMs = System.currentTimeMillis();
-                            if (nowMs - lastUnsentCheckAt[currentAccount()] > 60_000) {
-                                lastUnsentCheckAt[currentAccount()] = nowMs;
-                                try {
-                                    SendMessagesHelper.getInstance(
-                                            currentAccount())
-                                            .checkUnsentMessages();
-                                } catch (Throwable e) {
-                                    if (e instanceof VirtualMachineError) {
-                                        throw (VirtualMachineError) e;
-                                    }
-                                    FileLog.e(e);
-                                }
-                            }
+                            flushUnsentMessages();
                         }
                         try {
                             JSONArray dialogs = rows;
@@ -13894,14 +13956,52 @@ public final class FlashBridge {
                 sendAccount, () -> {
             java.util.concurrent.atomic.AtomicBoolean released =
                     new java.util.concurrent.atomic.AtomicBoolean(false);
+            java.util.concurrent.atomic.AtomicBoolean delivered =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            long sendStartedAt = System.currentTimeMillis();
             Runnable release = () -> {
                 if (released.compareAndSet(false, true)) {
                     drainSendQueue(queueKey);
                 }
             };
+            FileLog.d("FlashBridge send start account=" + sendAccount
+                    + " kind=" + kind);
+            // Watchdog ANSWERS the callback (once) and releases the
+            // queue: releasing alone left the pending bubble in
+            // "sending" for an hour when the ack was lost. 90 s sits
+            // above the 75 s send_message total deadline plus the
+            // reply-resolve/attach steps; the original unsent queue
+            // / user retry re-sends with the same random_id, which
+            // the server dedups.
             FlashGuard.delayed("send-queue-watchdog-" + chatUuid,
-                    120_000, release);
+                    90_000, () -> {
+                        if (delivered.compareAndSet(false, true)) {
+                            FileLog.e("FlashBridge send watchdog"
+                                    + " account=" + sendAccount
+                                    + " kind=" + kind + " afterMs="
+                                    + (System.currentTimeMillis()
+                                    - sendStartedAt));
+                            try {
+                                err(cb, 408, "FLASH_SEND_TIMEOUT");
+                            } finally {
+                                release.run();
+                            }
+                        } else {
+                            release.run();
+                        }
+                    });
             RequestDelegate wrapped = (res, error) -> {
+                if (!delivered.compareAndSet(false, true)) {
+                    FileLog.e("FlashBridge send late callback dropped"
+                            + " account=" + sendAccount + " kind=" + kind);
+                    release.run();
+                    return;
+                }
+                FileLog.d("FlashBridge send ack account=" + sendAccount
+                        + " kind=" + kind + " error="
+                        + (error == null ? "none" : error.text)
+                        + " ms=" + (System.currentTimeMillis()
+                        - sendStartedAt));
                 try {
                     if (cb != null) cb.run(res, error);
                 } finally {
@@ -15696,6 +15796,7 @@ public final class FlashBridge {
         }
     }
 }
+
 
 
 

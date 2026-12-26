@@ -3,6 +3,7 @@ package org.telegram.messenger.flash;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -36,26 +37,37 @@ import org.telegram.tgnet.ConnectionsManager;
 public final class FlashConnection {
 
     private static final long HTTP_FRESH_MS = 90_000;
-    private static volatile long lastHttpReachedAt;
-    private static volatile long lastTransportFailureAt;
+    // Per account: A's HTTP evidence / transport failure must never
+    // paint B's header (and vice versa).
+    private static final long[] lastHttpReachedAt = new long[4];
+    private static final long[] lastTransportFailureAt = new long[4];
     // One socket per account: B's socket closing must not mark A
     // disconnected (and vice versa).
     private static final boolean[] realtimeOpen = new boolean[4];
-    private static volatile int publishedState = -1;
+    private static final int[] publishedState = {-1, -1, -1, -1};
+    // Android-validated internet (NetworkCapabilities), not the
+    // deprecated NetworkInfo probe: a network that is up but not yet
+    // validated reads Connecting, never a false WaitingForNetwork
+    // after the user turns data/Wi-Fi back on.
+    private static volatile boolean networkHasInternet;
+    private static volatile boolean networkValidated;
+    private static volatile boolean networkCapsKnown;
     private static volatile boolean timerStarted;
     private static volatile boolean networkCallbackRegistered;
 
     private FlashConnection() {}
 
     /** A Supabase HTTP response arrived (any status code): server reached. */
-    static void onHttpReached() {
-        lastHttpReachedAt = System.currentTimeMillis();
+    static void onHttpReached(int account) {
+        lastHttpReachedAt[FlashSupabaseClient.clampAccount(account)] =
+                System.currentTimeMillis();
         publish();
     }
 
     /** Transport-level failure (DNS/connect/timeout/reset, or 502/503/504). */
-    static void onTransportFailure() {
-        lastTransportFailureAt = System.currentTimeMillis();
+    static void onTransportFailure(int account) {
+        lastTransportFailureAt[FlashSupabaseClient.clampAccount(account)] =
+                System.currentTimeMillis();
         publish();
     }
 
@@ -69,9 +81,29 @@ public final class FlashConnection {
         publish();
     }
 
-    private static boolean anyRealtimeOpen() {
-        for (boolean open : realtimeOpen) if (open) return true;
-        return false;
+    /** Refresh cached capabilities from the active network. */
+    private static void refreshCaps() {
+        try {
+            Context context = ApplicationLoader.applicationContext;
+            if (context == null) return;
+            ConnectivityManager cm = (ConnectivityManager)
+                    context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            Network network = cm.getActiveNetwork();
+            NetworkCapabilities caps = network == null ? null
+                    : cm.getNetworkCapabilities(network);
+            applyCaps(caps);
+        } catch (Throwable ignored) {
+            // Probe unavailable very early: keep last known caps.
+        }
+    }
+
+    private static void applyCaps(NetworkCapabilities caps) {
+        networkCapsKnown = true;
+        networkHasInternet = caps != null && caps.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        networkValidated = networkHasInternet && caps.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_VALIDATED);
     }
 
     /** Re-evaluate (network may have changed); called on every TL request. */
@@ -87,41 +119,69 @@ public final class FlashConnection {
     }
 
     public static int state() {
-        try {
-            if (!ApplicationLoader.isNetworkOnline()) {
-                return ConnectionsManager.ConnectionStateWaitingForNetwork;
-            }
-        } catch (Throwable ignored) {
-            // Network probe unavailable very early: fall through to the
-            // server-reachability evidence below instead of guessing.
+        return state(UserConfig.selectedAccount);
+    }
+
+    public static int state(int account) {
+        int slot = FlashSupabaseClient.clampAccount(account);
+        refreshCaps();
+        if (networkCapsKnown && !networkHasInternet) {
+            return ConnectionsManager.ConnectionStateWaitingForNetwork;
         }
         long now = System.currentTimeMillis();
-        if (anyRealtimeOpen()) {
+        if (realtimeOpen[slot]) {
             return ConnectionsManager.ConnectionStateConnected;
         }
-        if (lastHttpReachedAt > 0
-                && now - lastHttpReachedAt <= HTTP_FRESH_MS
-                && lastTransportFailureAt <= lastHttpReachedAt) {
+        if (lastHttpReachedAt[slot] > 0
+                && now - lastHttpReachedAt[slot] <= HTTP_FRESH_MS
+                && lastTransportFailureAt[slot]
+                        <= lastHttpReachedAt[slot]) {
             return ConnectionsManager.ConnectionStateConnected;
         }
+        // Internet present (validated or still validating) but no
+        // fresh server evidence for THIS account yet: Connecting.
         return ConnectionsManager.ConnectionStateConnecting;
     }
 
     private static void publish() {
-        int state = state();
-        if (state == publishedState) return;
-        publishedState = state;
         try {
-            // Server reachability is shared; publish to every
-            // signed-in account so a background account's header
-            // never sits on a stale Connecting after a switch.
             for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                if (UserConfig.getInstance(a).isClientActivated()) {
-                    ConnectionsManager.onConnectionStateChanged(state, a);
+                if (!UserConfig.getInstance(a).isClientActivated()) {
+                    continue;
                 }
+                int state = state(a);
+                if (state == publishedState[a]) continue;
+                publishedState[a] = state;
+                ConnectionsManager.onConnectionStateChanged(state, a);
             }
         } catch (Throwable ignored) {
             // Header refresh must never break a request path.
+        }
+    }
+
+    /**
+     * Internet (re)appeared and Android validated it (or it just
+     * became available): every signed-in account reconnects realtime,
+     * renews its session, flushes unsent messages immediately and
+     * refreshes dialogs + wallet. Previously onCapabilitiesChanged
+     * only repainted the header and the 15 s startupSync branch
+     * skipped the unsent flush, so a reply could sit for an hour
+     * after connectivity returned.
+     */
+    private static void onNetworkRestored() {
+        publish();
+        try {
+            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                if (UserConfig.getInstance(a).isClientActivated()) {
+                    final int slot = a;
+                    FlashSupabaseClient.withAccount(slot,
+                            FlashBridge::onNetworkRestored);
+                }
+            }
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) {
+                throw (VirtualMachineError) e;
+            }
         }
     }
 
@@ -148,34 +208,28 @@ public final class FlashConnection {
             cm.registerDefaultNetworkCallback(
                     new ConnectivityManager.NetworkCallback() {
                         @Override public void onAvailable(Network network) {
-                            publish();
                             try {
-                                // Every signed-in account resyncs,
-                                // not only the selected one.
-                                for (int a = 0;
-                                        a < UserConfig.MAX_ACCOUNT_COUNT;
-                                        a++) {
-                                    if (UserConfig.getInstance(a)
-                                            .isClientActivated()) {
-                                        final int slot = a;
-                                        FlashSupabaseClient.withAccount(
-                                                slot,
-                                                FlashBridge::startupSync);
-                                    }
-                                }
-                            } catch (Throwable e) {
-                                if (e instanceof VirtualMachineError) {
-                                    throw (VirtualMachineError) e;
-                                }
-                            }
+                                applyCaps(cm.getNetworkCapabilities(network));
+                            } catch (Throwable ignored) {}
+                            // Available even before validation: kick
+                            // the resync now; validated transition
+                            // below kicks again (coalesced there).
+                            onNetworkRestored();
                         }
                         @Override public void onLost(Network network) {
+                            refreshCaps();
                             publish();
                         }
                         @Override public void onCapabilitiesChanged(
                                 Network network,
-                                android.net.NetworkCapabilities caps) {
-                            publish();
+                                NetworkCapabilities caps) {
+                            boolean wasValidated = networkValidated;
+                            applyCaps(caps);
+                            if (networkValidated && !wasValidated) {
+                                onNetworkRestored();
+                            } else {
+                                publish();
+                            }
                         }
                     });
         } catch (Throwable e) {
@@ -202,5 +256,6 @@ public final class FlashConnection {
         }, 15_000);
     }
 }
+
 
 

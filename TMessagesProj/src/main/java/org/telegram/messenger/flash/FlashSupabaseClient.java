@@ -182,8 +182,110 @@ public final class FlashSupabaseClient {
             new java.util.concurrent.ConcurrentHashMap<>();
     // Delayed idempotent-RPC retries (send path) run off the network
     // pool so a 1 s/3 s backoff never occupies a request thread.
+    // Send/wallet retries, session refresh and deadline watchdogs each
+    // have their OWN scheduler: one shared single thread meant a stuck
+    // refresh timer could delay a send retry (and vice versa), which
+    // read as "the app does not know there is internet".
     private final java.util.concurrent.ScheduledExecutorService retryScheduler =
+            Executors.newScheduledThreadPool(2);
+    private final java.util.concurrent.ScheduledExecutorService refreshScheduler =
             Executors.newSingleThreadScheduledExecutor();
+    private final java.util.concurrent.ScheduledExecutorService deadlineScheduler =
+            Executors.newSingleThreadScheduledExecutor();
+    // Priority lane for user-visible idempotent work (send_message,
+    // wallet_transfer/me/peer, bootstrap/dialogs): these never queue
+    // behind bulk profile/story/gift reads on the general pool.
+    private final java.util.concurrent.ThreadPoolExecutor sendPool =
+            new java.util.concurrent.ThreadPoolExecutor(4, 4, 0L,
+                    java.util.concurrent.TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.PriorityBlockingQueue<>());
+    private final ExecutorService refreshPool =
+            Executors.newSingleThreadExecutor();
+
+    private static final class Prioritized implements Runnable,
+            Comparable<Prioritized> {
+        final int priority; final long seq; final Runnable body;
+        private static final java.util.concurrent.atomic.AtomicLong SEQ =
+                new java.util.concurrent.atomic.AtomicLong();
+        Prioritized(int priority, Runnable body) {
+            this.priority = priority; this.body = body;
+            this.seq = SEQ.incrementAndGet();
+        }
+        @Override public void run() { body.run(); }
+        @Override public int compareTo(Prioritized other) {
+            int byPriority = Integer.compare(priority, other.priority);
+            return byPriority != 0 ? byPriority
+                    : Long.compare(seq, other.seq);
+        }
+    }
+
+    private static int priorityOf(String label) {
+        if ("send_message".equals(label)) return 0;
+        if ("wallet_transfer".equals(label)) return 1;
+        if ("wallet_me".equals(label) || "wallet_peer".equals(label)) return 2;
+        if ("flash_bootstrap".equals(label)
+                || "get_dialogs_full".equals(label)) return 3;
+        return 4;
+    }
+
+    /**
+     * Total deadline + exactly-once delivery for one logical call
+     * (all its retries share this wrapper). A lost/coalesced callback
+     * can no longer hang a send or a wallet button for an hour: at
+     * the deadline the caller gets one FLASH_DEADLINE_EXCEEDED error
+     * and any late answer is dropped (server dedup on
+     * p_client_msg_id / wallet idempotency key makes the user's
+     * retry safe). Logs carry label/account/elapsed only, no args.
+     */
+    private <T> Callback<T> withDeadline(String label, long deadlineMs,
+                                         Callback<T> callback) {
+        if (callback == null) return null;
+        final java.util.concurrent.atomic.AtomicBoolean delivered =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final long startedAt = System.currentTimeMillis();
+        final java.util.concurrent.ScheduledFuture<?> watchdog;
+        try {
+            watchdog = deadlineScheduler.schedule(() -> {
+                if (delivered.compareAndSet(false, true)) {
+                    FileLog.e("FlashSupabaseClient " + label
+                            + " deadline exceeded account=" + account
+                            + " afterMs=" + (System.currentTimeMillis()
+                            - startedAt));
+                    safeError(callback, -2, "FLASH_DEADLINE_EXCEEDED");
+                }
+            }, deadlineMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
+            return callback;
+        }
+        return new Callback<T>() {
+            @Override public void onSuccess(T result) {
+                if (!delivered.compareAndSet(false, true)) {
+                    FileLog.e("FlashSupabaseClient " + label
+                            + " late success dropped account=" + account);
+                    return;
+                }
+                watchdog.cancel(false);
+                FileLog.d("FlashSupabaseClient " + label + " ok account="
+                        + account + " ms=" + (System.currentTimeMillis()
+                        - startedAt));
+                safeSuccess(callback, result);
+            }
+            @Override public void onError(int code, String msg) {
+                if (!delivered.compareAndSet(false, true)) {
+                    FileLog.e("FlashSupabaseClient " + label
+                            + " late error dropped account=" + account
+                            + " http=" + code);
+                    return;
+                }
+                watchdog.cancel(false);
+                FileLog.d("FlashSupabaseClient " + label + " error account="
+                        + account + " http=" + code + " ms="
+                        + (System.currentTimeMillis() - startedAt));
+                safeError(callback, code, msg);
+            }
+        };
+    }
     // After a 429/5xx refresh failure, proactive/background refreshes
     // wait at least 30 s instead of hammering the auth endpoint on
     // every startupSync/realtime reconnect/send (which can sustain
@@ -224,7 +326,7 @@ public final class FlashSupabaseClient {
         try {
             java.util.concurrent.ScheduledFuture<?> prev = refreshRetryFuture;
             if (prev != null && !prev.isDone()) return; // one pending retry
-            refreshRetryFuture = retryScheduler.schedule(() -> {
+            refreshRetryFuture = refreshScheduler.schedule(() -> {
                 refreshRetryFuture = null;
                 reloadStoredSessionIfNeeded();
                 if (refreshToken == null) {
@@ -258,7 +360,7 @@ public final class FlashSupabaseClient {
             java.util.concurrent.ScheduledFuture<?> prev =
                     proactiveRefreshFuture;
             if (prev != null) prev.cancel(false);
-            proactiveRefreshFuture = retryScheduler.schedule(() -> {
+            proactiveRefreshFuture = refreshScheduler.schedule(() -> {
                 proactiveRefreshFuture = null;
                 ensureFreshSession();
             }, delaySec, java.util.concurrent.TimeUnit.SECONDS);
@@ -538,7 +640,7 @@ public final class FlashSupabaseClient {
         }
         final String stale = accessToken;
         try {
-            pool.execute(() -> refreshOnce(stale, false));
+            refreshPool.execute(() -> refreshOnce(stale, false));
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) throw (VirtualMachineError) e;
             // Pool unavailable: session kept, next 401 retries refresh.
@@ -548,7 +650,8 @@ public final class FlashSupabaseClient {
     /** Generic JSON request. path is absolute URL. body may be null. */
     public void request(String method, String url, JSONObject body, boolean auth,
                         Callback<JSONObject> callback) {
-        request(method, url, body, auth, callback, false);
+        request(method, url, body, auth,
+                withDeadline("request", 45_000, callback), false);
     }
 
     private void request(String method, String url, JSONObject body, boolean auth,
@@ -559,7 +662,7 @@ public final class FlashSupabaseClient {
                 String text = rawRequest(method, url,
                         body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
                         "application/json", auth);
-                FlashConnection.onHttpReached();
+                FlashConnection.onHttpReached(account);
                 safeSuccess(callback, text == null || text.isEmpty()
                         ? new JSONObject() : stripNulls(new JSONObject(text)));
             } catch (HttpError e) {
@@ -573,7 +676,7 @@ public final class FlashSupabaseClient {
                     safeError(callback, e.code, e.getMessage());
                 }
             } catch (Exception e) {
-                FlashConnection.onTransportFailure();
+                FlashConnection.onTransportFailure(account);
                 safeError(callback, -1, String.valueOf(e.getMessage()));
             }
         });
@@ -581,11 +684,11 @@ public final class FlashSupabaseClient {
 
     // Any HTTP status means our server was reached (header: Connected);
     // gateway statuses mean it effectively was not.
-    private static void reportHttp(int code) {
+    private void reportHttp(int code) {
         if (code == 502 || code == 503 || code == 504) {
-            FlashConnection.onTransportFailure();
+            FlashConnection.onTransportFailure(account);
         } else {
-            FlashConnection.onHttpReached();
+            FlashConnection.onHttpReached(account);
         }
     }
 
@@ -665,7 +768,7 @@ public final class FlashSupabaseClient {
             };
         }
         final Callback<JSONArray> effectiveCallback = callback;
-        pool.execute(() -> {
+        Runnable task = () -> {
             if (auth && transientRetriesLeft > 0) {
                 // Idempotent send path, already off the UI thread.
                 // Never send anonymously: with no tokens at all the
@@ -730,7 +833,7 @@ public final class FlashSupabaseClient {
                 String text = rawRequest(method, url,
                         body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
                         "application/json", auth);
-                FlashConnection.onHttpReached();
+                FlashConnection.onHttpReached(account);
                 if (text == null || text.isEmpty()) {
                     safeSuccess(effectiveCallback, new JSONArray());
                 } else {
@@ -785,7 +888,7 @@ public final class FlashSupabaseClient {
                     safeError(effectiveCallback, e.code, e.getMessage());
                 }
             } catch (Exception e) {
-                FlashConnection.onTransportFailure();
+                FlashConnection.onTransportFailure(account);
                 if (transientRetriesLeft > 1) {
                     scheduleTransientRetry(method, url, body,
                             effectiveCallback, transientRetriesLeft,
@@ -801,7 +904,12 @@ public final class FlashSupabaseClient {
                             String.valueOf(e.getMessage()));
                 }
             }
-        });
+        };
+        if (label != null && transientRetriesLeft > 0) {
+            sendPool.execute(new Prioritized(priorityOf(label), task));
+        } else {
+            pool.execute(task);
+        }
     }
 
     // transientRetriesLeft counts attempts including the current one
@@ -816,11 +924,13 @@ public final class FlashSupabaseClient {
         // retries land in 0.5/1.5/4 s instead of 1/3/10 s; the long
         // tail still covers a silent session renewal, but the user
         // sees the tick move within seconds on a blip.
+        // Ladder fits inside the total deadline for both the
+        // 7-attempt send path and 4-attempt wallet/read paths.
         long delayMs = transientRetriesLeft >= 7 ? 500
                 : transientRetriesLeft == 6 ? 1500
                 : transientRetriesLeft == 5 ? 4000
-                : transientRetriesLeft == 4 ? 10000
-                : transientRetriesLeft == 3 ? 20000 : 30000;
+                : transientRetriesLeft == 4 ? 4000
+                : transientRetriesLeft == 3 ? 8000 : 15000;
         FileLog.e("FlashSupabaseClient " + label + " transient http="
                 + code + " " + truncateForLog(msg)
                 + "; retrying in " + delayMs + "ms");
@@ -1115,25 +1225,29 @@ public final class FlashSupabaseClient {
     /** PostgREST table query helper: GET /rest/v1/<table>?<query> */
     public void select(String table, String query, Callback<JSONArray> callback) {
         requestArray("GET", FlashServerConfig.REST_URL + "/" + table + "?"
-                + safeProfilesQuery(table, query), null, callback);
+                + safeProfilesQuery(table, query), null,
+                withDeadline("select:" + table, 30_000, callback));
     }
 
     /** PostgREST insert; returns inserted rows. */
     public void insert(String table, JSONObject row, Callback<JSONArray> callback) {
         String suffix = "profiles".equals(table)
                 ? "?select=" + PROFILE_SAFE_SELECT : "";
-        requestArray("POST", FlashServerConfig.REST_URL + "/" + table + suffix, row, callback);
+        requestArray("POST", FlashServerConfig.REST_URL + "/" + table + suffix, row,
+                withDeadline("insert:" + table, 30_000, callback));
     }
 
     /** PostgREST update; returns updated rows. */
     public void update(String table, String query, JSONObject row, Callback<JSONArray> callback) {
         requestArray("PATCH", FlashServerConfig.REST_URL + "/" + table + "?"
-                + safeProfilesQuery(table, query), row, callback);
+                + safeProfilesQuery(table, query), row,
+                withDeadline("update:" + table, 30_000, callback));
     }
 
     /** PostgREST delete; RLS decides what may actually be removed. */
     public void delete(String table, String query, Callback<JSONArray> callback) {
-        requestArray("DELETE", FlashServerConfig.REST_URL + "/" + table + "?" + query, null, callback);
+        requestArray("DELETE", FlashServerConfig.REST_URL + "/" + table + "?" + query, null,
+                withDeadline("delete:" + table, 30_000, callback));
     }
 
     /** Blocking binary request for Storage upload/download. Range may be
@@ -1228,7 +1342,8 @@ public final class FlashSupabaseClient {
     /** PostgREST upsert insert (Prefer merge-duplicates). */
     public void upsert(String table, String onConflict, JSONObject row,
                        Callback<JSONArray> callback) {
-        upsert(table, onConflict, row, callback, false);
+        upsert(table, onConflict, row,
+                withDeadline("upsert:" + table, 30_000, callback), false);
     }
 
     private void upsert(String table, String onConflict, JSONObject row,
@@ -1271,7 +1386,7 @@ public final class FlashSupabaseClient {
                     }
                 }
                 if (code < 200 || code >= 300) throw new HttpError(code, sb.toString());
-                FlashConnection.onHttpReached();
+                FlashConnection.onHttpReached(account);
                 String text = sb.toString().trim();
                 safeSuccess(callback, stripNulls(text.startsWith("[") ? new JSONArray(text)
                         : new JSONArray().put(text.isEmpty() ? new JSONObject()
@@ -1285,7 +1400,7 @@ public final class FlashSupabaseClient {
                     safeError(callback, e.code, e.getMessage());
                 }
             } catch (Exception e) {
-                FlashConnection.onTransportFailure();
+                FlashConnection.onTransportFailure(account);
                 safeError(callback, -1, String.valueOf(e.getMessage()));
             }
         });
@@ -1300,7 +1415,11 @@ public final class FlashSupabaseClient {
         // Everything else stays exactly-once.
         boolean idempotent = "send_message".equals(fn)
                 || "create_direct_chat".equals(fn)
-                || "bot_open_chat".equals(fn);
+                || "bot_open_chat".equals(fn)
+                // wallet_transfer dedups server-side on the
+                // p_idempotency key (same args/key on every retry),
+                // so a transport retry can never double-debit.
+                || "wallet_transfer".equals(fn);
         // Read-only startup/history RPCs are equally safe to retry:
         // one transport blip used to leave the chat list on its
         // skeleton and a chat on a truncated cached page until the
@@ -1317,6 +1436,9 @@ public final class FlashSupabaseClient {
                 // heartbeat stamp. One blip used to lose the read
                 // mark forever (sender stuck on one tick) or leave
                 // a deleted message alive on the server.
+                || "wallet_me".equals(fn)
+                || "wallet_peer".equals(fn)
+                || "wallet_history".equals(fn)
                 || "mark_read_seq".equals(fn)
                 || "mark_read".equals(fn)
                 || "flash_delete_messages".equals(fn)
@@ -1326,9 +1448,16 @@ public final class FlashSupabaseClient {
         // the original "sending" state and completes by itself
         // instead of turning red after ~4 s. Server dedup on
         // p_client_msg_id makes every retry safe.
+        long deadlineMs = "send_message".equals(fn) ? 75_000
+                : "wallet_transfer".equals(fn) ? 45_000
+                : idempotent || retryableRead ? 45_000 : 30_000;
+        int attempts = "wallet_transfer".equals(fn) ? 4
+                : idempotent ? 7 : retryableRead ? 4 : 0;
+        FileLog.d("FlashSupabaseClient rpc start " + fn
+                + " account=" + account + " attempts=" + attempts);
         requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args,
-                true, callback, false,
-                idempotent ? 7 : retryableRead ? 4 : 0,
+                true, withDeadline(fn, deadlineMs, callback), false,
+                attempts,
                 idempotent || retryableRead ? fn : null);
     }
 
@@ -1340,9 +1469,11 @@ public final class FlashSupabaseClient {
      * and the original phone screen silently goes nowhere (2026-12-20).
      */
     public void rpcAnon(String fn, JSONObject args, Callback<JSONArray> callback) {
-        requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, false, callback);
+        requestArray("POST", FlashServerConfig.REST_URL + "/rpc/" + fn, args, false,
+                withDeadline(fn, 30_000, callback));
     }
 }
+
 
 
 

@@ -866,6 +866,33 @@ public class WalletSendEnterAmount extends UniversalFragment implements Notifica
         return null;
     }
 
+    /** Internal flash:<uuid> recipient (our server ledger), or a
+     *  native TON address. The native engine gate alone rejected
+     *  every internal recipient, so Send Money could never send. */
+    private boolean isRecipientValid() {
+        String address = getAddress();
+        if (org.telegram.messenger.flash.FlashWallet
+                .isInternalAddress(address)) {
+            return true;
+        }
+        GramWallet wallet = GramWallet.getInstance(currentAccount);
+        if (org.telegram.messenger.flash.FlashWallet
+                .isInternalAddress(wallet.getAddress())) {
+            // Internal sender needs an internal recipient (or a
+            // resolved user, whose flash address resolveWallet sets).
+            return recipientUser != null && address != null;
+        }
+        return WalletEngine2.isValidRecipientAddress(address);
+    }
+
+    private boolean isInternalSend() {
+        return org.telegram.messenger.flash.FlashWallet
+                .isInternalAddress(getAddress())
+                || org.telegram.messenger.flash.FlashWallet
+                .isInternalAddress(
+                        GramWallet.getInstance(currentAccount).getAddress());
+    }
+
     private long initAmount = 0;
     private WalletRecipientView addressInfoLayout;
     private LinearLayout center;
@@ -1448,6 +1475,25 @@ public class WalletSendEnterAmount extends UniversalFragment implements Notifica
     }
 
     private void loadFee() {
+        if (isInternalSend()) {
+            // Fee from wallet config (fee_bps/fee_min_nano via
+            // wallet_me), shown in the original fee row; this also
+            // refreshes balance/config on opening the send screen.
+            fee = org.telegram.messenger.flash.FlashWallet
+                    .feeForAmount(currentAccount,
+                            Math.max(getGramNanoAmount(), 1));
+            updateBalance();
+            org.telegram.messenger.flash.FlashWallet.loadFee(
+                    currentAccount, Math.max(getGramNanoAmount(), 1),
+                    loadedFee -> AndroidUtilities.runOnUIThread(() -> {
+                        fee = loadedFee;
+                        GramWallet.getInstance(currentAccount)
+                                .invalidateState();
+                        updateBalance();
+                        updateAmount();
+                    }));
+            return;
+        }
         if (!WalletEngine2.isValidRecipientAddress(getAddress())) return;
 
         fee = -1;
@@ -1674,6 +1720,7 @@ public class WalletSendEnterAmount extends UniversalFragment implements Notifica
     @Override
     public void onResume() {
         super.onResume();
+        GramWallet.getInstance(currentAccount).invalidateState();
         loadFee();
     }
 
@@ -1919,7 +1966,13 @@ public class WalletSendEnterAmount extends UniversalFragment implements Notifica
 
         final GramWallet wallet = GramWallet.getInstance(currentAccount);
         final long balance = wallet.getBalance();
+        final boolean balanceKnown = wallet.hasBalanceState();
         final long amount = getGramNanoAmount();
+        if (isInternalSend() && amount > 0) {
+            long internalFee = org.telegram.messenger.flash.FlashWallet
+                    .feeForAmount(currentAccount, amount);
+            if (internalFee >= 0) fee = internalFee;
+        }
         final long minAmount = MessagesController.getInstance(currentAccount).config.walletTransferMinNanos.get();
         if (amount > 0 && amount < minAmount) {
             final String minimum = inputInCurrency
@@ -1930,17 +1983,25 @@ public class WalletSendEnterAmount extends UniversalFragment implements Notifica
             AndroidUtilities.shakeViewSpring(amountEdit, shakeDp = -shakeDp);
             return;
         }
+        final long totalWithFee = amount + Math.max(0, fee);
+        final boolean feeKnown = !isInternalSend() || fee >= 0;
         final boolean valid = (
-            WalletEngine2.isValidRecipientAddress(getAddress())
+            isRecipientValid()
             && !loadingRecipient
+            && balanceKnown
+            && feeKnown
             && amount > 0
-            && amount <= balance
+            && totalWithFee <= balance
         );
 
-        showError(!TextUtils.isEmpty(amountEdit.getText()) && amount > balance, true);
+        // Unknown balance is loading, never "insufficient funds".
+        showError(balanceKnown && feeKnown
+                && !TextUtils.isEmpty(amountEdit.getText())
+                && totalWithFee > balance, true);
 
         final String amountText = getGramsText();
-        sendButton.setLoading(loadingRecipient || sendingToUser);
+        sendButton.setLoading(loadingRecipient || sendingToUser
+                || !balanceKnown || !feeKnown);
         sendButton.setText(TextUtils.isEmpty(amountText) ? LocaleController.getString(R.string.WalletSendGrams) : LocaleController.formatSpannable(R.string.WalletSendAmount, GramWallet.formatGramsWithUnit(amountText)), true);
         sendButton.setEnabled(valid);
         updateBalance();
@@ -1987,7 +2048,9 @@ public class WalletSendEnterAmount extends UniversalFragment implements Notifica
         final GramWallet wallet = GramWallet.getInstance(currentAccount);
         long _amount = getGramNanoAmount();
         final long balance = wallet.getBalance();
-        if (loadingRecipient || !WalletEngine2.isValidRecipientAddress(getAddress()) || _amount <= 0) {
+        if (loadingRecipient || !isRecipientValid() || _amount <= 0
+                || !wallet.hasBalanceState()
+                || (isInternalSend() && fee < 0)) {
             return;
         }
         final long minAmount = MessagesController.getInstance(currentAccount).config.walletTransferMinNanos.get();
@@ -2000,19 +2063,22 @@ public class WalletSendEnterAmount extends UniversalFragment implements Notifica
             AndroidUtilities.shakeViewSpring(amountEdit, shakeDp = -shakeDp);
             return;
         }
-        if (_amount > balance) {
+        if (_amount > balance
+                || (isInternalSend() && fee >= 0
+                        && _amount + fee > balance)) {
             BotWebViewVibrationEffect.APP_ERROR.vibrate();
             AndroidUtilities.shakeViewSpring(insufficientFundsView, shakeDp = -shakeDp);
             return;
         }
-        if (fee >= 0 && _amount + fee > balance) {
+        if (!isInternalSend() && fee >= 0 && _amount + fee > balance) {
             _amount -= fee;
         }
         final long amount = _amount;
         hideAmountKeyboard();
         sendButton.setLoading(true);
         queuedTransaction = null;
-        if (recipientUser != null && TextUtils.isEmpty(recipientDomain)) {
+        if ((recipientUser != null || isInternalSend())
+                && TextUtils.isEmpty(recipientDomain)) {
             // Queuing publishes wallet updates before navigation. Keep the spinner
             // through those updates and the transition's asynchronous readiness wait.
             sendingToUser = true;
@@ -2202,7 +2268,11 @@ public class WalletSendEnterAmount extends UniversalFragment implements Notifica
             return;
         }
         final GramWallet wallet = GramWallet.getInstance(currentAccount);
-        balanceView.setText(LocaleController.formatSpannable(R.string.WalletBalanceAmount, GramWallet.formatGramsBalanceWithUnit(wallet.getBalance(), false)));
+        if (wallet.hasBalanceState()) {
+            balanceView.setText(LocaleController.formatSpannable(R.string.WalletBalanceAmount, GramWallet.formatGramsBalanceWithUnit(wallet.getBalance(), false)));
+        } else {
+            balanceView.setText(getString(R.string.Loading));
+        }
         hasEnteredAmount |= amountEdit != null && !TextUtils.isEmpty(amountEdit.getText());
         final boolean showFee = !(wallet.isGaslessAvailable() && !GramWallet.addressEquals(wallet.getAddress(), getAddress())) && hasEnteredAmount;
         if (showFee) {
@@ -2297,3 +2367,4 @@ public class WalletSendEnterAmount extends UniversalFragment implements Notifica
         }
     }
 }
+

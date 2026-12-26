@@ -71,22 +71,50 @@ public final class FlashSessionStore {
     // (getFresh) so a rotation by another process is adopted instead
     // of fought. The lock is reentrant per thread because saveSession
     // runs inside refreshOnce.
-    private static final java.util.concurrent.locks.ReentrantLock JVM_LOCK =
-            new java.util.concurrent.locks.ReentrantLock();
-    private static final ThreadLocal<Integer> LOCK_DEPTH =
-            new ThreadLocal<>();
+    // Per-store (per-account) JVM lock: the old single global lock was
+    // held across the refresh NETWORK call, so account A's slow
+    // refresh blocked account B's refresh/save for its whole round
+    // trip. Same store still single-flights rotation exactly as
+    // before (plus the OS file lock below for other processes).
+    private static final java.util.concurrent.ConcurrentHashMap<String,
+            java.util.concurrent.locks.ReentrantLock> JVM_LOCKS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final ThreadLocal<java.util.HashMap<String, Integer>>
+            LOCK_DEPTH = new ThreadLocal<>();
+
+    private java.util.concurrent.locks.ReentrantLock jvmLock() {
+        return JVM_LOCKS.computeIfAbsent(prefsName,
+                k -> new java.util.concurrent.locks.ReentrantLock());
+    }
+
+    private int lockDepth() {
+        java.util.HashMap<String, Integer> depths = LOCK_DEPTH.get();
+        Integer depth = depths == null ? null : depths.get(prefsName);
+        return depth == null ? 0 : depth;
+    }
+
+    private void setLockDepth(int depth) {
+        java.util.HashMap<String, Integer> depths = LOCK_DEPTH.get();
+        if (depths == null) {
+            depths = new java.util.HashMap<>();
+            LOCK_DEPTH.set(depths);
+        }
+        if (depth <= 0) depths.remove(prefsName);
+        else depths.put(prefsName, depth);
+        if (depths.isEmpty()) LOCK_DEPTH.remove();
+    }
     // Per-store (per-account) lock file: a shared static file meant
     // account B's refresh locked account A's file and vice versa.
     private java.io.RandomAccessFile lockFile;
     private java.nio.channels.FileLock fileLock;
 
     public void acquireProcessLock() {
-        int depth = LOCK_DEPTH.get() == null ? 0 : LOCK_DEPTH.get();
+        int depth = lockDepth();
         if (depth > 0) {
-            LOCK_DEPTH.set(depth + 1);
+            setLockDepth(depth + 1);
             return;
         }
-        JVM_LOCK.lock();
+        jvmLock().lock();
         try {
             java.io.File dir = appContext.getFilesDir();
             if (dir != null) {
@@ -117,29 +145,29 @@ public final class FlashSessionStore {
             }
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) {
-                JVM_LOCK.unlock();
+                jvmLock().unlock();
                 throw (VirtualMachineError) e;
             }
             // Lock unavailable: JVM lock + server reuse window still
             // protect the session; never block login/refresh on it.
         }
-        LOCK_DEPTH.set(1);
+        setLockDepth(1);
     }
 
     public void releaseProcessLock() {
-        int depth = LOCK_DEPTH.get() == null ? 0 : LOCK_DEPTH.get();
+        int depth = lockDepth();
         if (depth > 1) {
-            LOCK_DEPTH.set(depth - 1);
+            setLockDepth(depth - 1);
             return;
         }
-        LOCK_DEPTH.remove();
+        setLockDepth(0);
         try {
             if (fileLock != null) {
                 try { fileLock.release(); } catch (Throwable ignored) {}
                 fileLock = null;
             }
         } finally {
-            if (JVM_LOCK.isHeldByCurrentThread()) JVM_LOCK.unlock();
+            if (jvmLock().isHeldByCurrentThread()) jvmLock().unlock();
         }
     }
 
@@ -367,6 +395,7 @@ public final class FlashSessionStore {
         }
     }
 }
+
 
 
 
