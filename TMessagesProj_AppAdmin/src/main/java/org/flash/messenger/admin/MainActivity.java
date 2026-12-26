@@ -1589,6 +1589,7 @@ public class MainActivity extends Activity {
         iconRow("اليوزرات المميزة", R.drawable.msg_premium_badge, true, v -> showUsernames());
         iconRow("الدفع والأسعار (المالك فقط)", R.drawable.msg_payment_card, true, v -> showPayments());
         iconRow("المحفظة الداخلية (بطاقة GRAM)", R.drawable.msg_payment_card, true, v -> showWallet());
+        iconRow("الصورة العامة (Public Photo)", R.drawable.msg_contacts, true, v -> showPublicPhoto());
         iconRow("الملصقات", R.drawable.msg_premium_stickers, true, v -> showStickers());
         iconRow("إعلان رسمي", R.drawable.msg_channel, true, v -> showAnnounce());
         iconRow("مفاتيح الميزات والتوزيع", R.drawable.msg_settings, true, v -> showFlags());
@@ -1703,6 +1704,22 @@ public class MainActivity extends Activity {
                             : cfg.optLong("daily_limit_nano", 100000000000L),
                     "p_min_transfer_nano", cfg.optLong("min_transfer_nano", 1000000L)));
         });
+    }
+
+    private void showPublicPhoto() {
+        screen("الصورة العامة", true);
+        info("الصورة التي يراها من لا تسمح له خصوصية الصورة برؤية الصورة الأساسية. الإيقاف يخفيها فورًا عن الجميع، وإزالة صورة مستخدم من شاشته.");
+        row("تشغيل الصورة العامة", null, true, v -> confirmSummary(
+                "تشغيل الصورة العامة", new String[]{"الميزة"},
+                new String[]{"الصورة العامة مفعّلة"}, "تنفيذ", false,
+                () -> rpcDone("admin_public_photo",
+                        obj("p_enabled", true))));
+        row("إيقاف الصورة العامة", null, false, v -> confirmSummary(
+                "إيقاف الصورة العامة", new String[]{"الميزة"},
+                new String[]{"لن تظهر أي صورة عامة"}, "تنفيذ", true,
+                () -> rpcDone("admin_public_photo",
+                        obj("p_enabled", false))));
+        shadow();
     }
 
     // ---------- Business + Premium: stats, per-user config, disable ----------
@@ -2141,10 +2158,10 @@ public class MainActivity extends Activity {
 
     private void showMinVersion() {
         screen("الحد الأدنى للإصدار", true);
-        info("أقل إصدار مسموح به. من دونه يظهر التحديث في الشاشة الأصلية. رقم الإصدار هو الرقم المعروض في الإعدادات (مثال: 7423 لنسخة 13.4.8). للمالك فقط.");
-        EditTextBoldCursor code = field("رقم الإصدار المعروض (مثال: 7423)", false);
+        info("أقل إصدار مسموح به. من دونه يظهر التحديث في الشاشة الأصلية. اكتب الرقم المعروض في الإعدادات لا الخام: لنسخة 13.4.9 اكتب 7424 (وليس 74249) واسم الإصدار 13.4.9. للمالك فقط.");
+        EditTextBoldCursor code = field("رقم الإصدار المعروض (مثال: 7424)", false);
         code.setInputType(InputType.TYPE_CLASS_NUMBER);
-        EditTextBoldCursor name = field("اسم الإصدار (مثال: 1.2.0)", false);
+        EditTextBoldCursor name = field("اسم الإصدار (مثال: 13.4.9)", false);
         EditTextBoldCursor url = field("رابط التحديث https://", false);
         EditTextBoldCursor message = field("رسالة التحديث للمستخدم", false);
         row("حفظ مع تحديث إجباري", null, true, v -> confirmMinVersion(code, name, url, message, true));
@@ -2418,6 +2435,13 @@ public class MainActivity extends Activity {
                 obj("p_user", u.optString("id"), "p_frozen", true, "p_reason", "admin")));
         row("فك تجميد المحفظة", null, false, v -> rpcDone("admin_wallet_freeze",
                 obj("p_user", u.optString("id"), "p_frozen", false, "p_reason", JSONObject.NULL)));
+        row("إزالة الصورة العامة المخالفة", null, false, v -> confirmSummary(
+                "إزالة الصورة العامة",
+                new String[]{"المستخدم"},
+                new String[]{u.optString("display_name", "")},
+                "تنفيذ", true,
+                () -> rpcDone("admin_public_photo",
+                        obj("p_remove_user", u.optString("id")))));
         shadow();
         header("التحذيرات والحظر");
         row(u.optBoolean("is_scam") ? "إزالة تحذير SCAM" : "وضع تحذير SCAM", null, true,

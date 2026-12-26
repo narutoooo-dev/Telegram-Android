@@ -22,6 +22,7 @@ import org.telegram.tgnet.tl.TL_update;
 import org.telegram.tgnet.tl.TL_stories;
 import org.telegram.tgnet.tl.TL_feed;
 import org.telegram.tgnet.tl.TL_phone;
+import org.telegram.tgnet.tl.TL_ephemeral;
 import org.telegram.tgnet.tl.TL_stars;
 import org.telegram.tgnet.tl.TL_bots;
 import org.telegram.tgnet.tl.TL_fragment;
@@ -3742,8 +3743,18 @@ public final class FlashBridge {
                         req.max_id, cb);
             } else if (FlashBusiness.handleQuickReplySend(object, cb)) {
                 // quick-reply template creation (shortcut set)
+            } else if (object instanceof TL_ephemeral.TL_getWelcomeMessages) {
+                TL_ephemeral.TL_getWelcomeMessages req =
+                        (TL_ephemeral.TL_getWelcomeMessages) object;
+                welcomeMessages(req.peer, cb);
             } else if (object instanceof TLRPC.TL_messages_sendMessage) {
                 TLRPC.TL_messages_sendMessage req = (TLRPC.TL_messages_sendMessage) object;
+                if (req.ephemeralReceiverBotId == -1) {
+                    // Original Welcome Message template send: store
+                    // the template, do not post it to the channel.
+                    welcomeSet(req.peer, req.message, cb);
+                    return;
+                }
                 sendMessageFull(req.peer, req.message, req.reply_to, req.entities,
                         req.silent, req.schedule_date, req.random_id,
                         req.effect, req.no_webpage, req.invert_media,
@@ -10210,6 +10221,99 @@ public final class FlashBridge {
     }
 
     // ---------- read receipts / views truth ----------
+
+    private static void welcomeMessages(TLRPC.InputPeer peer,
+                                        RequestDelegate cb) {
+        resolveChat(peer, new ChatResolver() {
+            @Override public void onChat(String chatUuid,
+                                         TLRPC.Peer resolved) {
+                try {
+                    client().rpc("flash_welcome_get",
+                            new JSONObject().put("p_chat", chatUuid),
+                            new FlashSupabaseClient.Callback<JSONArray>() {
+                                @Override public void onSuccess(
+                                        JSONArray rows) {
+                                    JSONObject row = rows.length() > 0
+                                            ? rows.optJSONObject(0) : null;
+                                    TL_ephemeral.TL_welcomeMessages res =
+                                            new TL_ephemeral
+                                                    .TL_welcomeMessages();
+                                    String text = row == null ? null
+                                            : cleanText(row.optString(
+                                                    "welcome_message",
+                                                    null));
+                                    if (text != null) {
+                                        TL_ephemeral.TL_ephemeralMessage m =
+                                                new TL_ephemeral
+                                                        .TL_ephemeralMessage();
+                                        m.id = 1;
+                                        m.welcome = true;
+                                        m.out = true;
+                                        m.flags |= (1 << 5) | 1 | (1 << 9);
+                                        m.from_id = new TLRPC
+                                                .TL_peerUser();
+                                        m.from_id.user_id = longId(
+                                                client().getUserId());
+                                        m.peer_id = resolved;
+                                        m.date = (int) (System
+                                                .currentTimeMillis()
+                                                / 1000);
+                                        m.message = text;
+                                        m.entities =
+                                                new java.util.ArrayList<>();
+                                        res.messages.add(m);
+                                    }
+                                    res.hash = text == null ? 0
+                                            : text.hashCode();
+                                    ok(cb, res);
+                                }
+                                @Override public void onError(int c,
+                                                              String msg) {
+                                    ok(cb, new TL_ephemeral
+                                            .TL_welcomeMessages());
+                                }
+                            });
+                } catch (Exception e) {
+                    ok(cb, new TL_ephemeral.TL_welcomeMessages());
+                }
+            }
+            @Override public void onError() {
+                ok(cb, new TL_ephemeral.TL_welcomeMessages());
+            }
+        });
+    }
+
+    private static void welcomeSet(TLRPC.InputPeer peer, String text,
+                                   RequestDelegate cb) {
+        resolveChat(peer, new ChatResolver() {
+            @Override public void onChat(String chatUuid,
+                                         TLRPC.Peer resolved) {
+                try {
+                    client().rpc("flash_welcome_set",
+                            new JSONObject().put("p_chat", chatUuid)
+                                    .put("p_text", text == null
+                                            ? "" : text),
+                            new FlashSupabaseClient.Callback<JSONArray>() {
+                                @Override public void onSuccess(
+                                        JSONArray rows) {
+                                    ok(cb, new TLRPC.TL_updates());
+                                    loadDialogs(null);
+                                }
+                                @Override public void onError(int c,
+                                                              String msg) {
+                                    err(cb, 403,
+                                            "CHAT_ADMIN_REQUIRED");
+                                }
+                            });
+                } catch (Exception e) {
+                    err(cb, 500, "FLASH_ERROR");
+                }
+            }
+            @Override public void onError() {
+                err(cb, 400, "PEER_ID_INVALID");
+            }
+        });
+    }
 
     /** Original channel views request: the server counts each
      *  account once per message (message_views unique row), so

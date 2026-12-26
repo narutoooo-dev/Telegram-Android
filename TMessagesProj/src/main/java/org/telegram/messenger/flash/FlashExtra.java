@@ -125,7 +125,7 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TLRPC.TL_photos_deletePhotos) {
-            deletePhotos(cb);
+            deletePhotos((TLRPC.TL_photos_deletePhotos) request, cb);
             return true;
         }
         if (request instanceof TLRPC.TL_photos_getUserPhotos) {
@@ -1653,6 +1653,21 @@ final class FlashExtra {
                                                 "avatar.jpg", "photo"));
                                 full.flags |= 1 << 2;
                             }
+                            String fallbackAvatar = self
+                                    ? profile.optString(
+                                            "fallback_avatar_url", null)
+                                    : null;
+                            if (fallbackAvatar != null
+                                    && !fallbackAvatar.isEmpty()
+                                    && !"null".equals(fallbackAvatar)) {
+                                full.fallback_photo = FlashFiles.photo(
+                                        FlashFiles.mediaJson("avatars",
+                                                FlashFiles.avatarPath(
+                                                        fallbackAvatar),
+                                                "image/jpeg", 640, 640, 0, 0,
+                                                "avatar.jpg", "photo"));
+                                full.flags |= 1 << 22;
+                            }
                             if (!profile.isNull("birthday")) {
                                 String birthday = profile.optString("birthday", "");
                                 String[] parts = birthday.split("-");
@@ -2340,7 +2355,9 @@ final class FlashExtra {
             if (botId != null) {
                 setBotPhoto(botId, path, bytes.length, cb);
             } else {
-                setAvatar(path, bytes.length, cb);
+                // Original Public Photo: req.fallback writes the
+                // separate fallback column, never the main photo.
+                setAvatar(path, bytes.length, cb, req.fallback);
             }
         }, () -> FlashBridge.err(cb, 500, "FLASH_ERROR"));
     }
@@ -2377,10 +2394,16 @@ final class FlashExtra {
     }
 
     private static void setAvatar(String path, long size, RequestDelegate cb) {
+        setAvatar(path, size, cb, false);
+    }
+
+    private static void setAvatar(String path, long size,
+                                  RequestDelegate cb, boolean fallback) {
         String me = FlashBridge.client().getUserId();
         try {
             FlashBridge.client().update("profiles", "id=eq." + me,
-                    new JSONObject().put("avatar_url", path),
+                    new JSONObject().put(fallback
+                            ? "fallback_avatar_url" : "avatar_url", path),
                     new FlashSupabaseClient.Callback<JSONArray>() {
                         @Override public void onSuccess(JSONArray rows) {
                             JSONObject profile = rows.length() > 0
@@ -2425,18 +2448,119 @@ final class FlashExtra {
         String[] ref = req.id == null ? null
                 : FlashFiles.parseReference(req.id.file_reference);
         if (ref == null) {
+            if (clear) {
+                clearAvatar(req.fallback, cb);
+                return;
+            }
             FlashBridge.err(cb, 400, "PHOTO_INVALID");
             return;
         }
-        setAvatar(ref[1], parseLong(ref[3]), cb);
+        setAvatar(ref[1], parseLong(ref[3]), cb, req.fallback);
     }
 
     private static long parseLong(String value) {
         try { return Long.parseLong(value); } catch (Exception e) { return 0; }
     }
 
-    private static void deletePhotos(RequestDelegate cb) {
+    private static void clearAvatar(boolean fallback,
+                                    RequestDelegate cb) {
         String me = FlashBridge.client().getUserId();
+        try {
+            FlashBridge.client().update("profiles", "id=eq." + me,
+                    new JSONObject().put(fallback
+                            ? "fallback_avatar_url" : "avatar_url",
+                            JSONObject.NULL),
+                    new FlashSupabaseClient.Callback<JSONArray>() {
+                        @Override public void onSuccess(JSONArray rows) {
+                            TLRPC.TL_photos_photo res =
+                                    new TLRPC.TL_photos_photo();
+                            res.photo = new TLRPC.TL_photoEmpty();
+                            FlashBridge.ok(cb, res);
+                            FlashBridge.loadDialogs(null);
+                        }
+                        @Override public void onError(int code, String msg) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    });
+        } catch (Exception e) {
+            FlashBridge.err(cb, 500, "FLASH_ERROR");
+        }
+    }
+
+    private static void deletePhotos(TLRPC.TL_photos_deletePhotos req,
+                                     RequestDelegate cb) {
+        String me = FlashBridge.client().getUserId();
+        // Remove Public Photo sends the fallback photo id; deleting
+        // it must not clear the main photo (and vice versa).
+        java.util.HashSet<String> paths = new java.util.HashSet<>();
+        if (req.id != null) {
+            for (TLRPC.InputPhoto photo : req.id) {
+                String[] ref = photo == null ? null
+                        : FlashFiles.parseReference(photo.file_reference);
+                if (ref != null && ref.length > 1) paths.add(ref[1]);
+            }
+        }
+        FlashBridge.client().select("profiles",
+                "id=eq." + me + "&select=avatar_url,fallback_avatar_url",
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        JSONObject row = rows.length() > 0
+                                ? rows.optJSONObject(0) : null;
+                        try {
+                            JSONObject patch = new JSONObject();
+                            String main = row == null ? null
+                                    : row.optString("avatar_url", null);
+                            String fallback = row == null ? null
+                                    : row.optString(
+                                            "fallback_avatar_url", null);
+                            if (paths.isEmpty()
+                                    || (main != null
+                                            && paths.contains(
+                                                    FlashFiles.avatarPath(
+                                                            main)))) {
+                                patch.put("avatar_url", JSONObject.NULL);
+                            }
+                            if (fallback != null && paths.contains(
+                                    FlashFiles.avatarPath(fallback))) {
+                                patch.put("fallback_avatar_url",
+                                        JSONObject.NULL);
+                            }
+                            if (patch.length() == 0) {
+                                patch.put("avatar_url", JSONObject.NULL);
+                            }
+                            FlashBridge.client().update("profiles",
+                                    "id=eq." + me, patch,
+                                    new FlashSupabaseClient
+                                            .Callback<JSONArray>() {
+                                        @Override public void onSuccess(
+                                                JSONArray r) {
+                                            org.telegram.tgnet.Vector<
+                                                    org.telegram.tgnet
+                                                            .Vector.Long>
+                                                    empty =
+                                                    new org.telegram.tgnet
+                                                            .Vector<>(
+                                                            org.telegram.tgnet
+                                                                    .Vector.Long
+                                                                    ::TLDeserialize);
+                                            FlashBridge.ok(cb, empty);
+                                            FlashBridge.loadDialogs(null);
+                                        }
+                                        @Override public void onError(
+                                                int code, String msg) {
+                                            FlashBridge.err(cb, 500,
+                                                    "FLASH_ERROR");
+                                        }
+                                    });
+                        } catch (Exception e) {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    }
+                    @Override public void onError(int code, String msg) {
+                        FlashBridge.err(cb, 500, "FLASH_ERROR");
+                    }
+                });
+        if (true) return;
         try {
             FlashBridge.client().update("profiles", "id=eq." + me,
                     new JSONObject().put("avatar_url", JSONObject.NULL),
@@ -2466,6 +2590,36 @@ final class FlashExtra {
             FlashBridge.ok(cb, new TLRPC.TL_photos_photos());
             return;
         }
+        // Scrubbed server read: direct profiles select leaked the
+        // main photo past photo privacy; profiles_for substitutes
+        // the public photo for viewers who may not see the main one.
+        try {
+            FlashBridge.client().rpc("flash_profiles_for",
+                    new JSONObject().put("p_ids",
+                            new JSONArray().put(userId)),
+                new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        TLRPC.TL_photos_photos res = new TLRPC.TL_photos_photos();
+                        JSONObject row = rows.length() > 0 ? rows.optJSONObject(0) : null;
+                        String avatar = row == null ? null
+                                : row.optString("avatar_url", null);
+                        if (avatar != null && !avatar.isEmpty()
+                                && !"null".equals(avatar)) {
+                            res.photos.add(FlashFiles.photo(FlashFiles.mediaJson(
+                                    "avatars", FlashFiles.avatarPath(avatar),
+                                    "image/jpeg", 640, 640, 0, 0,
+                                    "avatar.jpg", "photo")));
+                        }
+                        FlashBridge.ok(cb, res);
+                    }
+                    @Override public void onError(int code, String msg) {
+                        FlashBridge.ok(cb, new TLRPC.TL_photos_photos());
+                    }
+                });
+        } catch (Exception e) {
+            FlashBridge.ok(cb, new TLRPC.TL_photos_photos());
+        }
+        if (true) return;
         FlashBridge.client().select("profiles",
                 "id=eq." + userId + "&select=avatar_url",
                 new FlashSupabaseClient.Callback<JSONArray>() {
