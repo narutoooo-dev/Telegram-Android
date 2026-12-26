@@ -506,6 +506,7 @@ final class FlashBusiness {
                     }
                     final int messageCount = messages.length();
                     final int topMsgId = lastMsgId;
+                    final int replyId = reply.optInt("id");
                     biz.put("quick_replies", replies);
                     saveBiz(biz, () -> {
                         TLRPC.TL_updates updates = new TLRPC.TL_updates();
@@ -514,7 +515,7 @@ final class FlashBusiness {
                                 new org.telegram.tgnet.tl.TL_update
                                         .TL_updateNewQuickReply();
                         TLRPC.TL_quickReply tlReply = new TLRPC.TL_quickReply();
-                        tlReply.shortcut_id = reply.optInt("id");
+                        tlReply.shortcut_id = replyId;
                         tlReply.top_message = topMsgId;
                         tlReply.count = messageCount;
                         update.quick_reply = tlReply;
@@ -2444,6 +2445,7 @@ final class FlashBusiness {
         return lang;
     }
 }
+
 
 
 
