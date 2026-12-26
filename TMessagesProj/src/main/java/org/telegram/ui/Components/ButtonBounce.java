@@ -122,7 +122,9 @@ public class ButtonBounce {
     }
 
     public float getScale(float diff) {
-        return ((1f - diff) + diff * (1f - pressedT)) * bounceScale;
+        // Pressing shrinks the element and releasing returns it to its design size;
+        // the overshoot must never grow it past that size, over its neighbours.
+        return Math.min(1f, ((1f - diff) + diff * (1f - pressedT)) * bounceScale);
     }
 
     public boolean isPressed() {
@@ -139,3 +141,4 @@ public class ButtonBounce {
     }
 
 }
+

@@ -29,7 +29,9 @@ public class ScaleStateListAnimator {
                 ObjectAnimator.ofFloat(view, View.SCALE_X, 1f),
                 ObjectAnimator.ofFloat(view, View.SCALE_Y, 1f)
         );
-        defaultAnimator.setInterpolator(new OvershootInterpolator(tension));
+        // Return to the design size without overshooting past it.
+        final OvershootInterpolator overshoot = new OvershootInterpolator(tension);
+        defaultAnimator.setInterpolator(input -> Math.min(1f, overshoot.getInterpolation(input)));
         defaultAnimator.setDuration(350);
 
         StateListAnimator scaleStateListAnimator = new StateListAnimator();
@@ -45,3 +47,4 @@ public class ScaleStateListAnimator {
     }
 
 }
+

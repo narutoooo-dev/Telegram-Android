@@ -143,6 +143,10 @@ public abstract class BaseCell extends ViewGroup {
         public void draw(@NonNull Canvas canvas) {
             final int save = canvas.save();
             try {
+                // The press ripple stays inside the element's own bounds: an unbounded
+                // (mask-less) ripple or a mask larger than the element must not paint
+                // past the design, over neighbouring rows, cards or gaps.
+                canvas.clipRect(getBounds());
                 super.draw(canvas);
             } catch (Exception e) {
                 FileLog.e("probably forgot to put setCallback", e);
@@ -152,3 +156,4 @@ public abstract class BaseCell extends ViewGroup {
         }
     }
 }
+
