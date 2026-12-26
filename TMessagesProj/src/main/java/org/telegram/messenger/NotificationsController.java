@@ -1811,7 +1811,7 @@ public class NotificationsController extends BaseController implements Notificat
                         for (int i = 0, N = dialogs.size(); i < N; i++) {
                             TLRPC.Dialog dialog = dialogs.get(i);
                             if (dialog != null && DialogObject.isChatDialog(dialog.id)) {
-                                TLRPC.Chat chat = getMessagesController().getChat(-dialog.id);
+                                TLRPC.Chat chat = MessagesController.getInstance(a).getChat(-dialog.id);
                                 if (ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat)) {
                                     continue;
                                 }
@@ -1832,7 +1832,7 @@ public class NotificationsController extends BaseController implements Notificat
                         for (int i = 0, N = MessagesController.getInstance(a).allDialogs.size(); i < N; i++) {
                             TLRPC.Dialog dialog = MessagesController.getInstance(a).allDialogs.get(i);
                             if (DialogObject.isChatDialog(dialog.id)) {
-                                TLRPC.Chat chat = getMessagesController().getChat(-dialog.id);
+                                TLRPC.Chat chat = MessagesController.getInstance(a).getChat(-dialog.id);
                                 if (ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat)) {
                                     continue;
                                 }

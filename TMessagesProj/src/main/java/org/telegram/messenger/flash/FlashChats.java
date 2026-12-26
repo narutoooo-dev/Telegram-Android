@@ -7159,20 +7159,32 @@ final class FlashChats {
 
     // ---- sticker session cache (kills the polling storm) ----
     private static final long STICKER_CACHE_TTL_MS = 3_600_000L;
-    private static volatile JSONArray stickerPacksCache;
-    private static volatile long stickerPacksCacheAt;
-    private static volatile boolean stickerPacksInFlight;
-    private static final java.util.List<RequestDelegate> stickerWaiters =
-            new java.util.ArrayList<>();
-    private static final java.util.concurrent.ConcurrentHashMap<String, JSONArray>
-            stickerItemsCache = new java.util.concurrent.ConcurrentHashMap<>();
-    private static volatile long stickerItemsCacheAt;
+    // Per account slot: installed/visible packs are viewer-scoped, so
+    // account B must never be served account A's cached pack list
+    // after a switch (multi-account isolation).
+    private static final JSONArray[] stickerPacksCache = new JSONArray[4];
+    private static final long[] stickerPacksCacheAt = new long[4];
+    private static final boolean[] stickerPacksInFlight = new boolean[4];
+    @SuppressWarnings("unchecked")
+    private static final java.util.List<RequestDelegate>[] stickerWaiters =
+            new java.util.List[4];
+    @SuppressWarnings("unchecked")
+    private static final java.util.concurrent.ConcurrentHashMap<String, JSONArray>[]
+            stickerItemsCache = new java.util.concurrent.ConcurrentHashMap[4];
+    private static final long[] stickerItemsCacheAt = new long[4];
+    static {
+        for (int i = 0; i < 4; i++) {
+            stickerWaiters[i] = new java.util.ArrayList<>();
+            stickerItemsCache[i] =
+                    new java.util.concurrent.ConcurrentHashMap<>();
+        }
+    }
 
     static void invalidateStickerCache() {
-        stickerPacksCache = null;
-        stickerPacksCacheAt = 0;
-        stickerItemsCache.clear();
-        stickerItemsCacheAt = 0;
+        stickerPacksCache[FlashBridge.currentAccount()] = null;
+        stickerPacksCacheAt[FlashBridge.currentAccount()] = 0;
+        stickerItemsCache[FlashBridge.currentAccount()].clear();
+        stickerItemsCacheAt[FlashBridge.currentAccount()] = 0;
     }
 
     private static String stickerPacksHash(JSONArray rows) {
@@ -7210,25 +7222,25 @@ final class FlashChats {
     }
 
     private static void allStickers(boolean emojiOnly, RequestDelegate cb) {
-        JSONArray cached = stickerPacksCache;
+        JSONArray cached = stickerPacksCache[FlashBridge.currentAccount()];
         if (cached != null
-                && System.currentTimeMillis() - stickerPacksCacheAt
+                && System.currentTimeMillis() - stickerPacksCacheAt[FlashBridge.currentAccount()]
                         < STICKER_CACHE_TTL_MS) {
             answerAllStickers(cached, emojiOnly, cb);
             return;
         }
         synchronized (FlashChats.class) {
-            if (stickerPacksInFlight) {
+            if (stickerPacksInFlight[FlashBridge.currentAccount()]) {
                 // Coalesce: the original loader fires this from
                 // several surfaces at once; one fetch answers all,
                 // each waiter delivered as its own account.
                 final int waiterAccount = FlashBridge.currentAccount();
-                stickerWaiters.add((res, err) ->
+                stickerWaiters[FlashBridge.currentAccount()].add((res, err) ->
                         FlashSupabaseClient.withAccount(waiterAccount,
                                 () -> allStickers(emojiOnly, cb)));
                 return;
             }
-            stickerPacksInFlight = true;
+            stickerPacksInFlight[FlashBridge.currentAccount()] = true;
         }
         fetchAllStickers(emojiOnly, cb);
     }
@@ -7242,21 +7254,21 @@ final class FlashChats {
         FlashBridge.client().select("sticker_packs", "select=*",
                 new FlashSupabaseClient.Callback<JSONArray>() {
                     @Override public void onSuccess(JSONArray rows) {
-                        stickerPacksCache = rows == null
+                        stickerPacksCache[FlashBridge.currentAccount()] = rows == null
                                 ? new JSONArray() : rows;
-                        stickerPacksCacheAt = System.currentTimeMillis();
+                        stickerPacksCacheAt[FlashBridge.currentAccount()] = System.currentTimeMillis();
                         finishStickerFetch();
-                        answerAllStickers(stickerPacksCache, emojiOnly, cb);
+                        answerAllStickers(stickerPacksCache[FlashBridge.currentAccount()], emojiOnly, cb);
                     }
                     @Override public void onError(int code, String msg) {
                         // Cache the empty answer briefly so a failing
                         // endpoint is not polled by the original
                         // loader; next panel open after TTL retries.
-                        stickerPacksCache = new JSONArray();
-                        stickerPacksCacheAt = System.currentTimeMillis()
+                        stickerPacksCache[FlashBridge.currentAccount()] = new JSONArray();
+                        stickerPacksCacheAt[FlashBridge.currentAccount()] = System.currentTimeMillis()
                                 - STICKER_CACHE_TTL_MS + 60_000L;
                         finishStickerFetch();
-                        answerAllStickers(stickerPacksCache, emojiOnly, cb);
+                        answerAllStickers(stickerPacksCache[FlashBridge.currentAccount()], emojiOnly, cb);
                     }
                 });
     }
@@ -7264,9 +7276,9 @@ final class FlashChats {
     private static void finishStickerFetch() {
         java.util.List<RequestDelegate> waiters;
         synchronized (FlashChats.class) {
-            stickerPacksInFlight = false;
-            waiters = new java.util.ArrayList<>(stickerWaiters);
-            stickerWaiters.clear();
+            stickerPacksInFlight[FlashBridge.currentAccount()] = false;
+            waiters = new java.util.ArrayList<>(stickerWaiters[FlashBridge.currentAccount()]);
+            stickerWaiters[FlashBridge.currentAccount()].clear();
         }
         for (RequestDelegate waiter : waiters) {
             try { waiter.run(null, null); } catch (Throwable ignored) {}
@@ -7275,9 +7287,9 @@ final class FlashChats {
 
     private static JSONObject cachedStickerPack(
             TLRPC.InputStickerSet input) {
-        JSONArray rows = stickerPacksCache;
+        JSONArray rows = stickerPacksCache[FlashBridge.currentAccount()];
         if (rows == null
-                || System.currentTimeMillis() - stickerPacksCacheAt
+                || System.currentTimeMillis() - stickerPacksCacheAt[FlashBridge.currentAccount()]
                         >= STICKER_CACHE_TTL_MS) {
             return null;
         }
@@ -7355,10 +7367,10 @@ final class FlashChats {
         // tables every time (25.5k sticker_items calls measured).
         JSONObject cachedPack = cachedStickerPack(input);
         if (cachedPack != null) {
-            JSONArray items = stickerItemsCache.get(
+            JSONArray items = stickerItemsCache[FlashBridge.currentAccount()].get(
                     cachedPack.optString("id"));
             if (items != null
-                    && System.currentTimeMillis() - stickerItemsCacheAt
+                    && System.currentTimeMillis() - stickerItemsCacheAt[FlashBridge.currentAccount()]
                             < STICKER_CACHE_TTL_MS) {
                 answerStickerSet(cachedPack, items, cb);
                 return;
@@ -7389,11 +7401,11 @@ final class FlashChats {
                             FlashBridge.err(cb, 400, "STICKERSET_INVALID");
                             return;
                         }
-                        JSONArray cachedItems = stickerItemsCache.get(
+                        JSONArray cachedItems = stickerItemsCache[FlashBridge.currentAccount()].get(
                                 pack.optString("id"));
                         if (cachedItems != null
                                 && System.currentTimeMillis()
-                                        - stickerItemsCacheAt
+                                        - stickerItemsCacheAt[FlashBridge.currentAccount()]
                                         < STICKER_CACHE_TTL_MS) {
                             answerStickerSet(pack, cachedItems, cb);
                             return;
@@ -7403,12 +7415,12 @@ final class FlashChats {
                                         + "&select=*&order=sort_order.asc",
                                 new FlashSupabaseClient.Callback<JSONArray>() {
                                     @Override public void onSuccess(JSONArray items) {
-                                        stickerItemsCache.put(
+                                        stickerItemsCache[FlashBridge.currentAccount()].put(
                                                 pack.optString("id"),
                                                 items == null
                                                         ? new JSONArray()
                                                         : items);
-                                        stickerItemsCacheAt =
+                                        stickerItemsCacheAt[FlashBridge.currentAccount()] =
                                                 System.currentTimeMillis();
                                         TLRPC.TL_messages_stickerSet res =
                                                 new TLRPC.TL_messages_stickerSet();

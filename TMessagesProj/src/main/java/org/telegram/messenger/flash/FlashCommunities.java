@@ -35,15 +35,30 @@ final class FlashCommunities {
 
     private FlashCommunities() {}
 
-    private static final Set<String> communityIds =
-            ConcurrentHashMap.newKeySet();
-    private static final Map<String, String> linkedByPeer =
-            new ConcurrentHashMap<>();
+    // Per account slot: community/link visibility is viewer-scoped.
+    @SuppressWarnings("unchecked")
+    private static final Set<String>[] communityIds = new Set[4];
+    @SuppressWarnings("unchecked")
+    private static final Map<String, String>[] linkedByPeer = new Map[4];
+    static {
+        for (int i = 0; i < 4; i++) {
+            communityIds[i] = ConcurrentHashMap.newKeySet();
+            linkedByPeer[i] = new ConcurrentHashMap<>();
+        }
+    }
+
+    static void clearAccount(int account) {
+        int slot = FlashSupabaseClient.clampAccount(account);
+        communityIds[slot].clear();
+        linkedByPeer[slot].clear();
+        lastRefreshAt[slot] = 0;
+        refreshing[slot] = false;
+    }
     private static final long[] lastRefreshAt = new long[4];
     private static final boolean[] refreshing = new boolean[4];
 
     static boolean isCommunityId(String chatUuid) {
-        return chatUuid != null && communityIds.contains(chatUuid);
+        return chatUuid != null && communityIds[FlashBridge.currentAccount()].contains(chatUuid);
     }
 
     /** Called from FlashBridge.toChat/toUser/botUser for every row seen. */
@@ -52,13 +67,13 @@ final class FlashCommunities {
         String id = FlashBridge.cleanText(row.optString("id", null));
         if (id == null) return;
         if ("community".equals(row.optString("type", ""))) {
-            communityIds.add(id);
+            communityIds[FlashBridge.currentAccount()].add(id);
         }
         String linked = FlashBridge.cleanText(
                 row.optString("_linked_community_id", null));
         if (linked != null) {
-            linkedByPeer.put(id, linked);
-            communityIds.add(linked);
+            linkedByPeer[FlashBridge.currentAccount()].put(id, linked);
+            communityIds[FlashBridge.currentAccount()].add(linked);
         }
     }
 
@@ -68,7 +83,7 @@ final class FlashCommunities {
                 row.optString("_linked_community_id", null));
         if (linked == null) {
             String id = FlashBridge.cleanText(row.optString("id", null));
-            linked = id == null ? null : linkedByPeer.get(id);
+            linked = id == null ? null : linkedByPeer[FlashBridge.currentAccount()].get(id);
         }
         return linked == null ? 0 : FlashBridge.longId(linked);
     }
@@ -344,8 +359,8 @@ final class FlashCommunities {
                     TLRPC.TL_updates res = new TLRPC.TL_updates();
                     res.date = (int) (System.currentTimeMillis() / 1000);
                     if (community != null) {
-                        communityIds.add(community.optString("id"));
-                        linkedByPeer.put(uuid, community.optString("id"));
+                        communityIds[FlashBridge.currentAccount()].add(community.optString("id"));
+                        linkedByPeer[FlashBridge.currentAccount()].put(uuid, community.optString("id"));
                         TLRPC.Chat chat = FlashBridge.toChat(community, 1);
                         res.chats.add(chat);
                         TL_update.TL_updateChannel update =
@@ -393,9 +408,9 @@ final class FlashCommunities {
                         FlashBridge.err(cb, 400, "COMMUNITY_REQUEST_CREATED");
                     } else {
                         if ("linked".equals(status)) {
-                            linkedByPeer.put(uuid, communityId);
+                            linkedByPeer[FlashBridge.currentAccount()].put(uuid, communityId);
                         } else if ("unlinked".equals(status)) {
-                            linkedByPeer.remove(uuid);
+                            linkedByPeer[FlashBridge.currentAccount()].remove(uuid);
                         }
                         FlashBridge.ok(cb, new TLRPC.TL_boolTrue());
                     }
@@ -847,7 +862,7 @@ final class FlashCommunities {
             JSONObject args = new JSONObject()
                     .put("p_community", communityId);
             rpc("community_delete", args, cb, json -> {
-                communityIds.remove(communityId);
+                communityIds[FlashBridge.currentAccount()].remove(communityId);
                 FlashBridge.ok(cb, new TLRPC.TL_updates());
                 refresh(true);
                 FlashBridge.loadDialogs(null);
@@ -892,7 +907,7 @@ final class FlashCommunities {
                                     JSONObject link =
                                             links.optJSONObject(i);
                                     if (link == null) continue;
-                                    linkedByPeer.put(
+                                    linkedByPeer[FlashBridge.currentAccount()].put(
                                             link.optString("peer_id", ""),
                                             link.optString(
                                                     "community_id", ""));

@@ -2666,54 +2666,62 @@ final class FlashThemes {
     // error results are cached briefly too, never poll-looped.
     // Callers treat the rows as read-only.
     private static final long EMOJI_ITEMS_TTL_MS = 3_600_000L;
-    private static volatile JSONArray emojiItemsCache;
-    private static volatile long emojiItemsCacheAt;
-    private static boolean emojiItemsInFlight;
-    private static final java.util.List<Object[]> emojiItemsWaiters =
-            new java.util.ArrayList<>();
+    // Per account slot (viewer-scoped packs; see FlashChats).
+    private static final JSONArray[] emojiItemsCache = new JSONArray[4];
+    private static final long[] emojiItemsCacheAt = new long[4];
+    private static final boolean[] emojiItemsInFlight = new boolean[4];
+    @SuppressWarnings("unchecked")
+    private static final java.util.List<Object[]>[] emojiItemsWaiters =
+            new java.util.List[4];
+    static {
+        for (int i = 0; i < 4; i++) {
+            emojiItemsWaiters[i] = new java.util.ArrayList<>();
+        }
+    }
 
     static void invalidateEmojiItemsCache() {
-        emojiItemsCache = null;
-        emojiItemsCacheAt = 0;
-        emojiGroupsCache = null;
-        emojiGroupsCacheAt = 0;
+        emojiItemsCache[FlashBridge.currentAccount()] = null;
+        emojiItemsCacheAt[FlashBridge.currentAccount()] = 0;
+        emojiGroupsCache[FlashBridge.currentAccount()] = null;
+        emojiGroupsCacheAt[FlashBridge.currentAccount()] = 0;
     }
 
     private static void finishEmojiItems(JSONArray items, boolean error) {
         java.util.List<Object[]> waiters;
         synchronized (FlashThemes.class) {
-            emojiItemsCache = items == null ? new JSONArray() : items;
-            emojiItemsCacheAt = error
+            emojiItemsCache[FlashBridge.currentAccount()] = items == null ? new JSONArray() : items;
+            emojiItemsCacheAt[FlashBridge.currentAccount()] = error
                     ? System.currentTimeMillis() - EMOJI_ITEMS_TTL_MS + 60_000L
                     : System.currentTimeMillis();
-            emojiItemsInFlight = false;
-            waiters = new java.util.ArrayList<>(emojiItemsWaiters);
-            emojiItemsWaiters.clear();
+            emojiItemsInFlight[FlashBridge.currentAccount()] = false;
+            waiters = new java.util.ArrayList<>(emojiItemsWaiters[FlashBridge.currentAccount()]);
+            emojiItemsWaiters[FlashBridge.currentAccount()].clear();
         }
         for (Object[] waiter : waiters) {
             try {
                 FlashSupabaseClient.withAccount((Integer) waiter[1],
                         () -> ((ItemsCallback) waiter[0])
-                                .onItems(emojiItemsCache));
+                                .onItems(items == null
+                                        ? new JSONArray() : items));
             } catch (Throwable ignored) {}
         }
     }
 
     private static void emojiItems(ItemsCallback callback) {
-        JSONArray cached = emojiItemsCache;
+        JSONArray cached = emojiItemsCache[FlashBridge.currentAccount()];
         if (cached != null && System.currentTimeMillis()
-                - emojiItemsCacheAt < EMOJI_ITEMS_TTL_MS) {
+                - emojiItemsCacheAt[FlashBridge.currentAccount()] < EMOJI_ITEMS_TTL_MS) {
             callback.onItems(cached);
             return;
         }
         synchronized (FlashThemes.class) {
-            if (emojiItemsInFlight) {
-                emojiItemsWaiters.add(new Object[]{callback,
+            if (emojiItemsInFlight[FlashBridge.currentAccount()]) {
+                emojiItemsWaiters[FlashBridge.currentAccount()].add(new Object[]{callback,
                         FlashBridge.currentAccount()});
                 return;
             }
-            emojiItemsInFlight = true;
-            emojiItemsWaiters.add(new Object[]{callback,
+            emojiItemsInFlight[FlashBridge.currentAccount()] = true;
+            emojiItemsWaiters[FlashBridge.currentAccount()].add(new Object[]{callback,
                     FlashBridge.currentAccount()});
         }
         FlashBridge.client().select("sticker_packs",
@@ -2789,13 +2797,14 @@ final class FlashThemes {
         });
     }
 
-    private static volatile JSONArray[] emojiGroupsCache;
-    private static volatile long emojiGroupsCacheAt;
+    private static final JSONArray[][] emojiGroupsCache =
+            new JSONArray[4][];
+    private static final long[] emojiGroupsCacheAt = new long[4];
 
     private static void emojiGroups(RequestDelegate cb) {
-        JSONArray[] cachedGroups = emojiGroupsCache;
+        JSONArray[] cachedGroups = emojiGroupsCache[FlashBridge.currentAccount()];
         if (cachedGroups != null && System.currentTimeMillis()
-                - emojiGroupsCacheAt < EMOJI_ITEMS_TTL_MS) {
+                - emojiGroupsCacheAt[FlashBridge.currentAccount()] < EMOJI_ITEMS_TTL_MS) {
             buildEmojiGroups(cachedGroups[0], cachedGroups[1], cb);
             return;
         }
@@ -2820,9 +2829,9 @@ final class FlashThemes {
                         selectItems("pack_id=in.(" + ids + ")"
                                 + "&select=id,pack_id,emoji&order=sort_order.asc",
                                 items -> {
-                                    emojiGroupsCache =
+                                    emojiGroupsCache[FlashBridge.currentAccount()] =
                                             new JSONArray[]{packs, items};
-                                    emojiGroupsCacheAt =
+                                    emojiGroupsCacheAt[FlashBridge.currentAccount()] =
                                             System.currentTimeMillis();
                                     buildEmojiGroups(packs, items, cb);
                                 });

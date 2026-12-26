@@ -1705,6 +1705,24 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }
     }
 
+    /** Logout/delete-from-device of ONE account: stop only that
+     *  account's playback/playlist; another account's music keeps
+     *  playing (multi-account isolation). */
+    public void cleanupForAccount(int account) {
+        try {
+            if (playingMessageObject != null
+                    && playingMessageObject.currentAccount == account) {
+                cleanupPlayer(true, true);
+                audioInfo = null;
+                playMusicAgain = false;
+                clearPlaylist();
+            } else if (playlist != null) {
+                playlist.removeIf(m -> m != null
+                        && m.currentAccount == account);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     public void cleanup() {
         cleanupPlayer(true, true);
         audioInfo = null;

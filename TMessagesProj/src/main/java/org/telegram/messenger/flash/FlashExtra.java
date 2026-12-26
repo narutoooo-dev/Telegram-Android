@@ -499,8 +499,44 @@ final class FlashExtra {
             return true;
         }
         if (request instanceof TL_account.deleteAccount) {
-            // Honest: account deletion is owner-reviewed, never fake success.
-            FlashBridge.err(cb, 403, "ACCOUNT_DELETE_FORBIDDEN");
+            // Explicit original delete choice only (never logout /
+            // delete-from-device, which stay local). Server soft-
+            // deletes THIS signed-in account (identity, phone link,
+            // contacts, push rows, sessions); other accounts on the
+            // device are untouched. Without a live session ownership
+            // cannot be proved, and the owner account is protected
+            // server-side -- both answer honestly, never fake success.
+            if (!FlashBridge.client().isLoggedIn()) {
+                FlashBridge.err(cb, 403, "ACCOUNT_DELETE_FORBIDDEN");
+                return true;
+            }
+            final int slot = FlashBridge.currentAccount();
+            try {
+                FlashBridge.client().rpc("flash_delete_my_account",
+                        new JSONObject(),
+                        new FlashSupabaseClient.Callback<JSONArray>() {
+                    @Override public void onSuccess(JSONArray rows) {
+                        FlashSupabaseClient.withAccount(slot, () -> {
+                            try {
+                                FlashBridge.onLocalLogout(slot);
+                            } catch (Throwable ignored) {}
+                            FlashBridge.ok(cb,
+                                    new TLRPC.TL_boolTrue());
+                        });
+                    }
+                    @Override public void onError(int code, String msg) {
+                        if (msg != null
+                                && msg.contains("owner_protected")) {
+                            FlashBridge.err(cb, 403,
+                                    "ACCOUNT_DELETE_FORBIDDEN");
+                        } else {
+                            FlashBridge.err(cb, 500, "FLASH_ERROR");
+                        }
+                    }
+                });
+            } catch (Exception e) {
+                FlashBridge.err(cb, 500, "FLASH_ERROR");
+            }
             return true;
         }
         // ---- News (original TL_feed surfaces) ----
@@ -1033,14 +1069,14 @@ final class FlashExtra {
                                     : null;
                             TLRPC.TL_help_appConfig res =
                                     new TLRPC.TL_help_appConfig();
-                            res.hash = 4;
+                            res.hash = 3;
                             res.config = appConfigJson(rows, extra);
                             FlashBridge.ok(cb, res);
                         }
                         @Override public void onError(int c, String m) {
                             TLRPC.TL_help_appConfig res =
                                     new TLRPC.TL_help_appConfig();
-                            res.hash = 4;
+                            res.hash = 3;
                             res.config = appConfigJson(rows, null);
                             FlashBridge.ok(cb, res);
                         }
@@ -1049,7 +1085,7 @@ final class FlashExtra {
                 @Override public void onError(int code, String msg) {
                     TLRPC.TL_help_appConfig res =
                             new TLRPC.TL_help_appConfig();
-                    res.hash = 4;
+                    res.hash = 3;
                     res.config = appConfigJson(null, null);
                     FlashBridge.ok(cb, res);
                 }
@@ -3528,19 +3564,6 @@ final class FlashExtra {
                 extraFeatures == null ? 1000000
                         : extraFeatures.optLong(
                                 "marketplace_max_price_stars", 1000000));
-        // Channel Giveaways v1: Premium prizes, single channel.
-        // Additional channels/countries rows stay hidden (max 0);
-        // the server also rejects such payloads honestly.
-        addJsonBool(res, "giveaway_gifts_purchase_available",
-                extraFeatures != null && extraFeatures.optBoolean(
-                        "giveaways_enabled", false));
-        addJson(res, "giveaway_period_max",
-                extraFeatures == null ? 30
-                        : extraFeatures.optLong(
-                                "giveaway_max_days_ahead", 30));
-        addJson(res, "giveaway_add_peers_max", 0);
-        addJson(res, "giveaway_countries_max", 0);
-        addJson(res, "giveaway_boosts_per_premium", 4);
         addJson(res, "upload_max_fileparts_default", 4000);
         addJson(res, "upload_max_fileparts_premium", 8000);
         return res;
@@ -3629,7 +3652,6 @@ final class FlashExtra {
         return localeCountry == null ? "" : localeCountry.toUpperCase(java.util.Locale.US);
     }
 }
-
 
 
 
